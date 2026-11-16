@@ -26,6 +26,7 @@ pub struct Pub {
     sessions: Mutex<HashMap<String, (String, u64)>>, // sha256(token) -> (pubkey, Ablauf)
     hits: Mutex<HashMap<String, Vec<u64>>>,
     elsewhere: Mutex<HashMap<String, (u64, Value)>>,
+    notes: Mutex<HashMap<String, Value>>, // Angebot -> Angaben fuer den Verlauf (an @name, Inschrift)
     host: String,
     peers: Vec<String>,
     faucet_amount: f64,
@@ -49,6 +50,7 @@ impl Pub {
             sessions: Mutex::new(load_sessions(&app.cfg.state.join("sessions.json"))),
             hits: Default::default(),
             elsewhere: Default::default(),
+            notes: Default::default(),
             host: conf(app, "PUBLIC_HOST", "arcade.liteworlds.quest"),
             peers: conf(app, "ARCADE_PEERS", "https://pepecoinarcade.com,https://app.dogecoinarcade.com")
                 .split(',')
@@ -396,8 +398,29 @@ fn claim_public(app: &App, p: &Pub, pk: &str, tag: &str) -> Out {
 
 fn send_public(app: &App, p: &Pub, pk: &str, b: &Value) -> Out {
     let addr = p.accounts.lock().unwrap()[pk]["address"].as_str().unwrap_or("").to_string();
-    match send_offer(app, &addr, b) {
-        Ok((txid, tag)) if tag.starts_with('#') => ok(json!({"txid": txid, "kind": tag})),
+    // fuer den Verlauf: was die angebotene Transaktion an andere zahlt (alles, was nicht zurueck an uns geht)
+    let offered = b["offer"].as_str().and_then(|id| app.offers.lock().unwrap().get(id).cloned());
+    let res = send_offer(app, &addr, b);
+    if let (Ok((txid, label)), Some((_, tx, _))) = (&res, &offered) {
+        let own = utxo::key_of(&addr).map(|k| utxo::script_of(&k)).unwrap_or_default();
+        let outs = tx["outputs"].as_array().cloned().unwrap_or_default();
+        let paid: u64 = outs.iter().filter(|o| o["script"] != own.as_str()).map(|o| o["value"].as_u64().unwrap_or(0)).sum();
+        let to = outs.iter().find(|o| o["script"] != own.as_str() && !o["script"].as_str().unwrap_or("").starts_with("6a"))
+            .and_then(|o| hex::decode(o["script"].as_str().unwrap_or("")).ok()).and_then(|s| script_address(&s));
+        let kind = if label.starts_with('#') { label.trim_start_matches('#').to_string() } else { format!("@{label} beansprucht") };
+        let entry = json!({"txid": txid, "at": now(), "kind": kind, "paid": paid, "fee": tx["fee"], "to": to,
+            "note": p.notes.lock().unwrap().remove(b["offer"].as_str().unwrap_or(""))});
+        let mut a = p.accounts.lock().unwrap();
+        let mut list = a[pk]["history"].as_array().cloned().unwrap_or_default();
+        list.push(entry);
+        let n = list.len();
+        a[pk]["history"] = json!(list.into_iter().skip(n.saturating_sub(300)).collect::<Vec<_>>());
+    }
+    match res {
+        Ok((txid, tag)) if tag.starts_with('#') => {
+            p.save(app);
+            ok(json!({"txid": txid, "kind": tag}))
+        }
         Ok((txid, tag)) => {
             p.accounts.lock().unwrap()[pk]["pending"] = json!({"tag": tag, "txid": txid, "at": now()});
             p.accounts.lock().unwrap()[pk]["tag"] = json!(tag);
@@ -406,6 +429,126 @@ fn send_public(app: &App, p: &Pub, pk: &str, b: &Value) -> Out {
         }
         Err((c, e)) => bad(c, e),
     }
+}
+
+// ------------------------------------------------------------------ Wallet-Seite
+/// Coins oder eine eigene Inschrift an einen @name / eine Pepecoin-Testnet-Adresse: unsigniert bauen (wie claim),
+/// der Browser signiert, /api/send sendet genau das. Mainnet-Adressen sind hier unlesbar und werden abgelehnt.
+fn pay(app: &App, p: &Pub, pk: &str, b: &Value) -> Out {
+    let addr = p.accounts.lock().unwrap()[pk]["address"].as_str().unwrap_or("").to_string();
+    let to = match crate::sendreq::resolve_to(app, b["to"].as_str().unwrap_or("")) {
+        Ok(a) => a,
+        Err(_) => return bad(400, "Empfänger unbekannt: bitte @name oder eine Pepecoin-Testnet-Adresse (kein Mainnet)."),
+    };
+    if to == addr {
+        return bad(400, "Das ist deine eigene Adresse.");
+    }
+    let insc = b["inscription"].as_str().unwrap_or("").to_ascii_lowercase();
+    let (kind, sats, label) = if insc.is_empty() {
+        match crate::sendreq::parse_amount(&b["amount"]) {
+            Some(s) if s >= DUST => ("coins", s, "#Senden"),
+            _ => return bad(400, format!("Betrag fehlt oder ist kleiner als {} PEP.", fmt_pep(DUST))),
+        }
+    } else {
+        if crate::appindex::inscription(&insc).is_none_or(|i| i.owner != addr) {
+            return bad(409, "Diese Inschrift gehört dir nicht (mehr).");
+        }
+        ("inscription", 0, "#Inschrift senden")
+    };
+    let outs = match crate::sendreq::outputs(kind, &to, sats, &insc) {
+        Ok(o) => o,
+        Err(e) => return bad(400, e),
+    };
+    match fund(app, &addr, outs, label) {
+        Ok(mut v) => {
+            let tag = app.index.lock().unwrap().by_addr.get(&to).cloned();
+            if let Some(id) = v["offer"].as_str() {
+                let mut n = p.notes.lock().unwrap();
+                if n.len() > 500 {
+                    n.clear();
+                }
+                n.insert(id.to_string(), json!({"to_tag": tag, "inscription": if insc.is_empty() { Value::Null } else { json!(insc) }}));
+            }
+            v["to"] = json!(to);
+            v["to_tag"] = json!(tag);
+            v["sats"] = json!(sats);
+            ok(v)
+        }
+        Err((c, e)) => bad(c, e),
+    }
+}
+
+/// Verlauf: was ueber diese Arcade gesendet wurde (Konto-Log) und die eingegangenen Coins, die noch da sind (UTXO-Index;
+/// der Index kennt nur Unverbrauchtes). Bestaetigungen der gesendeten aus dem Knoten (nur die letzten 30).
+fn history(app: &App, p: &Pub, pk: &str) -> Out {
+    let (addr, sent, faucet) = {
+        let a = p.accounts.lock().unwrap();
+        (a[pk]["address"].as_str().unwrap_or("").to_string(), a[pk]["history"].as_array().cloned().unwrap_or_default(), a[pk]["faucet"].clone())
+    };
+    let coins = match utxos(app, &addr) {
+        Ok(c) => c,
+        Err(e) => return bad(503, e),
+    };
+    let own: std::collections::HashSet<String> = sent.iter().filter_map(|x| x["txid"].as_str().map(String::from)).collect();
+    // eingegangen: Coins je Transaktion (Wechselgeld eigener Sendungen zaehlt nicht als Eingang)
+    let mut inc: Vec<(String, u64, u64)> = Vec::new();
+    for c in &coins {
+        let t = c["txid"].as_str().unwrap_or("").to_string();
+        if own.contains(&t) {
+            continue;
+        }
+        let (s, conf) = (c["sats"].as_u64().unwrap_or(0), c["confirmations"].as_u64().unwrap_or(0));
+        match inc.iter_mut().find(|x| x.0 == t) {
+            Some(x) => x.1 += s,
+            None => inc.push((t, s, conf)),
+        }
+    }
+    let tip = app.utxo.lock().unwrap().progress().0 as u64;
+    let fauc = faucet["txid"].as_str().unwrap_or("");
+    let mut rows: Vec<Value> = inc.into_iter().map(|(t, s, conf)| {
+        let kind = if t == fauc { "Startguthaben" } else { "erhalten" };
+        json!({"dir": "in", "txid": t, "sats": s, "confirmations": conf, "height": if conf > 0 { json!(tip + 1 - conf) } else { Value::Null }, "kind": kind})
+    }).collect();
+    let n = sent.len();
+    for (i, x) in sent.into_iter().enumerate() {
+        let conf = if i + 30 >= n {
+            rpc(&app.cfg, "getrawtransaction", json!([x["txid"], 1])).ok().map(|v| v["confirmations"].as_u64().unwrap_or(0))
+        } else {
+            None
+        };
+        let tag = x["to"].as_str().and_then(|a| app.index.lock().unwrap().by_addr.get(a).cloned());
+        rows.push(json!({"dir": "out", "txid": x["txid"], "sats": x["paid"], "fee": x["fee"], "at": x["at"], "kind": x["kind"],
+            "to": x["to"], "to_tag": tag, "inscription": x["note"]["inscription"], "confirmations": conf,
+            "height": conf.filter(|c| *c > 0).map(|c| tip + 1 - c)}));
+    }
+    let pending: u64 = coins.iter().filter(|c| c["confirmations"].as_u64() == Some(0)).map(|c| c["sats"].as_u64().unwrap_or(0)).sum();
+    ok(json!({"address": addr, "tip": tip, "rows": rows, "unconfirmed_in": pending,
+        "note": "Eingänge zeigt der Index, solange die Coins noch da sind; Gesendetes, soweit es über diese Arcade ging."}))
+}
+
+/// Passwort aendern: der Browser oeffnet das Wallet mit dem alten Passwort, versiegelt es neu und beweist mit der
+/// Login-Signatur (Ed25519, frische Zufallszahl), dass er die 12 Woerter hat. Die Box sieht keins der Passwoerter.
+fn password(app: &App, p: &Pub, r: &Req, pk: &str) -> Out {
+    if !p.limit(&format!("password:{pk}"), 10, 3600) {
+        return bad(429, "zu viele Versuche, bitte spaeter");
+    }
+    let b = r.body;
+    let (Some(nonce), Some(sig)) = (b["nonce"].as_str(), b["sig"].as_str()) else { return bad(400, "Angaben fehlen") };
+    if !blob_ok(&b["blob"]) {
+        return bad(400, "Wallet nicht im erwarteten Format");
+    }
+    if !take_nonce(app, nonce) || !ed_verify(pk, &login_message(p, nonce), sig) {
+        return bad(400, "Signatur passt nicht (Seite neu laden)");
+    }
+    let tag = {
+        let mut a = p.accounts.lock().unwrap();
+        a[pk]["blob"] = b["blob"].clone();
+        a[pk]["tag"].as_str().unwrap_or("").to_string()
+    };
+    p.elsewhere.lock().unwrap().remove(&tag);
+    p.save(app);
+    log(&format!("Konto @{tag}: Passwort geaendert"));
+    ok(json!({"ok": true}))
 }
 
 // ------------------------------------------------------------------ Messenger
@@ -643,6 +786,9 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                 ("POST", "/api/faucet") => faucet(app, p, r, &pk),
                 ("POST", "/api/claim") => claim_public(app, p, &pk, r.body["tag"].as_str().unwrap_or("")),
                 ("POST", "/api/send") => send_public(app, p, &pk, r.body),
+                ("POST", "/api/pay") => pay(app, p, &pk, r.body),
+                ("GET", "/api/history") => history(app, p, &pk),
+                ("POST", "/api/password") => password(app, p, r, &pk),
                 ("GET", "/api/msgs") => messages(app, r),
                 ("GET", "/api/key") => {
                     let to = r.query.split('&').find_map(|q| q.strip_prefix("to=")).map(|v| v.replace("%40", "@")).unwrap_or_default();

@@ -36,3 +36,39 @@ footer { margin-top:26px; text-align:center; }
 .m.out .mh b { color:var(--acc); }
 .mt { white-space:pre-wrap; word-break:break-word; margin-top:4px; }
 .pwask { border:1px solid var(--pri); border-radius:10px; padding:10px; margin:0 0 12px; background:#0d2e44; } .pwask label { margin-top:0; }
+/* Bereiche (v6): Wallet · Nachrichten · Apps · Deine Arcade */
+main { max-width:640px; }
+.nav { display:flex; gap:4px; margin:0 0 16px; position:sticky; top:0; z-index:5; background:var(--bg); padding:8px 0; border-bottom:1px solid var(--line); overflow-x:auto; }
+.nav button { flex:1 0 auto; background:transparent; color:var(--muted); border:1px solid transparent; padding:9px 12px; font-weight:500; white-space:nowrap; }
+.nav button.on { color:var(--text); border-color:var(--pri); background:#0d2e44; font-weight:600; }
+.badge { display:inline-block; min-width:1.4em; padding:0 .4em; border-radius:1em; background:var(--acc); color:#231; font-size:.75rem; font-weight:700; text-align:center; }
+.big { font-size:2rem; font-weight:700; margin:8px 0 0; } .unit { font-size:1rem; color:var(--muted); font-weight:500; }
+.hidden { display:none !important; }
+.small { font-size:.8rem; } .mono { font-family:var(--mono); } .brk { word-break:break-all; }
+.list { display:flex; flex-direction:column; }
+.li { display:flex; justify-content:space-between; align-items:center; gap:12px; padding:10px 0; border-bottom:1px solid var(--line); }
+.li:last-child { border-bottom:0; }
+.li > div:first-child { min-width:0; }
+.amt { font-family:var(--mono); white-space:nowrap; } .amt.pos { color:var(--ok); } .amt.neg { color:var(--text); }
+.tag { display:inline-block; font-size:.72rem; padding:1px 7px; border-radius:1em; border:1px solid var(--line); color:var(--muted); vertical-align:middle; }
+.tag.ok { color:var(--ok); border-color:var(--ok); } .tag.wait { color:var(--acc); border-color:var(--acc); }
+.grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(150px, 1fr)); gap:10px; }
+.card { background:#06192a; border:1px solid var(--line); border-radius:10px; overflow:hidden; display:flex; flex-direction:column; }
+.card img, .card .ph { width:100%; aspect-ratio:1; object-fit:cover; display:block; background:#031019; image-rendering:auto; }
+.card .ph { display:flex; align-items:center; justify-content:center; color:var(--muted); font-family:var(--mono); font-size:.85rem; }
+.card .ct { padding:8px 10px; } .card .ct b { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.row.tight { margin-top:4px; gap:12px; align-items:center; }
+a.btn { display:inline-block; background:var(--pri); color:#032; border-radius:9px; padding:11px 18px; font-weight:600; text-decoration:none; }
+a.btnlink { color:var(--pri); font-size:.88rem; }
+.apphead { display:flex; justify-content:space-between; align-items:baseline; gap:8px; } .apphead h2 { margin:0; }
+.about { margin:8px 0; }
+.kv { margin-top:4px; } .kv span { min-width:0; }
+.guestbox { margin-top:14px; }
+#hist .muted.small, #insc > .muted.small { margin-top:10px; }
+@media (max-width:420px) {
+  main { padding:16px 12px 48px; }
+  .nav button { padding:8px 9px; font-size:.9rem; }
+  .big { font-size:1.6rem; }
+  .kv { grid-template-columns:1fr; gap:2px; } .kv b { margin-top:8px; }
+  .words { grid-template-columns:repeat(2, 1fr); }
+}

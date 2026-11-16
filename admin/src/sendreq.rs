@@ -169,7 +169,7 @@ pub fn outputs(kind: &str, to_address: &str, sats: u64, inscription: &str) -> Re
     }
 }
 
-fn resolve_to(app: &App, to: &str) -> Result<String, String> {
+pub fn resolve_to(app: &App, to: &str) -> Result<String, String> {
     let t = to.trim();
     if let Some(tag) = t.strip_prefix('@') {
         let tag = tag.to_ascii_lowercase();
