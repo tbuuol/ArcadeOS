@@ -64,6 +64,8 @@ pub struct Shared {
     pub vtip: AtomicU32,
     pub flushed: AtomicU32,
     pub stop: AtomicBool,
+    /// stopping: the scripts still queued are not needed any more (their blocks are taken back from the cache)
+    pub abandon: AtomicBool,
     pub inflight: AtomicU64,
     pub budget: Budget,
     sched: Mutex<Sched>,
@@ -121,6 +123,7 @@ impl Shared {
             vtip: tip.into(),
             flushed: tip.into(),
             stop: false.into(),
+            abandon: false.into(),
             inflight: 0.into(),
             budget,
             sched: Mutex::new(Sched { next: tip + 1, requeue: VecDeque::new() }),
@@ -243,6 +246,48 @@ pub fn output_unspendable(p: &ChainParams, value: u64, script: &[u8]) -> bool {
     is_unspendable(p, script) || (p.format.tx_time && value == 0 && script.is_empty())
 }
 
+/// A block spends coin `k`: a coin made since the last write just goes, one in LMDB is marked for deletion.
+/// Returns the bytes the cache grew by.
+fn cache_spend(cache: &mut HashMap<OutKey, Entry>, k: OutKey) -> usize {
+    match cache.get(&k) {
+        Some(e) if e.fresh => {
+            cache.remove(&k);
+            0
+        }
+        _ => {
+            cache.insert(k, Entry { coin: None, fresh: false });
+            36 + 64
+        }
+    }
+}
+
+/// A block makes coin `k`. Returns the bytes the cache grew by.
+fn cache_create(cache: &mut HashMap<OutKey, Entry>, k: OutKey, coin: Coin) -> usize {
+    let fresh = !cache.contains_key(&k);
+    let n = 36 + 64 + coin.script.len();
+    cache.insert(k, Entry { coin: Some(coin), fresh });
+    n
+}
+
+/// Take one connected (not yet written) block back out of the coin cache: the coins it made go, the coins it
+/// spent (its undo record) come back. A coin it made that the cache already had to put to LMDB is deleted
+/// there; a coin that comes back is always put (it may or may not be in LMDB; putting it is right either way).
+fn take_back(cache: &mut HashMap<OutKey, Entry>, created: &[OutKey], undo: Vec<(OutKey, Coin)>) {
+    for k in created {
+        match cache.get(k) {
+            Some(e) if e.fresh => {
+                cache.remove(k);
+            }
+            _ => {
+                cache.insert(*k, Entry { coin: None, fresh: false });
+            }
+        }
+    }
+    for (k, c) in undo {
+        cache.insert(k, Entry { coin: Some(c), fresh: false });
+    }
+}
+
 pub struct Connector {
     sh: Arc<Shared>,
     rx: Receiver<Msg>,
@@ -265,6 +310,8 @@ pub struct Connector {
     moved_tip: u32,
     stalls: u64,
     script_sizes: HashMap<u32, u64>,
+    /// for each block connected since the last write: where its entries in `txi_put` start
+    txi_marks: Vec<(u32, usize)>,
     /// Kotia: stake modifier and last blocks of each kind
     pos: Option<crate::kotia::PosState>,
 }
@@ -339,6 +386,7 @@ impl Connector {
             moved_tip: 0,
             stalls: 0,
             script_sizes: HashMap::new(),
+            txi_marks: Vec::new(),
             pos: None,
         }
     }
@@ -462,11 +510,6 @@ impl Connector {
         st.coins.get(r, k).ok().flatten().and_then(Coin::decode)
     }
 
-    fn cache_put(&mut self, k: OutKey, e: Entry) {
-        self.cache_bytes += 36 + 64 + e.coin.as_ref().map_or(0, |c| c.script.len());
-        self.cache.insert(k, e);
-    }
-
     /// Connect the next block: its coins, its coin and block rules; its scripts go to the workers.
     fn connect(&mut self, height: u32, id: Hash256, b: Arc<Block>, raw: Vec<u8>) -> Result<(), String> {
         let p = self.sh.params;
@@ -482,12 +525,7 @@ impl Connector {
                 for inp in &tx.inputs {
                     let k = outkey(&inp.prevout.txid, inp.prevout.vout);
                     let c = self.coin(&k).ok_or_else(|| format!("tx {} spends a coin that does not exist or is spent (bad-txns-inputs-missingorspent)", tx.txid.to_hex()))?;
-                    match self.cache.get(&k) {
-                        Some(e) if e.fresh => {
-                            self.cache.remove(&k);
-                        }
-                        _ => self.cache_put(k, Entry { coin: None, fresh: false }),
-                    }
+                    self.cache_bytes += cache_spend(&mut self.cache, k);
                     if wallet_on {
                         spent_keys.push(k);
                     }
@@ -510,12 +548,11 @@ impl Connector {
                     continue;
                 }
                 let k = outkey(&tx.txid, v as u32);
-                let fresh = !self.cache.contains_key(&k);
                 let coin = Coin { value: o.value, height, coinbase: tx.is_coinbase() || tx.is_coinstake(), script: o.script_pubkey.clone(), pegout: tx.hogex && v > 0, time: tx.time.unwrap_or(0) };
                 if wallet_on && self.sh.wallet.lock().unwrap().as_ref().is_some_and(|w| w.mine(&coin.script)) {
                     created_mine.push((k, coin.clone()));
                 }
-                self.cache_put(k, Entry { coin: Some(coin), fresh });
+                self.cache_bytes += cache_create(&mut self.cache, k, coin);
             }
             spent.push(sp);
         }
@@ -551,6 +588,7 @@ impl Connector {
         let st = self.store();
         st.put_block(height, &raw);
         st.put_undo(height, &encode_undo(&undo));
+        self.txi_marks.push((height, self.txi_put.len()));
         for (i, ((off, len), tx)) in tx_spans(&b).into_iter().zip(&b.txs).enumerate() {
             let mut v = [0u8; 8];
             v[..4].copy_from_slice(&off.to_le_bytes());
@@ -568,14 +606,23 @@ impl Connector {
                 let bytes: u64 = spent.iter().flatten().map(|s| s.script.len() as u64 + 48).sum::<u64>() + raw_len;
                 self.script_sizes.insert(height, bytes);
                 self.sh.script_bytes.fetch_add(bytes, Ordering::SeqCst);
-                let (tx, counter) = (self.tx.clone(), self.scripts_checked.clone());
+                let (tx, counter, sh) = (self.tx.clone(), self.scripts_checked.clone(), self.sh.clone());
                 rayon::spawn(move || {
+                    // stopping: this block is taken back from the cache, its scripts are not needed (nothing is sent)
+                    if sh.abandon.load(Ordering::Relaxed) {
+                        return;
+                    }
                     let r = b.txs.par_iter().zip(spent.par_iter()).skip(1).try_for_each(|(t, sp)| {
+                        if sh.abandon.load(Ordering::Relaxed) {
+                            return Ok(());
+                        }
                         let refs: Vec<Spent> = sp.iter().map(|s| Spent { value: s.value, script: &s.script, height: s.height, coinbase: s.coinbase, pegout: s.pegout }).collect();
                         counter.fetch_add(refs.len() as u64, Ordering::Relaxed);
                         rules::tx_scripts(p, t, &refs, height, flags)
                     });
-                    let _ = tx.send(Msg::Scripts(height, r));
+                    if !sh.abandon.load(Ordering::Relaxed) {
+                        let _ = tx.send(Msg::Scripts(height, r));
+                    }
                 });
             }
             None => {
@@ -604,7 +651,14 @@ impl Connector {
         let mut entries: Vec<(OutKey, Entry)> = self.cache.drain().collect();
         entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         let (mut puts, mut dels) = (0, 0);
-        for (k, e) in &entries {
+        // a long write says how far it is (node-stop sees a process that writes nothing for minutes as hung:
+        // LMDB writes through its map, which /proc/<pid>/io's rchar/wchar do not count)
+        let mut said = Instant::now();
+        for (i, (k, e)) in entries.iter().enumerate() {
+            if i & 0xffff == 0 && said.elapsed() > Duration::from_secs(10) {
+                self.sh.log(&format!("writing coins at {ctip}: {i} of {}", entries.len()));
+                said = Instant::now();
+            }
             match &e.coin {
                 Some(c) => {
                     st.coins.put(&mut w, k, &c.encode()).unwrap();
@@ -624,7 +678,11 @@ impl Connector {
         let ntx = self.txi_put.len();
         self.txi_put.clear();
         self.txi_put.shrink_to(1 << 16);
+        self.txi_marks.clear();
         st.meta.put(&mut w, b"tip", &ctip.to_le_bytes()).unwrap();
+        if t0.elapsed() > Duration::from_secs(10) {
+            self.sh.log(&format!("writing coins at {ctip}: committing"));
+        }
         w.commit().unwrap();
         self.cache = HashMap::new();
         self.cache_bytes = 0;
@@ -715,6 +773,67 @@ impl Connector {
         std::process::exit(2);
     }
 
+    /// Stopping: write what has passed every check and end, without waiting for the scripts still running
+    /// (while syncing that may be thousands of blocks, minutes of work): the blocks above the verified tip
+    /// are taken back from the coin cache, so the coins written are exactly those of the verified tip. Their
+    /// block and undo data stay in the files above the tip on disk and are written again after a restart.
+    fn stop_now(&mut self) {
+        self.sh.abandon.store(true, Ordering::SeqCst);
+        // what the workers have finished already still counts
+        while let Ok(m) = self.rx.try_recv() {
+            match m {
+                Msg::Scripts(h, r) => {
+                    if let Err(e) = r {
+                        self.fatal(h, &format!("tx {}: {}", e.tx.to_hex(), e.why));
+                    }
+                    self.done.insert(h);
+                    self.advance_verified();
+                }
+                Msg::Headers(_, r) => {
+                    let _ = r.send(Err("stopping".into()));
+                }
+                Msg::Flush(s) => self.want_flush.push(s),
+                Msg::Block(..) => {}
+            }
+        }
+        self.advance_verified();
+        let (ctip, vtip) = (self.sh.ctip.load(Ordering::SeqCst), self.sh.vtip.load(Ordering::SeqCst));
+        if ctip > vtip {
+            let t = Instant::now();
+            self.take_back_cached(vtip);
+            self.sh.log(&format!("stopping: blocks {}..{ctip} not fully checked yet, taken back ({:.1}s)", vtip + 1, t.elapsed().as_secs_f64()));
+        }
+        self.sh.log(&format!("stopping: writing {} coin changes", self.cache.len()));
+        self.flush();
+        self.sh.log(&format!("stopped at {}", self.sh.ctip.load(Ordering::SeqCst)));
+    }
+
+    /// Take the blocks above `to` (connected since the last write, not yet written) back out of the coin cache
+    /// and the tx index queue, newest first; afterwards the cache holds the coins of block `to`.
+    fn take_back_cached(&mut self, to: u32) {
+        let st = self.store();
+        let p = self.sh.params;
+        assert!(to >= self.sh.flushed.load(Ordering::SeqCst), "only blocks not yet written can be taken back from the cache");
+        let mut h = self.sh.ctip.load(Ordering::SeqCst);
+        while h > to {
+            let raw = st.block(h).expect("connected block in the file");
+            let b = Block::parse_with(&raw, &p.format).expect("connected block parses");
+            let undo = decode_undo(&st.undo(h).expect("undo of a connected block")).expect("undo parses");
+            let created: Vec<OutKey> = b
+                .txs
+                .iter()
+                .flat_map(|tx| tx.outputs.iter().enumerate().filter(|(_, o)| !output_unspendable(p, o.value, &o.script_pubkey)).map(|(v, _)| outkey(&tx.txid, v as u32)))
+                .collect();
+            take_back(&mut self.cache, &created, undo);
+            h -= 1;
+        }
+        let at = self.txi_marks.iter().find(|m| m.0 == to + 1).map(|m| m.1).expect("tx index mark of the first block taken back");
+        self.txi_put.truncate(at);
+        self.txi_marks.retain(|m| m.0 <= to);
+        self.done.retain(|x| *x <= to);
+        self.sh.ctip.store(to, Ordering::SeqCst);
+    }
+
     fn take_block(&mut self, h: u32, id: Hash256, b: Arc<Block>, raw: Vec<u8>) {
         if h <= self.sh.ctip.load(Ordering::SeqCst) || self.store().id_at(h) != Some(id) {
             self.sh.inflight.fetch_sub(raw.len() as u64, Ordering::SeqCst);
@@ -728,16 +847,14 @@ impl Connector {
     pub fn run(mut self) {
         loop {
             if self.sh.stop.load(Ordering::Relaxed) {
-                self.wait_scripts();
-                self.flush();
-                self.sh.log(&format!("stopped at {}", self.sh.ctip.load(Ordering::SeqCst)));
+                self.stop_now();
                 return;
             }
             // connect what is next, while the script window and the coin cache allow
             loop {
                 let (ctip, vtip) = (self.sh.ctip.load(Ordering::SeqCst), self.sh.vtip.load(Ordering::SeqCst));
                 let scripts_full = ctip > vtip && self.sh.script_bytes.load(Ordering::SeqCst) as usize >= self.sh.budget.cache_bytes / 2;
-                if self.draining || ctip - vtip >= self.sh.budget.script_window || scripts_full || self.cache_bytes >= self.sh.budget.cache_bytes {
+                if self.sh.stop.load(Ordering::Relaxed) || self.draining || ctip - vtip >= self.sh.budget.script_window || scripts_full || self.cache_bytes >= self.sh.budget.cache_bytes {
                     break;
                 }
                 let Some((id, b, raw)) = self.pending.remove(&(ctip + 1)) else { break };
@@ -830,3 +947,101 @@ impl Connector {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn coin(v: u64, height: u32) -> Coin {
+        Coin { value: v, height, coinbase: false, script: vec![0x51, v as u8], pegout: false, time: 0 }
+    }
+
+    fn key(n: u32) -> OutKey {
+        let mut k = [0u8; 36];
+        k[..4].copy_from_slice(&n.to_le_bytes());
+        k
+    }
+
+    /// LMDB after a write of `cache` (as flush does: put the coins, delete what is gone and was in LMDB).
+    fn written(db: &BTreeMap<OutKey, Vec<u8>>, cache: &HashMap<OutKey, Entry>) -> BTreeMap<OutKey, Vec<u8>> {
+        let mut d = db.clone();
+        for (k, e) in cache {
+            match &e.coin {
+                Some(c) => {
+                    d.insert(*k, c.encode());
+                }
+                None if !e.fresh => {
+                    d.remove(k);
+                }
+                None => assert!(!d.contains_key(k), "a fresh entry must not be in LMDB"),
+            }
+        }
+        d
+    }
+
+    /// Blocks connected as `connect` does (spend, then make), some written, the rest taken back again:
+    /// LMDB ends exactly as it was after the block taken back to, for every split point.
+    #[test]
+    fn take_back_gives_the_coins_of_the_verified_tip() {
+        let mut rng = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for round in 0..200 {
+            let mut db: BTreeMap<OutKey, Vec<u8>> = BTreeMap::new();
+            let mut live: Vec<(OutKey, Coin)> = Vec::new();
+            for n in 0..20 {
+                let c = coin(n as u64, 0);
+                db.insert(key(n), c.encode());
+                live.push((key(n), c));
+            }
+            let mut cache: HashMap<OutKey, Entry> = HashMap::new();
+            let mut fresh_key = 1000 + round * 10_000;
+            let (blocks, write_at) = (30u32, (next() % 15) as u32);
+            let mut states = Vec::new(); // LMDB as it should be after each block
+            let mut blocks_data: Vec<(Vec<OutKey>, Vec<(OutKey, Coin)>)> = Vec::new();
+            for h in 1..=blocks {
+                let (mut created, mut undo) = (Vec::new(), Vec::new());
+                for _ in 0..(next() % 4) {
+                    // a tx: spends 0..2 live coins (some made in this very block: not in the undo record), makes 1..3
+                    for _ in 0..(next() % 3) {
+                        if live.is_empty() {
+                            break;
+                        }
+                        let (k, c) = live.swap_remove((next() % live.len() as u64) as usize);
+                        cache_spend(&mut cache, k);
+                        if c.height != h {
+                            undo.push((k, c));
+                        }
+                    }
+                    for _ in 0..1 + next() % 3 {
+                        fresh_key += 1;
+                        let c = coin(next() % 1000, h);
+                        cache_create(&mut cache, key(fresh_key), c.clone());
+                        created.push(key(fresh_key));
+                        live.push((key(fresh_key), c));
+                    }
+                }
+                blocks_data.push((created, undo));
+                states.push(written(&db, &cache));
+                if h == write_at {
+                    db = written(&db, &cache);
+                    cache.clear();
+                    blocks_data.clear();
+                }
+            }
+            // take back to every height above the write, one block at a time
+            let first = blocks - blocks_data.len() as u32; // the blocks in the cache are first+1..=blocks
+            let mut h = blocks;
+            while let Some((created, undo)) = blocks_data.pop() {
+                take_back(&mut cache, &created, undo);
+                h -= 1;
+                let want = if h == 0 { db.clone() } else { states[h as usize - 1].clone() };
+                assert_eq!(written(&db, &cache), want, "round {round}: taken back to {h} (written at {first})");
+            }
+        }
+    }
+}
