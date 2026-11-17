@@ -28,6 +28,11 @@ const BATCH: u32 = 200;
 
 
 
+/// chaind fuehrt den App-Index (pass.rs): seinen Stand uebernehmen
+pub fn replace(i: Idx) {
+    *idx().lock().unwrap() = i;
+}
+
 pub fn inscription(txid: &str) -> Option<Insc> {
     idx().lock().unwrap().insc.get(txid).cloned()
 }
@@ -120,50 +125,7 @@ fn step(app: &App, ix: &Mutex<Idx>, path: Option<&PathBuf>, marker: &[u8]) -> Re
     Ok(g.height < tip)
 }
 
-/// Der eine Durchlauf (pass.rs): Stand laden; ohne die Hoehen der Stuecke (Fassung vor 5) von vorn
-pub fn pass_init(path: &PathBuf) {
-    let (loaded, version) = Idx::load(path);
-    let ok = version == VERSION && loaded.insc.values().all(|i| i.piece_h.len() == i.pieces.len());
-    *idx().lock().unwrap() = if ok { loaded } else {
-        log("App-Index: lese im Durchlauf neu (Fassung 5: Hoehe jedes Stuecks)");
-        Idx { height: ACTIVATION as u32 - 1, ..Default::default() }
-    };
-}
 
-/// Der eine Durchlauf (pass.rs): diese Bloecke lesen (die schon gelesenen ueberspringen); true nach einem Reorg
-pub fn pass_feed(app: &App, blocks: &[crate::pass::PBlock], path: &PathBuf, marker: &[u8]) -> Result<bool, String> {
-    let mut g = idx().lock().unwrap();
-    let before = g.cards.len();
-    let mut read = false;
-    for b in blocks {
-        if b.h <= g.height {
-            continue;
-        }
-        if b.h != g.height + 1 {
-            return Err(format!("App-Index: Luecke vor Block {}", b.h));
-        }
-        if g.hash == [0; 32] {
-            let h = g.height;
-            g.hash = internal(rpc(&app.cfg, "getblockhash", json!([h]))?.as_str().unwrap_or(""))?;
-        }
-        if b.prev != g.hash {
-            log(&format!("App-Index: Reorg bei Block {}, lese die letzten Bloecke neu", b.h));
-            let to = b.h.saturating_sub(20).max(ACTIVATION as u32);
-            g.rewind(to, crate::utxo::hash_at(&app.cfg, to)?)?;
-            return Ok(true);
-        }
-        for t in &b.txs {
-            g.apply(&t.tx, marker, b.h, t.pos, &mut |x: &Txid, n: u32| t.look(x, n));
-        }
-        g.height = b.h;
-        g.hash = b.hash;
-        read = true;
-    }
-    if read && (g.cards.len() != before || blocks.last().is_some_and(|b| b.h == g.height) || g.height % 10_000 < 500) {
-        g.save(path);
-    }
-    Ok(false)
-}
 
 pub fn run(app: Arc<App>) {
     let path = app.cfg.state.join("appindex.json");

@@ -150,6 +150,55 @@ fn main() {
         println!("format {}, data {} MB, file high-water mark {} MB", store::fmt(), total >> 20, (i.last_page_number as u64 * 4096) >> 20);
         std::process::exit(0);
     }
+    // `chaind run <conf>`: the chains of this process from a file, one [section] per chain (its CHAIND_* settings
+    // without the prefix, KEY=VALUE; enabled=0 leaves it out). Each chain runs in its own threads; a panic in one
+    // stops that chain only (panic = unwind), the others go on; the process ends with the last one (the supervisor
+    // starts it again).
+    if args.get(1).map(|s| s.as_str()) == Some("run") {
+        let conf = std::fs::read_to_string(args.get(2).map(|s| s.as_str()).unwrap_or("/state/chaind/chains.conf")).unwrap_or_else(|e| {
+            eprintln!("chaind run: {e}");
+            std::process::exit(1)
+        });
+        let chains = parse_conf(&conf);
+        // the per-chain settings are still read from the environment (and a few process-wide values: the record
+        // format, PPCoin times): one chain per process until they are per chain
+        if chains.len() != 1 {
+            eprintln!("chaind run: {} chains enabled; this build runs exactly one per process (Pepecoin testnet now)", chains.len());
+            std::process::exit(1);
+        }
+        for (name, kv) in &chains {
+            for (k, v) in kv {
+                std::env::set_var(format!("CHAIND_{}", k.to_ascii_uppercase()), v);
+            }
+            std::env::set_var("CHAIND_CHAIN", name);
+        }
+        let name = chains[0].0.clone();
+        let r = std::panic::catch_unwind(chain_main);
+        if r.is_err() {
+            eprintln!("chaind run: chain {name} stopped by a panic");
+            std::process::exit(3);
+        }
+        std::process::exit(0);
+    }
+    chain_main()
+}
+
+/// [name] sections with KEY=VALUE lines; a section with enabled=0 is left out
+fn parse_conf(s: &str) -> Vec<(String, Vec<(String, String)>)> {
+    let mut out: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    for l in s.lines().map(|l| l.trim()).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        if let Some(n) = l.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            out.push((n.trim().to_string(), Vec::new()));
+        } else if let (Some(last), Some((k, v))) = (out.last_mut(), l.split_once('=')) {
+            last.1.push((k.trim().to_string(), v.trim().to_string()));
+        }
+    }
+    out.retain(|(_, kv)| !kv.iter().any(|(k, v)| k == "enabled" && v == "0"));
+    out
+}
+
+/// One chain: its settings from the environment (CHAIND_*)
+fn chain_main() {
     let params: &'static ChainParams = match env("CHAIND_CHAIN", "peptest").as_str() {
         "peptest" => &PEPECOIN_TEST,
         "pepmain" => &PEPECOIN_MAIN,

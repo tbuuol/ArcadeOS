@@ -603,6 +603,7 @@ fn call(sh: &Shared, m: &str, p: &[Value], tn: &Sender<Msg>) -> R {
         "getstageinfo" => {
             let net = sh.network_height();
             Ok(json!({"chain": sh.params.name, "staged": sh.staged, "stage": crate::stage::name(if sh.staged { sh.stage.load(Ordering::SeqCst) } else { crate::stage::LIVE }),
+                "phase": if sh.staged { json!(crate::stage::phase_name(sh)) } else { Value::Null }, "phase_target": sh.phase_target.load(Ordering::SeqCst),
                 "headers": sh.htip.load(Ordering::SeqCst), "network_height": net, "blocks_on_disk": sh.base(), "indexed": tip,
                 "scripts_verified": sh.vtip.load(Ordering::SeqCst), "written": sh.flushed.load(Ordering::SeqCst),
                 "init_slot": crate::stage::init_holder(), "arcade": crate::arcade::info(sh)}))

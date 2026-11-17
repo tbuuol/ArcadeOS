@@ -50,10 +50,48 @@ pub fn set(sh: &Shared, s: u8) {
 /// The chain in init (its name), if any: one at a time in this process
 static INIT_SLOT: Mutex<Option<&'static str>> = Mutex::new(None);
 
-/// May this chain download now? Past init: always. In init: when it holds the init slot (taken when free).
+/// The stage, in init with its phase: init/headers, init/blocks, index, live
+pub fn phase_name(sh: &Shared) -> &'static str {
+    match (sh.stage.load(Ordering::SeqCst), sh.init_phase.load(Ordering::SeqCst)) {
+        (INIT, 0) => "init/headers",
+        (INIT, _) => "init/blocks",
+        (s, _) => name(s),
+    }
+}
+
+/// Init in the blocks phase: the header thread waits
+pub fn blocks_phase(sh: &Shared) -> bool {
+    sh.staged && sh.stage.load(Ordering::SeqCst) == INIT && sh.init_phase.load(Ordering::SeqCst) == 1
+}
+
+/// The header thread got no more headers. Init, headers phase: all blocks on disk already -> init is done
+/// (headers_done), else the blocks phase up to these headers. Past init: just noted.
+pub fn headers_caught_up(sh: &Shared) {
+    if !sh.staged || sh.stage.load(Ordering::SeqCst) != INIT {
+        sh.headers_done.store(true, Ordering::SeqCst);
+        return;
+    }
+    if sh.init_phase.load(Ordering::SeqCst) != 0 {
+        return;
+    }
+    let (htip, stored) = (sh.htip.load(Ordering::SeqCst), sh.stored.load(Ordering::SeqCst));
+    if htip > 0 && stored >= htip {
+        sh.headers_done.store(true, Ordering::SeqCst);
+        return;
+    }
+    sh.log(&format!("init: headers phase done at {htip} (the peer has no more); blocks phase {}..{htip}", stored + 1));
+    sh.phase_target.store(htip, Ordering::SeqCst);
+    sh.init_phase.store(1, Ordering::SeqCst);
+    sh.wake();
+}
+
+/// May this chain download now? Past init: always. In init: in the blocks phase, holding the init slot (taken when free).
 pub fn may_download(sh: &Shared) -> bool {
     if !sh.staged || sh.stage.load(Ordering::SeqCst) != INIT {
         return true;
+    }
+    if sh.init_phase.load(Ordering::SeqCst) != 1 {
+        return false;
     }
     let mut s = INIT_SLOT.lock().unwrap();
     match *s {

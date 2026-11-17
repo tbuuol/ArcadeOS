@@ -72,6 +72,11 @@ pub fn header_thread(params: &'static ChainParams, sh: Arc<Shared>, to_node: Sen
             if sh.stop.load(Ordering::Relaxed) {
                 return;
             }
+            // init, blocks phase: no headers now (strict phases)
+            if crate::stage::blocks_phase(&sh) {
+                std::thread::sleep(Duration::from_millis(500));
+                continue;
+            }
             let loc = sh.locator();
             let entries = match peer.get_headers(&loc) {
                 Ok(e) => e,
@@ -81,7 +86,7 @@ pub fn header_thread(params: &'static ChainParams, sh: Arc<Shared>, to_node: Sen
                 }
             };
             if entries.is_empty() {
-                sh.headers_done.store(true, Ordering::SeqCst);
+                crate::stage::headers_caught_up(&sh);
                 // caught up: look again in a while, or as soon as a peer tells of a new block
                 for _ in 0..20 {
                     if sh.block_hint.swap(false, Ordering::SeqCst) || sh.stop.load(Ordering::Relaxed) {

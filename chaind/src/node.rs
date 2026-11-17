@@ -94,6 +94,9 @@ pub struct Shared {
     pub stored: AtomicU32,
     /// the header thread found no more headers (the peers' tip) at least once
     pub headers_done: AtomicBool,
+    /// staged init, strictly in phases: 0 = headers (until the peers have no more), 1 = blocks up to `phase_target`
+    pub init_phase: std::sync::atomic::AtomicU8,
+    pub phase_target: AtomicU32,
     /// CHAIND_INDEX: the arcade's readers (arcade.rs)
     pub arcade: Mutex<Option<crate::arcade::Arcade>>,
 }
@@ -153,6 +156,8 @@ impl Shared {
             stage: crate::stage::load_stage(store).into(),
             stored: store.get_meta_u32("stored").unwrap_or(tip).max(tip).into(),
             headers_done: false.into(),
+            init_phase: 0.into(),
+            phase_target: 0.into(),
             arcade: Mutex::new(None),
             import: std::env::var("CHAIND_IMPORT").ok().and_then(|d| crate::store::Import::open(std::path::Path::new(&d)).ok()),
         }
@@ -196,7 +201,10 @@ impl Shared {
             }
             let ctip = self.base();
             s.next = s.next.max(ctip + 1);
-            let limit = self.htip.load(Ordering::SeqCst).min(ctip + 4000);
+            let mut limit = self.htip.load(Ordering::SeqCst).min(ctip + 4000);
+            if self.staged && self.stage.load(Ordering::SeqCst) == crate::stage::INIT {
+                limit = limit.min(self.phase_target.load(Ordering::SeqCst));
+            }
             if s.next <= limit && self.inflight.load(Ordering::SeqCst) < self.budget.inflight_bytes && crate::stage::may_download(self) {
                 let end = (s.next + n - 1).min(limit);
                 let t: Vec<(u32, Hash256)> = (s.next..=end).filter_map(|h| self.store.id_at(h).map(|id| (h, id))).collect();
@@ -1042,6 +1050,13 @@ impl Connector {
             self.sh.stored.store(stored, Ordering::SeqCst);
             self.sh.wake();
         }
+        // init, blocks phase done: headers again
+        if self.sh.stage.load(Ordering::SeqCst) == crate::stage::INIT && self.sh.init_phase.load(Ordering::SeqCst) == 1
+            && stored >= self.sh.phase_target.load(Ordering::SeqCst) {
+            self.sh.log(&format!("init: blocks phase done, {stored} blocks on disk; headers phase again"));
+            self.sh.init_phase.store(0, Ordering::SeqCst);
+            self.sh.block_hint.store(true, Ordering::SeqCst);
+        }
         if self.stored_at.elapsed() > Duration::from_secs(10) && st.get_meta_u32("stored") != Some(stored) {
             self.write_stored();
         }
@@ -1135,7 +1150,7 @@ impl Connector {
                 let secs = self.last_log.elapsed().as_secs_f64();
                 self.sh.log(&format!(
                     "{} | headers {htip} | on disk {stored} | indexed {ctip} ({:.0}/s) | scripts ok {vtip} | written {flushed} | cache {} MB | waiting {} blocks ({} MB) | {}",
-                    crate::stage::name(self.sh.stage.load(Ordering::SeqCst)),
+                    crate::stage::phase_name(&self.sh),
                     (ctip - self.last_log_ctip) as f64 / secs,
                     self.cache_bytes >> 20,
                     self.pending.len(),
