@@ -87,6 +87,15 @@ pub struct Shared {
     pub stake: Mutex<StakeState>,
     /// CHAIND_INDEX: the box's own transactions -> the height of their block (0: not confirmed), index.rs
     pub watch: Mutex<HashMap<Hash256, u32>>,
+    /// CHAIND_STAGED (stage.rs): init (headers + raw blocks only), index (one pass over the local blocks, no
+    /// scripts), live (every block fully checked); the raw blocks on disk reach `stored`
+    pub staged: bool,
+    pub stage: std::sync::atomic::AtomicU8,
+    pub stored: AtomicU32,
+    /// the header thread found no more headers (the peers' tip) at least once
+    pub headers_done: AtomicBool,
+    /// CHAIND_INDEX: the arcade's readers (arcade.rs)
+    pub arcade: Mutex<Option<crate::arcade::Arcade>>,
 }
 
 impl Shared {
@@ -140,6 +149,11 @@ impl Shared {
             peer_heights: Mutex::new(VecDeque::new()),
             stake: Mutex::new(StakeState::default()),
             watch: Mutex::new(if crate::index::on() { crate::index::load_watch(store) } else { HashMap::new() }),
+            staged: crate::stage::on(),
+            stage: crate::stage::load_stage(store).into(),
+            stored: store.get_meta_u32("stored").unwrap_or(tip).max(tip).into(),
+            headers_done: false.into(),
+            arcade: Mutex::new(None),
             import: std::env::var("CHAIND_IMPORT").ok().and_then(|d| crate::store::Import::open(std::path::Path::new(&d)).ok()),
         }
     }
@@ -180,10 +194,10 @@ impl Shared {
             if let Some(t) = s.requeue.pop_front() {
                 return Some(t);
             }
-            let ctip = self.ctip.load(Ordering::SeqCst);
+            let ctip = self.base();
             s.next = s.next.max(ctip + 1);
             let limit = self.htip.load(Ordering::SeqCst).min(ctip + 4000);
-            if s.next <= limit && self.inflight.load(Ordering::SeqCst) < self.budget.inflight_bytes {
+            if s.next <= limit && self.inflight.load(Ordering::SeqCst) < self.budget.inflight_bytes && crate::stage::may_download(self) {
                 let end = (s.next + n - 1).min(limit);
                 let t: Vec<(u32, Hash256)> = (s.next..=end).filter_map(|h| self.store.id_at(h).map(|id| (h, id))).collect();
                 s.next = end + 1;
@@ -195,8 +209,13 @@ impl Shared {
         }
     }
 
+    /// Where the downloads go on from: the raw blocks on disk (staged), else the connected tip
+    pub fn base(&self) -> u32 {
+        if self.staged { self.stored.load(Ordering::SeqCst) } else { self.ctip.load(Ordering::SeqCst) }
+    }
+
     pub fn requeue(&self, t: Vec<(u32, Hash256)>) {
-        let ctip = self.ctip.load(Ordering::SeqCst);
+        let ctip = self.base();
         let t: Vec<_> = t.into_iter().filter(|x| x.0 > ctip).collect();
         if !t.is_empty() {
             self.sched.lock().unwrap().requeue.push_back(t);
@@ -319,6 +338,10 @@ pub struct Connector {
     script_sizes: HashMap<u32, u64>,
     /// for each block connected since the last write: where its entries in `idx_data` and `idx_watch` start
     idx_marks: Vec<(u32, usize, usize)>,
+    /// staged: undo records not yet written (height -> record)
+    undo_pending: BTreeMap<u32, Vec<u8>>,
+    /// staged: when `stored` was last written to the meta table
+    stored_at: Instant,
     /// Kotia: stake modifier and last blocks of each kind
     pos: Option<crate::kotia::PosState>,
 }
@@ -396,6 +419,8 @@ impl Connector {
             stalls: 0,
             script_sizes: HashMap::new(),
             idx_marks: Vec::new(),
+            undo_pending: BTreeMap::new(),
+            stored_at: Instant::now(),
             pos: None,
         }
     }
@@ -461,6 +486,10 @@ impl Connector {
             self.sh.log(&format!("reorg: a branch from height {fork} with more work replaces {} headers", htip - fork));
             if fork < self.sh.ctip.load(Ordering::SeqCst) {
                 self.disconnect_to(fork);
+            }
+            // staged: the raw blocks above the fork are of the old branch; they come again
+            if self.sh.staged && fork < self.sh.stored.load(Ordering::SeqCst) {
+                self.sh.stored.store(fork, Ordering::SeqCst);
             }
             self.sh.reset_from(fork + 1);
         }
@@ -597,8 +626,15 @@ impl Connector {
         }
         let raw_len = raw.len() as u64;
         let st = self.store();
-        st.put_block(height, &raw);
-        st.put_undo(height, &encode_undo(&undo));
+        if self.sh.staged {
+            // the raw block is on disk already (init stage); undo only for the last few hundred blocks
+            if height + crate::stage::UNDO_KEEP > self.sh.stored.load(Ordering::SeqCst) {
+                self.undo_pending.insert(height, encode_undo(&undo));
+            }
+        } else {
+            st.put_block(height, &raw);
+            st.put_undo(height, &encode_undo(&undo));
+        }
         // No transaction index (fixed rule since 2026-11-17): the database holds only the unspent coins.
         self.idx_marks.push((height, self.idx_data.len(), self.idx_watch.len()));
         if index_on {
@@ -621,7 +657,9 @@ impl Connector {
         self.inputs_seen += spent.iter().map(|s| s.len() as u64).sum::<u64>();
         self.sh.ctip.store(height, Ordering::SeqCst);
         let _ = id;
-        let flags = if p.format.tx_time {
+        let flags = if self.sh.staged && self.sh.stage.load(Ordering::SeqCst) < crate::stage::LIVE {
+            None // the history (index stage): proof of work is trusted, as with assume-valid
+        } else if p.format.tx_time {
             Some(crate::kotia::script_flags(b.header.time))
         } else if self.assumed_valid(height) {
             None
@@ -748,6 +786,18 @@ impl Connector {
         self.idx_data = Vec::new();
         self.idx_watch.clear();
         self.idx_marks.clear();
+        if self.sh.staged {
+            for (h, u) in std::mem::take(&mut self.undo_pending) {
+                st.undo_db.put(&mut w, &h.to_be_bytes(), &u).unwrap();
+            }
+            // keep only the last UNDO_KEEP blocks' undo
+            let below = ctip.saturating_sub(crate::stage::UNDO_KEEP);
+            let old: Vec<u32> = st.undo_db.iter(&w).unwrap().filter_map(|x| x.ok()).map(|(k, _)| u32::from_be_bytes(k.try_into().unwrap())).take_while(|h| *h < below).collect();
+            for h in old {
+                let _ = st.undo_db.delete(&mut w, &h.to_be_bytes());
+            }
+            st.meta.put(&mut w, b"stored", &self.sh.stored.load(Ordering::SeqCst).to_le_bytes()).unwrap();
+        }
         st.meta.put(&mut w, b"tip", &ctip.to_le_bytes()).unwrap();
         if t0.elapsed() > Duration::from_secs(10) {
             self.sh.log(&format!("writing coins at {ctip}: committing"));
@@ -775,7 +825,7 @@ impl Connector {
         while h > to {
             let raw = st.block(h).expect("stored block");
             let b = Block::parse_with(&raw, &p.format).expect("stored block parses");
-            let undo = decode_undo(&st.undo(h).expect("undo")).expect("undo parses");
+            let undo = decode_undo(&self.undo_of(h).unwrap_or_else(|| self.fatal(h, "a reorg deeper than the undo records kept"))).expect("undo parses");
             let mut w = st.env.write_txn().unwrap();
             let index_on = crate::index::on();
             for (i, tx) in b.txs.iter().enumerate().rev() {
@@ -902,7 +952,7 @@ impl Connector {
         while h > to {
             let raw = st.block(h).expect("connected block in the file");
             let b = Block::parse_with(&raw, &p.format).expect("connected block parses");
-            let undo = decode_undo(&st.undo(h).expect("undo of a connected block")).expect("undo parses");
+            let undo = decode_undo(&self.undo_of(h).expect("undo of a connected block")).expect("undo parses");
             let index_on = crate::index::on();
             let created: Vec<(OutKey, Option<crate::index::AKey>)> = b
                 .txs
@@ -933,8 +983,180 @@ impl Connector {
         self.sh.ctip.store(to, Ordering::SeqCst);
     }
 
+    /// The undo record of block `h`: not yet written, in the short undo table (staged), or in undo.dat
+    fn undo_of(&self, h: u32) -> Option<Vec<u8>> {
+        if !self.sh.staged {
+            return self.store().undo(h);
+        }
+        if let Some(u) = self.undo_pending.get(&h) {
+            return Some(u.clone());
+        }
+        let st = self.store();
+        let r = st.env.read_txn().ok()?;
+        st.undo_db.get(&r, &h.to_be_bytes()).ok().flatten().map(|v| v.to_vec())
+    }
+
+    fn handle(&mut self, m: Msg) {
+        match m {
+            Msg::Headers(batch, reply) => {
+                let r = self.apply_headers(batch);
+                let _ = reply.send(r);
+            }
+            Msg::Block(h, id, Ok(b), raw) => self.take_block(h, id, b, raw),
+            Msg::Block(h, id, Err(why), raw) => {
+                self.sh.inflight.fetch_sub(raw.len() as u64, Ordering::SeqCst);
+                let n = self.retries.entry(h).or_insert(0);
+                *n += 1;
+                self.sh.log(&format!("block {h} from a peer is unusable ({why}), asking again"));
+                if *n > 5 {
+                    self.fatal(h, &why);
+                }
+                self.sh.requeue(vec![(h, id)]);
+            }
+            Msg::Scripts(h, r) => {
+                if let Err(e) = r {
+                    self.fatal(h, &format!("tx {}: {}", e.tx.to_hex(), e.why));
+                }
+                self.done.insert(h);
+                if let Some(b) = self.script_sizes.remove(&h) {
+                    self.sh.script_bytes.fetch_sub(b, Ordering::SeqCst);
+                }
+                self.advance_verified();
+            }
+            Msg::Flush(s) => self.want_flush.push(s),
+        }
+    }
+
+    /// Write the raw blocks that came in order (staged: they go to disk as they come, nothing else is done with them
+    /// in the init stage); the count reaches the meta table now and then (and at every flush)
+    fn store_downloaded(&mut self) {
+        let st = self.store();
+        let mut stored = self.sh.stored.load(Ordering::SeqCst);
+        let start = stored;
+        while let Some((_, _, raw)) = self.pending.remove(&(stored + 1)) {
+            st.put_block(stored + 1, &raw);
+            self.sh.inflight.fetch_sub(raw.len() as u64, Ordering::SeqCst);
+            stored += 1;
+        }
+        if stored != start {
+            self.sh.stored.store(stored, Ordering::SeqCst);
+            self.sh.wake();
+        }
+        if self.stored_at.elapsed() > Duration::from_secs(10) && st.get_meta_u32("stored") != Some(stored) {
+            self.write_stored();
+        }
+    }
+
+    fn write_stored(&mut self) {
+        let st = self.store();
+        st.sync_files();
+        let mut w = st.env.write_txn().unwrap();
+        st.meta.put(&mut w, b"stored", &self.sh.stored.load(Ordering::SeqCst).to_le_bytes()).unwrap();
+        w.commit().unwrap();
+        self.stored_at = Instant::now();
+    }
+
+    /// The staged chain (stage.rs): init -> index -> live
+    pub fn run_staged(mut self) {
+        let mut moved = (self.sh.stored.load(Ordering::SeqCst), Instant::now());
+        loop {
+            if self.sh.stop.load(Ordering::Relaxed) {
+                self.store_downloaded();
+                self.write_stored();
+                self.stop_now();
+                crate::stage::release(&self.sh);
+                return;
+            }
+            self.store_downloaded();
+            let st = self.store();
+            let (stored, htip) = (self.sh.stored.load(Ordering::SeqCst), self.sh.htip.load(Ordering::SeqCst));
+            let stage = self.sh.stage.load(Ordering::SeqCst);
+            // init -> index: every block of the peers' best chain is on disk
+            if stage == crate::stage::INIT && htip > 0 && stored == htip && self.sh.headers_done.load(Ordering::SeqCst) {
+                self.write_stored();
+                crate::stage::set(&self.sh, crate::stage::INDEX);
+                crate::stage::release(&self.sh);
+                self.sh.log(&format!("init done: {stored} blocks on disk in {:.0}s; index pass from block {}", self.sh.started.elapsed().as_secs_f64(), self.sh.ctip.load(Ordering::SeqCst) + 1));
+            }
+            // index and live: connect the blocks on disk, in order
+            if self.sh.stage.load(Ordering::SeqCst) >= crate::stage::INDEX {
+                loop {
+                    let (ctip, vtip) = (self.sh.ctip.load(Ordering::SeqCst), self.sh.vtip.load(Ordering::SeqCst));
+                    let scripts_full = ctip > vtip && self.sh.script_bytes.load(Ordering::SeqCst) as usize >= self.sh.budget.cache_bytes / 2;
+                    if ctip >= self.sh.stored.load(Ordering::SeqCst) || self.sh.stop.load(Ordering::Relaxed) || self.draining
+                        || ctip - vtip >= self.sh.budget.script_window || scripts_full || self.cache_bytes >= self.sh.budget.cache_bytes {
+                        break;
+                    }
+                    let h = ctip + 1;
+                    let id = st.id_at(h).expect("header of a stored block");
+                    let raw = st.block(h).expect("stored block");
+                    let b = match crate::net::prep(self.sh.params, id, &raw) {
+                        Ok(b) => b,
+                        Err(e) => self.fatal(h, &format!("the block on disk: {e}")),
+                    };
+                    if let Err(why) = self.connect(h, id, b, raw) {
+                        self.fatal(h, &why);
+                    }
+                }
+                let (ctip, vtip) = (self.sh.ctip.load(Ordering::SeqCst), self.sh.vtip.load(Ordering::SeqCst));
+                if self.sh.stage.load(Ordering::SeqCst) == crate::stage::INDEX && ctip == self.sh.stored.load(Ordering::SeqCst) && ctip == vtip && ctip == self.sh.htip.load(Ordering::SeqCst) {
+                    self.flush();
+                    crate::stage::set(&self.sh, crate::stage::LIVE);
+                    self.sh.log(&format!("index pass done at block {ctip} ({:.0}s since start); live: every new block fully checked", self.sh.started.elapsed().as_secs_f64()));
+                }
+            }
+            let (ctip, vtip, flushed) = (self.sh.ctip.load(Ordering::SeqCst), self.sh.vtip.load(Ordering::SeqCst), self.sh.flushed.load(Ordering::SeqCst));
+            let stored = self.sh.stored.load(Ordering::SeqCst);
+            let live = self.sh.stage.load(Ordering::SeqCst) == crate::stage::LIVE;
+            let want = self.cache_bytes >= self.sh.budget.cache_bytes
+                || ctip >= flushed + 100_000
+                || (ctip == stored && ctip > flushed && (live || ctip == htip))
+                || !self.want_flush.is_empty();
+            self.draining = want;
+            if want && vtip == ctip {
+                self.flush();
+                self.draining = false;
+            }
+            // a block that never comes: ask for it again
+            if stored != moved.0 {
+                moved = (stored, Instant::now());
+            } else if !self.pending.is_empty() && moved.1.elapsed() > Duration::from_secs(15) {
+                let first = *self.pending.keys().next().unwrap();
+                let gap: Vec<(u32, Hash256)> = (stored + 1..first.min(stored + 65)).filter_map(|h| st.id_at(h).map(|id| (h, id))).collect();
+                if !gap.is_empty() {
+                    self.stalls += 1;
+                    self.sh.log(&format!("blocks {}..{} did not come in 15 s, asking again (stall {})", gap[0].0, gap[gap.len() - 1].0, self.stalls));
+                    self.sh.requeue(gap);
+                }
+                moved.1 = Instant::now();
+            }
+            let every = if live && flushed == ctip { 300 } else { 15 };
+            if self.last_log.elapsed() >= Duration::from_secs(every) {
+                let secs = self.last_log.elapsed().as_secs_f64();
+                self.sh.log(&format!(
+                    "{} | headers {htip} | on disk {stored} | indexed {ctip} ({:.0}/s) | scripts ok {vtip} | written {flushed} | cache {} MB | waiting {} blocks ({} MB) | {}",
+                    crate::stage::name(self.sh.stage.load(Ordering::SeqCst)),
+                    (ctip - self.last_log_ctip) as f64 / secs,
+                    self.cache_bytes >> 20,
+                    self.pending.len(),
+                    self.sh.inflight.load(Ordering::SeqCst) >> 20,
+                    crate::mem()
+                ));
+                self.last_log = Instant::now();
+                self.last_log_ctip = ctip;
+            }
+            if let Ok(m) = self.rx.recv_timeout(Duration::from_millis(100)) {
+                self.handle(m);
+                // a burst of downloads: take them all before looking around again
+                while let Ok(m) = self.rx.try_recv() {
+                    self.handle(m);
+                }
+            }
+        }
+    }
+
     fn take_block(&mut self, h: u32, id: Hash256, b: Arc<Block>, raw: Vec<u8>) {
-        if h <= self.sh.ctip.load(Ordering::SeqCst) || self.store().id_at(h) != Some(id) {
+        if h <= self.sh.base() || self.store().id_at(h) != Some(id) {
             self.sh.inflight.fetch_sub(raw.len() as u64, Ordering::SeqCst);
             return;
         }

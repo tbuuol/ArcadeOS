@@ -8,6 +8,8 @@ publish = false
 
 [dependencies]
 arcade-chain = { path = "vendor/arcade-chain" }
+# the arcade's rules (@names, arcm, inscriptions/apps/swaps), the same code arcadeos-admin uses
+arcrules = { path = "../arcrules" }
 bitcoinconsensus = { path = "vendor/bitcoinconsensus" }
 heed = "0.20"
 rayon = "1"
@@ -22,5 +24,6 @@ k256 = { version = "0.13", features = ["ecdsa"] }
 opt-level = 3
 lto = "thin"
 codegen-units = 4
-panic = "abort"
+# unwind: a panic in one chain stops that chain only (stage.rs / main.rs run_chain), not the others
+panic = "unwind"
 debug = false

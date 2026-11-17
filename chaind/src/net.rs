@@ -81,6 +81,7 @@ pub fn header_thread(params: &'static ChainParams, sh: Arc<Shared>, to_node: Sen
                 }
             };
             if entries.is_empty() {
+                sh.headers_done.store(true, Ordering::SeqCst);
                 // caught up: look again in a while, or as soon as a peer tells of a new block
                 for _ in 0..20 {
                     if sh.block_hint.swap(false, Ordering::SeqCst) || sh.stop.load(Ordering::Relaxed) {

@@ -76,6 +76,10 @@ impl Mempool {
 /// Check a transaction against the chain and the mempool, and take it in. Ok(txid) or Core's reason.
 pub fn accept(sh: &Shared, raw: &[u8]) -> Result<Hash256, String> {
     let p = sh.params;
+    // staged: the coin set is complete only once the index pass is done
+    if sh.staged && sh.stage.load(Ordering::SeqCst) != crate::stage::LIVE {
+        return Err(format!("the node is still loading the chain ({})", crate::stage::name(sh.stage.load(Ordering::SeqCst))));
+    }
     let tx = Tx::parse_with(raw, &p.format).map_err(|_| "TX decode failed".to_string())?;
     if tx.is_coinbase() {
         return Err("coinbase".into());

@@ -206,6 +206,8 @@ pub struct Store {
     pub addr: Database<Bytes, Bytes>,
     pub data: Database<Bytes, Bytes>,
     pub watch: Database<Bytes, Bytes>,
+    /// staged chains (stage.rs): undo records of the last few hundred blocks only (height BE -> record)
+    pub undo_db: Database<Bytes, Bytes>,
     headers: File,
     blocks: File,
     blkpos: File,
@@ -232,7 +234,7 @@ impl Store {
         // free list after a big write: hundreds of MB of the process' own memory). What is dirty is page cache.
         let env = unsafe {
             let mut o = EnvOpenOptions::new();
-            o.map_size(64 << 30).max_dbs(8).flags(heed::EnvFlags::WRITE_MAP);
+            o.map_size(64 << 30).max_dbs(12).flags(heed::EnvFlags::WRITE_MAP);
             o.open(dir.join("chain.lmdb"))
         }
             .map_err(|e| format!("lmdb: {e}"))?;
@@ -244,6 +246,7 @@ impl Store {
         let addr = env.create_database(&mut w, Some("addr")).map_err(|e| e.to_string())?;
         let data = env.create_database(&mut w, Some("data")).map_err(|e| e.to_string())?;
         let watch = env.create_database(&mut w, Some("watch")).map_err(|e| e.to_string())?;
+        let undo_db = env.create_database(&mut w, Some("undo")).map_err(|e| e.to_string())?;
         // the record format: what the directory has, 2 for a new one
         let f_now = match meta.get(&w, b"fmt").map_err(|e| e.to_string())? {
             Some(v) => v.first().copied().unwrap_or(1),
@@ -269,6 +272,7 @@ impl Store {
             addr,
             data,
             watch,
+            undo_db,
             headers: f("headers.dat")?,
             blocks,
             blkpos: f("blkpos.dat")?,

@@ -326,7 +326,9 @@ fn call(sh: &Shared, m: &str, p: &[Value], tn: &Sender<Msg>) -> R {
                 "difficulty": difficulty(best.1.bits), "mediantime": best.1.time,
                 "verificationprogress": if htip > 0 { tip as f64 / htip as f64 } else { 0.0 },
                 "initialblockdownload": tip + 6 < htip, "pruned": false,
-                "chaind": {"headers_checked": checked, "network_height": net, "scripts_verified_to": sh.vtip.load(Ordering::SeqCst), "written_to": sh.flushed.load(Ordering::SeqCst)},
+                "chaind": {"headers_checked": checked, "network_height": net, "scripts_verified_to": sh.vtip.load(Ordering::SeqCst), "written_to": sh.flushed.load(Ordering::SeqCst),
+                    "stage": if sh.staged { json!(crate::stage::name(sh.stage.load(Ordering::SeqCst))) } else { Value::Null },
+                    "blocks_on_disk": if sh.staged { json!(sh.stored.load(Ordering::SeqCst)) } else { Value::Null }},
             }))
         }
         "getblockheader" => {
@@ -596,6 +598,25 @@ fn call(sh: &Shared, m: &str, p: &[Value], tn: &Sender<Msg>) -> R {
             }
             let w = sh.watch.lock().unwrap();
             Ok(Value::Object(ids.iter().map(|t| (t.to_hex(), json!(w.get(t).copied().unwrap_or(0)))).collect()))
+        }
+        // the chain's stage and how far each part is (stage.rs): init -> index -> live
+        "getstageinfo" => {
+            let net = sh.network_height();
+            Ok(json!({"chain": sh.params.name, "staged": sh.staged, "stage": crate::stage::name(if sh.staged { sh.stage.load(Ordering::SeqCst) } else { crate::stage::LIVE }),
+                "headers": sh.htip.load(Ordering::SeqCst), "network_height": net, "blocks_on_disk": sh.base(), "indexed": tip,
+                "scripts_verified": sh.vtip.load(Ordering::SeqCst), "written": sh.flushed.load(Ordering::SeqCst),
+                "init_slot": crate::stage::init_holder(), "arcade": crate::arcade::info(sh)}))
+        }
+        // CHAIND_INDEX: the arcade's index (arcade.rs) for arcadeos-admin
+        "arcadeinfo" if crate::index::on() => Ok(crate::arcade::info(sh)),
+        "arcadestate" if crate::index::on() => {
+            let kind = p.first().and_then(|v| v.as_str()).unwrap_or("");
+            crate::arcade::state(sh, kind, p.get(1).and_then(|v| v.as_u64())).map_err(|e| (-8, e))
+        }
+        "getinscriptioncontent" if crate::index::on() => {
+            let t = p.first().and_then(|v| v.as_str()).unwrap_or("");
+            let (ctype, body) = crate::arcade::content(sh, t).map_err(|(c, e)| (-(c as i64), e))?;
+            Ok(json!({"type": ctype, "hex": hex::encode(body)}))
         }
         "uptime" => Ok(json!(sh.started.elapsed().as_secs())),
         "stop" => {

@@ -20,6 +20,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
+use arcrules::names::Index;
+use arcrules::{b58check, dsha, hash160, op_return_data, op_return_script, parse_tag_data, script_address, sha256, validate_tag,
+    ACTIVATION, ANYDATA, COIN, INSC, KIND_CLAIM, KIND_TRANSFER, MARKER, P2SH, PKH};
 
 mod public;
 mod utxo;
@@ -43,23 +46,10 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 // ------------------------------------------------------------------ Pepecoin-Testnet und Arcade-Regeln
-const PKH: u8 = 113; // Pepecoin-Testnet P2PKH
-const P2SH: u8 = 196;
-const ACTIVATION: u64 = 1_496_133; // dogecoin-arcade config.py TESTNET.activation_height
-const MARKER: &[u8] = b"arcd"; // config.py MARKER (Class C: OP_RETURN marker || payload)
-const ANYDATA: u16 = 200; // payload.py AnyData (Omni-Kopf: version u16 BE, type u16 BE)
-const INSC: &[u8] = b"INSC"; // inscriptions.py MAGIC, VERSION 1
-const KIND_CLAIM: u8 = 3;
-const KIND_TRANSFER: u8 = 4;
-const COIN: u64 = 100_000_000;
 const MIN_FEE_PER_KB: u64 = COIN / 100; // fees.py MIN_FEE_PER_KB
 const DUST: u64 = COIN / 100; // fees.py DUST_LIMIT
 const SIG_MAGIC: &str = "Pepecoin Signed Message:\n";
 const OWNER_MOST_DAYS: u64 = 400; // owner.py MOST_DAYS
-const RESERVED: &[&str] = &[
-    "admin", "administrator", "arcade", "dogecoinarcade", "support", "help", "official", "system", "root",
-    "moderator", "mod", "staff", "team", "pepecoin", "dogecoin", "null", "none", "anonymous", "me", "you",
-];
 
 struct Cfg {
     listen: String,
@@ -83,34 +73,8 @@ fn log(msg: &str) {
 }
 
 // ------------------------------------------------------------------ Hashes, Adressen, Signaturen
-fn sha256(b: &[u8]) -> [u8; 32] {
-    Sha256::digest(b).into()
-}
-fn dsha(b: &[u8]) -> [u8; 32] {
-    sha256(&sha256(b))
-}
-fn hash160(b: &[u8]) -> [u8; 20] {
-    Ripemd160::digest(sha256(b)).into()
-}
-fn b58check(version: u8, payload: &[u8]) -> String {
-    let mut v = vec![version];
-    v.extend_from_slice(payload);
-    let c = dsha(&v);
-    v.extend_from_slice(&c[..4]);
-    bs58::encode(v).into_string()
-}
 fn p2pkh_script(h: &[u8; 20]) -> String {
     format!("76a914{}88ac", hex::encode(h))
-}
-/// Adresse aus einem Ausgabe-Skript (nur P2PKH und P2SH, wie die Arcades als Absender zulassen)
-fn script_address(spk: &[u8]) -> Option<String> {
-    if spk.len() == 25 && spk[0] == 0x76 && spk[1] == 0xa9 && spk[2] == 0x14 && spk[23] == 0x88 && spk[24] == 0xac {
-        return Some(b58check(PKH, &spk[3..23]));
-    }
-    if spk.len() == 23 && spk[0] == 0xa9 && spk[1] == 0x14 && spk[22] == 0x87 {
-        return Some(b58check(P2SH, &spk[2..22]));
-    }
-    None
 }
 fn varint(n: usize) -> Vec<u8> {
     if n < 0xfd {
@@ -146,22 +110,6 @@ fn verify_message(sig_b64: &str, message: &str, address: &str) -> bool {
 }
 
 // ------------------------------------------------------------------ @name-Regeln (tags.py)
-fn validate_tag(input: &str) -> Result<String, String> {
-    let t = input.trim().trim_start_matches('@').to_lowercase();
-    if t.len() < 2 {
-        return Err("Ein @name braucht mindestens 2 Zeichen.".into());
-    }
-    if t.len() > 24 {
-        return Err("Ein @name hat hoechstens 24 Zeichen.".into());
-    }
-    if !t.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_') {
-        return Err("Nur Kleinbuchstaben, Ziffern und _ (kein Bindestrich, kein Punkt).".into());
-    }
-    if RESERVED.contains(&t.as_str()) {
-        return Err(format!("@{t} ist reserviert (wirkt offiziell)."));
-    }
-    Ok(t)
-}
 /// OP_RETURN-Daten eines Claims: marker || Omni(version 0, type 200) || INSC 1 kind len tag
 fn tag_data(tag: &str, kind: u8) -> Vec<u8> {
     let mut d = MARKER.to_vec();
@@ -172,46 +120,7 @@ fn tag_data(tag: &str, kind: u8) -> Vec<u8> {
     d.extend_from_slice(tag.as_bytes());
     d
 }
-/// (kind, tag) aus den OP_RETURN-Daten, wenn es ein gueltiger Tag-Eintrag ist
-fn parse_tag_data(d: &[u8]) -> Option<(u8, String)> {
-    let p = d.strip_prefix(MARKER)?;
-    if p.len() < 4 + 7 || u16::from_be_bytes([p[2], p[3]]) != ANYDATA {
-        return None;
-    }
-    let a = &p[4..];
-    if &a[..4] != INSC || a[4] != 1 || !(a[5] == KIND_CLAIM || a[5] == KIND_TRANSFER) {
-        return None;
-    }
-    let len = a[6] as usize;
-    let raw = a.get(7..7 + len)?;
-    let tag = std::str::from_utf8(raw).ok()?;
-    match validate_tag(tag) {
-        Ok(t) if t == tag => Some((a[5], t)),
-        _ => None,
-    }
-}
-/// Daten des ersten Pushes nach OP_RETURN
-fn op_return_data(spk: &[u8]) -> Option<Vec<u8>> {
-    if spk.first() != Some(&0x6a) || spk.len() < 2 {
-        return None;
-    }
-    let (n, at) = match spk[1] {
-        n @ 1..=75 => (n as usize, 2),
-        0x4c => (*spk.get(2)? as usize, 3),
-        _ => return None,
-    };
-    spk.get(at..at + n).map(|s| s.to_vec())
-}
 
-/// Gegenstueck: OP_RETURN mit einem Datenpush. Bis 75 Bytes direkte Laenge, darueber OP_PUSHDATA1 (0x4c) -
-/// sonst waere z. B. 0x50 kein Push, sondern OP_RESERVED, und keine Arcade koennte die Daten lesen.
-fn op_return_script(d: &[u8]) -> String {
-    if d.len() <= 75 {
-        format!("6a{:02x}{}", d.len(), hex::encode(d))
-    } else {
-        format!("6a4c{:02x}{}", d.len(), hex::encode(d))
-    }
-}
 
 // ------------------------------------------------------------------ RPC zum Pepecoin-Knoten
 fn rpc(cfg: &Cfg, method: &str, params: Value) -> Result<Value, String> {
@@ -247,61 +156,7 @@ fn rpc_post(cfg: &Cfg, body: &str) -> Result<Value, String> {
 }
 
 // ------------------------------------------------------------------ Zustand
-#[derive(Default)]
-struct Index {
-    height: u64,
-    hash: String,
-    tags: BTreeMap<String, (String, String, u64)>, // tag -> (Adresse, txid, Hoehe)
-    by_addr: HashMap<String, String>,
-}
 
-impl Index {
-    fn load(path: &PathBuf) -> Index {
-        let mut ix = Index { height: ACTIVATION - 1, ..Default::default() };
-        if let Ok(v) = std::fs::read_to_string(path).map(|s| serde_json::from_str::<Value>(&s).unwrap_or(Value::Null)) {
-            if let (Some(h), Some(hash), Some(t)) = (v["height"].as_u64(), v["hash"].as_str(), v["tags"].as_object()) {
-                ix.height = h;
-                ix.hash = hash.to_string();
-                for (tag, e) in t {
-                    let (a, tx, ht) = (e[0].as_str().unwrap_or(""), e[1].as_str().unwrap_or(""), e[2].as_u64().unwrap_or(0));
-                    ix.tags.insert(tag.clone(), (a.into(), tx.into(), ht));
-                    ix.by_addr.insert(a.into(), tag.clone());
-                }
-            }
-        }
-        ix
-    }
-    fn save(&self, path: &PathBuf) {
-        let tags: serde_json::Map<String, Value> =
-            self.tags.iter().map(|(t, (a, tx, h))| (t.clone(), json!([a, tx, h]))).collect();
-        let tmp = path.with_extension("new");
-        if std::fs::write(&tmp, json!({"height": self.height, "hash": self.hash, "tags": tags}).to_string()).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
-        }
-    }
-    /// Regeln wie dogecoin-arcade state.py _tag
-    fn apply(&mut self, kind: u8, tag: &str, sender: &str, reference: Option<&str>, txid: &str, height: u64) {
-        let held = self.tags.get(tag).map(|e| e.0.clone());
-        if kind == KIND_TRANSFER {
-            let Some(to) = reference else { return };
-            if held.as_deref() != Some(sender) || to == sender || self.by_addr.contains_key(to) {
-                return;
-            }
-            self.by_addr.remove(sender);
-            self.tags.insert(tag.into(), (to.into(), txid.into(), height));
-            self.by_addr.insert(to.into(), tag.into());
-            return;
-        }
-        if held.is_some() {
-            return; // vergeben (oder schon die eigene)
-        }
-        if let Some(old) = self.by_addr.remove(sender) {
-            self.tags.remove(&old); // neuer Name gibt den alten frei
-        }
-        self.tags.insert(tag.into(), (sender.into(), txid.into(), height));
-        self.by_addr.insert(sender.into(), tag.into());
-    }
-}
 
 struct App {
     cfg: Cfg,

@@ -37,6 +37,8 @@ mod relay;
 mod wallet;
 mod node;
 mod index;
+mod stage;
+mod arcade;
 mod rpc;
 mod rules;
 mod stake;
@@ -305,6 +307,14 @@ fn main() {
             }
         });
     }
-    node::Connector::new(sh.clone(), rx, tx).run();
+    if crate::index::on() {
+        arcade::start(sh.clone(), dir.clone());
+    }
+    if sh.staged {
+        sh.log(&format!("staged: {} (raw blocks on disk to {})", stage::name(sh.stage.load(Ordering::SeqCst)), sh.stored.load(Ordering::SeqCst)));
+        node::Connector::new(sh.clone(), rx, tx).run_staged();
+    } else {
+        node::Connector::new(sh.clone(), rx, tx).run();
+    }
     let _ = std::fs::remove_file(&cpath);
 }

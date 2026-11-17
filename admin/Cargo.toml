@@ -19,6 +19,8 @@ getrandom = "0.2"
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 # Pruefung geliehener Bloecke (Hash, Merkle, Arbeit): dieselben Regeln wie chaind
 arcade-chain = { path = "../chaind/vendor/arcade-chain" }
+# die Regeln der Arcade (Tx, @names, arcm, Inschriften/Apps/Tausch), dieselben wie in chaind
+arcrules = { path = "../arcrules" }
 
 [profile.release]
 opt-level = "s"
