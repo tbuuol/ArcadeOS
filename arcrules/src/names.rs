@@ -10,6 +10,14 @@ pub struct Index {
     pub hash: String,
     pub tags: BTreeMap<String, (String, String, u64)>, // tag -> (address, txid, height)
     pub by_addr: HashMap<String, String>,
+    /// chaind: what this block changed (old values first); None in arcadeos-admin
+    pub journal: Option<Journal>,
+}
+
+#[derive(Default, Clone)]
+pub struct Journal {
+    pub tags: BTreeMap<String, Option<(String, String, u64)>>,
+    pub by_addr: BTreeMap<String, Option<String>>,
 }
 
 impl Index {
@@ -42,8 +50,55 @@ impl Index {
             let _ = std::fs::rename(&tmp, path);
         }
     }
+    fn j_tag(&mut self, t: &str) {
+        if let Some(j) = self.journal.as_mut() {
+            if !j.tags.contains_key(t) {
+                j.tags.insert(t.to_string(), self.tags.get(t).cloned());
+            }
+        }
+    }
+    fn j_addr(&mut self, a: &str) {
+        if let Some(j) = self.journal.as_mut() {
+            if !j.by_addr.contains_key(a) {
+                j.by_addr.insert(a.to_string(), self.by_addr.get(a).cloned());
+            }
+        }
+    }
+
+    pub fn undo(&mut self, j: &Journal) {
+        for (t, old) in &j.tags {
+            match old {
+                Some(v) => {
+                    self.tags.insert(t.clone(), v.clone());
+                }
+                None => {
+                    self.tags.remove(t);
+                }
+            }
+        }
+        for (a, old) in &j.by_addr {
+            match old {
+                Some(v) => {
+                    self.by_addr.insert(a.clone(), v.clone());
+                }
+                None => {
+                    self.by_addr.remove(a);
+                }
+            }
+        }
+    }
+
     /// Rules as dogecoin-arcade state.py _tag
     pub fn apply(&mut self, kind: u8, tag: &str, sender: &str, reference: Option<&str>, txid: &str, height: u64) {
+        // every row this may touch, before it changes
+        self.j_tag(tag);
+        self.j_addr(sender);
+        if let Some(r) = reference {
+            self.j_addr(r);
+        }
+        if let Some(old) = self.by_addr.get(sender).cloned() {
+            self.j_tag(&old);
+        }
         let held = self.tags.get(tag).map(|e| e.0.clone());
         if kind == KIND_TRANSFER {
             let Some(to) = reference else { return };

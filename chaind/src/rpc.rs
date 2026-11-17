@@ -238,7 +238,7 @@ pub fn find_tx(sh: &Shared, txid: &Hash256) -> Option<(Vec<u8>, u32)> {
     let st = sh.store;
     let r = st.env.read_txn().ok()?;
     let tip = sh.ctip.load(Ordering::SeqCst);
-    for item in st.txi.prefix_iter(&r, &txid.0[..8]).ok()? {
+    for item in st.txi?.prefix_iter(&r, &txid.0[..8]).ok()? {
         let (k, v) = item.ok()?;
         let height = u32::from_be_bytes(k[8..12].try_into().ok()?);
         if height > tip {
@@ -272,6 +272,12 @@ fn call(sh: &Shared, m: &str, p: &[Value], tn: &Sender<Msg>) -> R {
     }
     let st = sh.store;
     let tip = sh.ctip.load(Ordering::SeqCst);
+    // CHAIND_INDEX: the arcade's tables (arcade.rs), asked per request by arcadeos-admin
+    if crate::index::on() {
+        if let Some(r) = crate::arcade::rpc(sh, m, p) {
+            return r;
+        }
+    }
     match m {
         "getblockcount" => Ok(json!(tip)),
         "getbestblockhash" => Ok(json!(st.id_at(tip).map(|h| h.to_hex()))),
@@ -549,37 +555,6 @@ fn call(sh: &Shared, m: &str, p: &[Value], tn: &Sender<Msg>) -> R {
             }
             Ok(json!({"height": at, "coins": out}))
         }
-        // CHAIND_INDEX: blocks from..from+count-1 (at most up to what is written): their hash and parent, and each data
-        // transaction (OP_RETURN / bare multisig) raw, with the coins its inputs spent (value, script)
-        "getdatatxs" if crate::index::on() => {
-            let from = p.first().and_then(|v| v.as_u64()).ok_or((-8, "from height".to_string()))? as u32;
-            let count = p.get(1).and_then(|v| v.as_u64()).unwrap_or(100).clamp(1, 2000) as u32;
-            let at = sh.flushed.load(Ordering::SeqCst);
-            let r = st.env.read_txn().map_err(|e| (-1, e.to_string()))?;
-            let mut blocks = Vec::new();
-            let mut h = from.max(1);
-            while h <= at && h < from.max(1) + count {
-                let (id, hd) = st.header(h).ok_or((-1, format!("no header {h}")))?;
-                let mut recs: Vec<(u16, Vec<(u64, Vec<u8>)>)> = Vec::new();
-                for item in st.data.prefix_iter(&r, &h.to_be_bytes()).map_err(|e| (-1, e.to_string()))? {
-                    let (k, v) = item.map_err(|e| (-1, e.to_string()))?;
-                    let pos = u16::from_be_bytes(k[4..6].try_into().unwrap());
-                    recs.push((pos, crate::index::decode_inputs(v).ok_or((-1, format!("data record {h}/{pos}")))?));
-                }
-                let mut txs = Vec::new();
-                if !recs.is_empty() {
-                    let b = Block::parse_with(&st.block(h).ok_or((-1, format!("no block {h}")))?, &sh.params.format).map_err(|e| (-1, e.to_string()))?;
-                    for (pos, ins) in recs {
-                        let t = b.txs.get(pos as usize).ok_or((-1, format!("no tx {h}/{pos}")))?;
-                        txs.push(json!({"pos": pos, "txid": t.txid.to_hex(), "hex": hex::encode(&t.raw),
-                            "ins": ins.iter().map(|(v, s)| json!([v, hex::encode(s)])).collect::<Vec<_>>()}));
-                    }
-                }
-                blocks.push(json!({"height": h, "hash": id.to_hex(), "prev": hd.prev.to_hex(), "time": hd.time, "txs": txs}));
-                h += 1;
-            }
-            Ok(json!({"tip": at, "blocks": blocks}))
-        }
         // CHAIND_INDEX: watch the box's own transactions (sends through this RPC are watched by themselves); answers
         // each one's block height (0: not in a block yet). Only from now on: one already in a block is found by the
         // pass only when it reads that block again (a new index).
@@ -606,18 +581,7 @@ fn call(sh: &Shared, m: &str, p: &[Value], tn: &Sender<Msg>) -> R {
                 "phase": if sh.staged { json!(crate::stage::phase_name(sh)) } else { Value::Null }, "phase_target": sh.phase_target.load(Ordering::SeqCst),
                 "headers": sh.htip.load(Ordering::SeqCst), "network_height": net, "blocks_on_disk": sh.base(), "indexed": tip,
                 "scripts_verified": sh.vtip.load(Ordering::SeqCst), "written": sh.flushed.load(Ordering::SeqCst),
-                "init_slot": crate::stage::init_holder(), "arcade": crate::arcade::info(sh)}))
-        }
-        // CHAIND_INDEX: the arcade's index (arcade.rs) for arcadeos-admin
-        "arcadeinfo" if crate::index::on() => Ok(crate::arcade::info(sh)),
-        "arcadestate" if crate::index::on() => {
-            let kind = p.first().and_then(|v| v.as_str()).unwrap_or("");
-            crate::arcade::state(sh, kind, p.get(1).and_then(|v| v.as_u64())).map_err(|e| (-8, e))
-        }
-        "getinscriptioncontent" if crate::index::on() => {
-            let t = p.first().and_then(|v| v.as_str()).unwrap_or("");
-            let (ctype, body) = crate::arcade::content(sh, t).map_err(|(c, e)| (-(c as i64), e))?;
-            Ok(json!({"type": ctype, "hex": hex::encode(body)}))
+                "init_slot": crate::stage::init_holder()}))
         }
         "uptime" => Ok(json!(sh.started.elapsed().as_secs())),
         "stop" => {

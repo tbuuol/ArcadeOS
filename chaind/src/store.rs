@@ -199,22 +199,32 @@ pub fn get_varint(b: &[u8]) -> Option<(u64, usize)> {
 pub struct Store {
     pub env: Env,
     pub meta: Database<Bytes, Bytes>,
-    pub hidx: Database<Bytes, Bytes>,
     pub coins: Database<Bytes, Bytes>,
-    pub txi: Database<Bytes, Bytes>,
+    /// the transaction index of old directories (dropped at start; not in a staged chain's directory)
+    pub txi: Option<Database<Bytes, Bytes>>,
     /// CHAIND_INDEX (index.rs): address + outpoint, data transactions' inputs, watched transactions
     pub addr: Database<Bytes, Bytes>,
-    pub data: Database<Bytes, Bytes>,
     pub watch: Database<Bytes, Bytes>,
+    /// the arcade's tables (arcade.rs)
+    pub insc: Database<Bytes, Bytes>,
+    pub insc_n: Database<Bytes, Bytes>,
+    pub insc_o: Database<Bytes, Bytes>,
+    pub card: Database<Bytes, Bytes>,
+    pub pend: Database<Bytes, Bytes>,
+    pub tag: Database<Bytes, Bytes>,
+    pub tag_a: Database<Bytes, Bytes>,
+    pub msg: Database<Bytes, Bytes>,
+    pub key: Database<Bytes, Bytes>,
     /// staged chains (stage.rs): undo records of the last few hundred blocks only (height BE -> record)
     pub undo_db: Database<Bytes, Bytes>,
     headers: File,
     blocks: File,
     blkpos: File,
-    undo: File,
-    undopos: File,
+    /// undo.dat / undopos.dat: chains that are not staged (a staged chain keeps the last blocks' undo in LMDB)
+    undo: Option<File>,
+    undopos: Option<File>,
     /// Kotia: per height the stake modifier after the block and whether it was staked (33 bytes)
-    modifiers: File,
+    modifiers: Option<File>,
     pub blocks_len: std::sync::atomic::AtomicU64,
     pub undo_len: std::sync::atomic::AtomicU64,
     /// block id (first 8 bytes) -> height on the best chain; rebuilt from headers.dat at start (a random-key
@@ -234,19 +244,22 @@ impl Store {
         // free list after a big write: hundreds of MB of the process' own memory). What is dirty is page cache.
         let env = unsafe {
             let mut o = EnvOpenOptions::new();
-            o.map_size(64 << 30).max_dbs(12).flags(heed::EnvFlags::WRITE_MAP);
+            o.map_size(64 << 30).max_dbs(20).flags(heed::EnvFlags::WRITE_MAP);
             o.open(dir.join("chain.lmdb"))
         }
             .map_err(|e| format!("lmdb: {e}"))?;
         let mut w = env.write_txn().map_err(|e| e.to_string())?;
         let meta: Database<Bytes, Bytes> = env.create_database(&mut w, Some("meta")).map_err(|e| e.to_string())?;
-        let hidx = env.create_database(&mut w, Some("hidx")).map_err(|e| e.to_string())?;
         let coins = env.create_database(&mut w, Some("coins")).map_err(|e| e.to_string())?;
-        let txi = env.create_database(&mut w, Some("txi")).map_err(|e| e.to_string())?;
+        // a staged chain's directory has no legacy tables; an old one keeps its txi until it is dropped
+        let staged = crate::stage::on();
+        let txi = if staged { None } else { Some(env.create_database(&mut w, Some("txi")).map_err(|e| e.to_string())?) };
         let addr = env.create_database(&mut w, Some("addr")).map_err(|e| e.to_string())?;
-        let data = env.create_database(&mut w, Some("data")).map_err(|e| e.to_string())?;
         let watch = env.create_database(&mut w, Some("watch")).map_err(|e| e.to_string())?;
         let undo_db = env.create_database(&mut w, Some("undo")).map_err(|e| e.to_string())?;
+        let mut t = |n: &str| env.create_database(&mut w, Some(n)).map_err(|e| e.to_string());
+        let (insc, insc_n, insc_o, card, pend, tag, tag_a, msg, key) =
+            (t("insc")?, t("insc_n")?, t("insc_o")?, t("card")?, t("pend")?, t("tag")?, t("tag_a")?, t("msg")?, t("key")?);
         // the record format: what the directory has, 2 for a new one
         let f_now = match meta.get(&w, b"fmt").map_err(|e| e.to_string())? {
             Some(v) => v.first().copied().unwrap_or(1),
@@ -260,25 +273,35 @@ impl Store {
         FORMAT.store(f_now, std::sync::atomic::Ordering::Relaxed);
         w.commit().map_err(|e| e.to_string())?;
         let f = |n| open(dir, n).map_err(|e| format!("{n}: {e}"));
-        let (blocks, undo) = (f("blocks.dat")?, f("undo.dat")?);
+        let blocks = f("blocks.dat")?;
+        let (undo, undopos) = if staged { (None, None) } else { (Some(f("undo.dat")?), Some(f("undopos.dat")?)) };
         let bl = blocks.metadata().map_err(|e| e.to_string())?.len();
-        let ul = undo.metadata().map_err(|e| e.to_string())?.len();
+        let ul = undo.as_ref().map_or(Ok(0), |u| u.metadata().map(|m| m.len())).map_err(|e| e.to_string())?;
+        // the stake modifiers: PPCoin-style chains (Kotia) only
+        let modifiers = if txtime() { Some(f("modifiers.dat")?) } else { None };
         Ok(Store {
             env,
             meta,
-            hidx,
             coins,
             txi,
             addr,
-            data,
             watch,
             undo_db,
+            insc,
+            insc_n,
+            insc_o,
+            card,
+            pend,
+            tag,
+            tag_a,
+            msg,
+            key,
             headers: f("headers.dat")?,
             blocks,
             blkpos: f("blkpos.dat")?,
             undo,
-            undopos: f("undopos.dat")?,
-            modifiers: f("modifiers.dat")?,
+            undopos,
+            modifiers,
             blocks_len: bl.into(),
             undo_len: ul.into(),
             ids: RwLock::new(HashMap::new()),
@@ -344,23 +367,23 @@ impl Store {
         let mut r = [0u8; 33];
         r[..32].copy_from_slice(&m.0);
         r[32] = staked as u8;
-        self.modifiers.write_all_at(&r, height as u64 * 33).expect("modifiers.dat write");
+        self.modifiers.as_ref().expect("modifiers.dat (a PPCoin-style chain)").write_all_at(&r, height as u64 * 33).expect("modifiers.dat write");
     }
     pub fn modifier(&self, height: u32) -> Option<(Hash256, bool)> {
         let mut r = [0u8; 33];
-        self.modifiers.read_exact_at(&mut r, height as u64 * 33).ok()?;
+        self.modifiers.as_ref()?.read_exact_at(&mut r, height as u64 * 33).ok()?;
         Some((Hash256(r[..32].try_into().unwrap()), r[32] == 1))
     }
     pub fn put_undo(&self, height: u32, data: &[u8]) {
-        Self::append(&self.undo, &self.undo_len, &self.undopos, height, data)
+        Self::append(self.undo.as_ref().expect("undo.dat"), &self.undo_len, self.undopos.as_ref().expect("undopos.dat"), height, data)
     }
     pub fn undo(&self, height: u32) -> Option<Vec<u8>> {
-        Self::read(&self.undo, &self.undopos, height)
+        Self::read(self.undo.as_ref()?, self.undopos.as_ref()?, height)
     }
 
     /// Everything written to the files reaches the disk (before LMDB says the coins are at that tip).
     pub fn sync_files(&self) {
-        for f in [&self.headers, &self.blocks, &self.blkpos, &self.undo, &self.undopos, &self.modifiers] {
+        for f in [Some(&self.headers), Some(&self.blocks), Some(&self.blkpos), self.undo.as_ref(), self.undopos.as_ref(), self.modifiers.as_ref()].into_iter().flatten() {
             let _ = f.sync_data();
         }
     }

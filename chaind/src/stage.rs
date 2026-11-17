@@ -59,6 +59,11 @@ pub fn phase_name(sh: &Shared) -> &'static str {
     }
 }
 
+/// Init in the headers phase
+pub fn in_headers_phase(sh: &Shared) -> bool {
+    sh.staged && sh.stage.load(Ordering::SeqCst) == INIT && sh.init_phase.load(Ordering::SeqCst) == 0
+}
+
 /// Init in the blocks phase: the header thread waits
 pub fn blocks_phase(sh: &Shared) -> bool {
     sh.staged && sh.stage.load(Ordering::SeqCst) == INIT && sh.init_phase.load(Ordering::SeqCst) == 1

@@ -117,10 +117,10 @@ fn main() {
         let real = std::fs::canonicalize(dir.join("chain.lmdb")).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) });
         let st = store::Store::open(dir).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) });
         let t0 = std::time::Instant::now();
-        let n = st.env.read_txn().ok().and_then(|r| st.txi.len(&r).ok()).unwrap_or(0);
+        let n = st.env.read_txn().ok().and_then(|r| st.txi?.len(&r).ok()).unwrap_or(0);
         if n > 0 {
             let mut w = st.env.write_txn().expect("lmdb write");
-            st.txi.clear(&mut w).expect("drop txi");
+            st.txi.unwrap().clear(&mut w).expect("drop txi");
             w.commit().expect("lmdb commit");
             println!("transaction index dropped ({n} entries) in {:.1}s", t0.elapsed().as_secs_f64());
         }
@@ -139,7 +139,7 @@ fn main() {
         let st = store::Store::open(std::path::Path::new(&args[2])).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) });
         let r = st.env.read_txn().unwrap();
         let mut total = 0u64;
-        for (name, db) in [("coins", &st.coins), ("txi", &st.txi), ("meta", &st.meta), ("addr", &st.addr), ("data", &st.data), ("watch", &st.watch)] {
+        for (name, db) in [("coins", &st.coins), ("meta", &st.meta), ("addr", &st.addr), ("watch", &st.watch), ("undo", &st.undo_db), ("insc", &st.insc), ("insc_n", &st.insc_n), ("insc_o", &st.insc_o), ("card", &st.card), ("pend", &st.pend), ("tag", &st.tag), ("tag_a", &st.tag_a), ("msg", &st.msg), ("key", &st.key)] {
             let s = db.stat(&r).unwrap();
             let pages = (s.branch_pages + s.leaf_pages + s.overflow_pages) as u64;
             total += pages * s.page_size as u64;
@@ -223,12 +223,12 @@ fn chain_main() {
     // No transaction index (fixed rule since 2026-11-17): one left from before is dropped; its pages go back to LMDB
     // for the coins (`chaind compact <dir>` with the node stopped gives the space back to the disk).
     {
-        let n = store.env.read_txn().ok().and_then(|r| store.txi.len(&r).ok()).unwrap_or(0);
+        let n = store.env.read_txn().ok().and_then(|r| store.txi?.len(&r).ok()).unwrap_or(0);
         if n > 0 {
             let t0 = std::time::Instant::now();
             eprintln!("dropping the transaction index left from before ({n} entries) ...");
             let mut w = store.env.write_txn().expect("lmdb write");
-            store.txi.clear(&mut w).expect("drop txi");
+            store.txi.unwrap().clear(&mut w).expect("drop txi");
             w.commit().expect("lmdb commit");
             eprintln!("transaction index dropped in {:.1}s", t0.elapsed().as_secs_f64());
         }
@@ -355,9 +355,6 @@ fn chain_main() {
                 sh.wake();
             }
         });
-    }
-    if crate::index::on() {
-        arcade::start(sh.clone(), dir.clone());
     }
     if sh.staged {
         sh.log(&format!("staged: {} (raw blocks on disk to {})", stage::name(sh.stage.load(Ordering::SeqCst)), sh.stored.load(Ordering::SeqCst)));

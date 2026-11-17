@@ -38,7 +38,7 @@ pub struct Card {
     pub game: Value,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Pending {
     /// countdown -> (Inhalt des Stuecks, txid, Hoehe, Position)
     pub pieces: BTreeMap<u16, (Vec<u8>, String, u32, u32)>,
@@ -58,6 +58,65 @@ pub struct Idx {
     pub inscriptions: u64,
     /// jede fertige Inschrift: txid -> wo ihre Stuecke liegen (fuer /content, content.rs)
     pub insc: HashMap<String, Insc>,
+    /// chaind: what this block changed (old values first), for writing the rows and for undo; None in arcadeos-admin
+    pub journal: Option<Journal>,
+}
+
+/// The rows a block changed, each with its value before the block (None: it did not exist)
+#[derive(Default, Clone)]
+pub struct Journal {
+    pub insc: BTreeMap<String, Option<Insc>>,
+    pub pend: BTreeMap<(String, [u8; 8]), Option<Pending>>,
+    /// cards / inscriptions count before the block, when it added some
+    pub cards: Option<usize>,
+    pub inscriptions: Option<u64>,
+}
+
+impl Idx {
+    fn j_insc(&mut self, t: &str) {
+        if let Some(j) = self.journal.as_mut() {
+            if !j.insc.contains_key(t) {
+                j.insc.insert(t.to_string(), self.insc.get(t).cloned());
+            }
+        }
+    }
+    fn j_pend(&mut self, k: &(String, [u8; 8])) {
+        if let Some(j) = self.journal.as_mut() {
+            if !j.pend.contains_key(k) {
+                j.pend.insert(k.clone(), self.pending.get(k).cloned());
+            }
+        }
+    }
+    /// Take a block back: every row it changed gets its old value again
+    pub fn undo(&mut self, j: &Journal) {
+        for (t, old) in &j.insc {
+            match old {
+                Some(i) => {
+                    self.insc.insert(t.clone(), i.clone());
+                }
+                None => {
+                    self.insc.remove(t);
+                }
+            }
+        }
+        for (k, old) in &j.pend {
+            match old {
+                Some(p) => {
+                    self.pending.insert(k.clone(), p.clone());
+                }
+                None => {
+                    self.pending.remove(k);
+                }
+            }
+        }
+        self.pending_bytes = self.pending.values().map(|p| p.bytes).sum();
+        if let Some(n) = j.cards {
+            self.cards.truncate(n);
+        }
+        if let Some(n) = j.inscriptions {
+            self.inscriptions = n;
+        }
+    }
 }
 
 pub fn text(v: &Value, limit: usize) -> String {
@@ -131,6 +190,7 @@ pub fn manifest(raw: &[u8]) -> Option<(u32, [u8; 32], String, String, &[u8])> {
 impl Idx {
     pub fn piece(&mut self, from: &str, id: [u8; 8], countdown: u16, body: &[u8], txid: String, h: u32, pos: u32) {
         let key = (from.to_string(), id);
+        self.j_pend(&key);
         let p = self.pending.entry(key.clone()).or_insert_with(|| Pending { first_h: h, ..Default::default() });
         if p.pieces.contains_key(&countdown) {
             return; // dasselbe Stueck noch einmal: zaehlt nicht
@@ -157,6 +217,10 @@ impl Idx {
         }
         let p = self.pending.remove(&key).unwrap();
         self.pending_bytes -= p.bytes;
+        if let Some(j) = self.journal.as_mut() {
+            j.inscriptions.get_or_insert(self.inscriptions);
+        }
+        self.j_insc(&first_txid);
         self.inscriptions += 1;
         let number = self.inscriptions - 1;
         self.insc.insert(first_txid.clone(), Insc { ctype: ctype.clone(), total: total as u32, sha, creator: from.to_string(), h,
@@ -167,6 +231,9 @@ impl Idx {
             return;
         }
         if let Some(game) = parse_card(&js) {
+            if let Some(j) = self.journal.as_mut() {
+                j.cards.get_or_insert(self.cards.len());
+            }
             self.cards.push(Card { txid: first_txid, creator: from.to_string(), h, pos, game });
         }
     }
@@ -175,6 +242,7 @@ impl Idx {
     pub fn trim(&mut self) {
         while self.pending_bytes > PENDING_MOST {
             let Some(old) = self.pending.iter().min_by_key(|(_, p)| p.first_h).map(|(k, _)| k.clone()) else { break };
+            self.j_pend(&old);
             if let Some(p) = self.pending.remove(&old) {
                 self.pending_bytes -= p.bytes;
             }
@@ -404,6 +472,7 @@ impl Idx {
 
     pub fn leg_move(&mut self, leg: &Leg, taker: &str) {
         if let Leg::Insc(t) = leg {
+            self.j_insc(t);
             if let Some(i) = self.insc.get_mut(t) {
                 i.owner = taker.to_string();
             }
@@ -411,6 +480,7 @@ impl Idx {
     }
 
     pub fn transfer(&mut self, txid: &str, from: &str, to: &str) {
+        self.j_insc(txid);
         if let Some(i) = self.insc.get_mut(txid) {
             if i.owner == from && to != i.owner {
                 i.owner = to.to_string();

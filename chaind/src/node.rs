@@ -97,8 +97,6 @@ pub struct Shared {
     /// staged init, strictly in phases: 0 = headers (until the peers have no more), 1 = blocks up to `phase_target`
     pub init_phase: std::sync::atomic::AtomicU8,
     pub phase_target: AtomicU32,
-    /// CHAIND_INDEX: the arcade's readers (arcade.rs)
-    pub arcade: Mutex<Option<crate::arcade::Arcade>>,
 }
 
 impl Shared {
@@ -158,7 +156,6 @@ impl Shared {
             headers_done: false.into(),
             init_phase: 0.into(),
             phase_target: 0.into(),
-            arcade: Mutex::new(None),
             import: std::env::var("CHAIND_IMPORT").ok().and_then(|d| crate::store::Import::open(std::path::Path::new(&d)).ok()),
         }
     }
@@ -329,7 +326,8 @@ pub struct Connector {
     cache: HashMap<OutKey, Entry>,
     cache_bytes: usize,
     /// CHAIND_INDEX: data transactions' inputs and watched transactions' heights, written with the coins
-    idx_data: Vec<([u8; 6], Vec<u8>)>,
+    /// the arcade's index in this pass (arcade.rs; CHAIND_INDEX)
+    arcade: Option<crate::arcade::Arcade>,
     idx_watch: Vec<(Hash256, u32)>,
     done: std::collections::BTreeSet<u32>,
     draining: bool,
@@ -412,7 +410,7 @@ impl Connector {
             retries: HashMap::new(),
             cache: HashMap::new(),
             cache_bytes: 0,
-            idx_data: Vec::new(),
+            arcade: None,
             idx_watch: Vec::new(),
             done: Default::default(),
             draining: false,
@@ -644,14 +642,17 @@ impl Connector {
             st.put_undo(height, &encode_undo(&undo));
         }
         // No transaction index (fixed rule since 2026-11-17): the database holds only the unspent coins.
-        self.idx_marks.push((height, self.idx_data.len(), self.idx_watch.len()));
+        self.idx_marks.push((height, 0, self.idx_watch.len()));
         if index_on {
-            for (pos, (tx, sp)) in b.txs.iter().zip(&spent).enumerate() {
-                if pos > 0 && crate::index::data_tx(tx) {
-                    let ins: Vec<(u64, &[u8])> = sp.iter().map(|s| (s.value, &s.script[..])).collect();
-                    self.idx_data.push((crate::index::data_key(height, pos as u16), crate::index::encode_inputs(&ins)));
-                }
+            // the arcade's rules, on this block's data transactions with the coins their inputs spent
+            let txs: Vec<(u32, &[u8], Vec<(Option<String>, u64)>)> = b.txs.iter().zip(&spent).enumerate()
+                .filter(|(pos, (tx, _))| *pos > 0 && crate::index::data_tx(tx))
+                .map(|(pos, (tx, sp))| (pos as u32, &tx.raw[..], sp.iter().map(|s| (arcrules::script_address(&s.script), s.value)).collect()))
+                .collect();
+            if self.arcade.is_none() {
+                self.arcade = Some(crate::arcade::Arcade::load(&self.sh));
             }
+            self.arcade.as_mut().unwrap().block(height, &txs);
             let mut w = self.sh.watch.lock().unwrap();
             if !w.is_empty() {
                 for tx in &b.txs {
@@ -783,15 +784,16 @@ impl Connector {
                     let _ = st.addr.delete(&mut w, k);
                 }
             }
-            for (k, v) in &self.idx_data {
-                st.data.put(&mut w, k, v).unwrap();
-            }
             for (t, h) in &self.idx_watch {
                 st.watch.put(&mut w, &t.0, &h.to_le_bytes()).unwrap();
             }
-            ntx = self.idx_data.len();
+            // the arcade's tables, in this same transaction
+            if let Some(a) = self.arcade.as_mut() {
+                ntx = a.unwritten.len();
+                let keep_from = self.sh.stored.load(Ordering::SeqCst).saturating_sub(crate::stage::UNDO_KEEP) + 1;
+                a.write(&self.sh, &mut w, keep_from);
+            }
         }
-        self.idx_data = Vec::new();
         self.idx_watch.clear();
         self.idx_marks.clear();
         if self.sh.staged {
@@ -800,9 +802,11 @@ impl Connector {
             }
             // keep only the last UNDO_KEEP blocks' undo
             let below = ctip.saturating_sub(crate::stage::UNDO_KEEP);
-            let old: Vec<u32> = st.undo_db.iter(&w).unwrap().filter_map(|x| x.ok()).map(|(k, _)| u32::from_be_bytes(k.try_into().unwrap())).take_while(|h| *h < below).collect();
-            for h in old {
-                let _ = st.undo_db.delete(&mut w, &h.to_be_bytes());
+            // keys: height (4 bytes, the coins) and height + 'a' (the arcade's rows)
+            let old: Vec<Vec<u8>> = st.undo_db.iter(&w).unwrap().filter_map(|x| x.ok()).map(|(k, _)| k.to_vec())
+                .take_while(|k| u32::from_be_bytes(k[..4].try_into().unwrap()) < below).collect();
+            for k in old {
+                let _ = st.undo_db.delete(&mut w, &k);
             }
             st.meta.put(&mut w, b"stored", &self.sh.stored.load(Ordering::SeqCst).to_le_bytes()).unwrap();
         }
@@ -815,7 +819,7 @@ impl Connector {
         self.cache_bytes = 0;
         self.sh.flushed.store(ctip, Ordering::SeqCst);
         if t0.elapsed() > Duration::from_secs(1) {
-            self.sh.log(&format!("wrote coins at {ctip}: {puts} new, {dels} spent, {ntx} data txs, in {:.1}s", t0.elapsed().as_secs_f64()));
+            self.sh.log(&format!("wrote coins at {ctip}: {puts} new, {dels} spent, arcade rows of {ntx} blocks, in {:.1}s", t0.elapsed().as_secs_f64()));
         }
         for s in self.want_flush.drain(..) {
             let _ = s.send(ctip);
@@ -844,10 +848,11 @@ impl Connector {
                         let _ = st.addr.delete(&mut w, &crate::index::addr_key(&a, &k));
                     }
                 }
-                let (k, kl) = txi_key(&tx.txid, h, i as u16);
-                let _ = st.txi.delete(&mut w, &k[..kl]);
+                if let Some(txi) = st.txi {
+                    let (k, kl) = txi_key(&tx.txid, h, i as u16);
+                    let _ = txi.delete(&mut w, &k[..kl]);
+                }
                 if index_on {
-                    let _ = st.data.delete(&mut w, &crate::index::data_key(h, i as u16));
                     if let Some(x) = self.sh.watch.lock().unwrap().get_mut(&tx.txid).filter(|x| **x == h) {
                         *x = 0;
                         let _ = st.watch.put(&mut w, &tx.txid.0, &0u32.to_le_bytes());
@@ -859,6 +864,17 @@ impl Connector {
                 if let Some(a) = crate::index::akey(&c.script).filter(|_| crate::index::on()) {
                     st.addr.put(&mut w, &crate::index::addr_key(&a, k), &[]).unwrap();
                 }
+            }
+            if index_on {
+                if self.arcade.is_none() {
+                    self.arcade = Some(crate::arcade::Arcade::load(&self.sh));
+                }
+                if let Err(e) = self.arcade.as_mut().unwrap().disconnect(&self.sh, &mut w, h) {
+                    self.fatal(h, &e);
+                }
+            }
+            if self.sh.staged {
+                let _ = st.undo_db.delete(&mut w, &h.to_be_bytes());
             }
             h -= 1;
             st.meta.put(&mut w, b"tip", &h.to_le_bytes()).unwrap();
@@ -976,8 +992,10 @@ impl Connector {
             take_back(&mut self.cache, &created, undo);
             h -= 1;
         }
-        let &(_, at_data, at_watch) = self.idx_marks.iter().find(|m| m.0 == to + 1).expect("index mark of the first block taken back");
-        self.idx_data.truncate(at_data);
+        let &(_, _, at_watch) = self.idx_marks.iter().find(|m| m.0 == to + 1).expect("index mark of the first block taken back");
+        if let Some(a) = self.arcade.as_mut() {
+            a.take_back(to);
+        }
         let gone: Vec<Hash256> = self.idx_watch.drain(at_watch..).map(|x| x.0).collect();
         let mut w = self.sh.watch.lock().unwrap();
         for t in gone {

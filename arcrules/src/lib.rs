@@ -105,3 +105,24 @@ pub fn op_return_script(d: &[u8]) -> String {
         format!("6a4c{:02x}{}", d.len(), hex::encode(d))
     }
 }
+
+/// An address in 21 bytes (0 = P2PKH / 1 = P2SH, hash160), for compact tables; None if it is not one of those
+pub fn addr21(a: &str) -> Option<[u8; 21]> {
+    let v = bs58::decode(a).into_vec().ok()?;
+    if v.len() != 25 || dsha(&v[..21])[..4] != v[21..] {
+        return None;
+    }
+    let mut k = [0u8; 21];
+    k[0] = match v[0] {
+        PKH => 0,
+        P2SH => 1,
+        _ => return None,
+    };
+    k[1..].copy_from_slice(&v[1..21]);
+    Some(k)
+}
+
+/// The address of 21 bytes (addr21)
+pub fn addr_of21(k: &[u8]) -> String {
+    b58check(if k[0] == 0 { PKH } else { P2SH }, &k[1..21])
+}

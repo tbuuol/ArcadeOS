@@ -56,6 +56,30 @@ fn connect(params: &ChainParams, sh: &Shared, start: usize) -> Option<Peer> {
     None
 }
 
+/// Init: ask up to 5 peers (this one counted) whether they have headers past our tip; true when more than half of
+/// those that answered, at least 2, have none
+fn peers_agree(params: &ChainParams, sh: &Shared, loc: &[Hash256], this: &str) -> bool {
+    let (mut answered, mut none) = (1u32, 1u32); // the header peer itself had nothing new
+    for a in sh.peers().iter().filter(|a| a.as_str() != this).take(8) {
+        if answered >= 5 {
+            break;
+        }
+        let Ok(mut p) = Peer::connect_with(params, a, Duration::from_secs(10), false) else { continue };
+        let _ = p.set_read_timeout(Duration::from_secs(20));
+        match p.get_headers(loc) {
+            Ok(e) => {
+                answered += 1;
+                if e.is_empty() {
+                    none += 1;
+                }
+            }
+            Err(_) => continue,
+        }
+    }
+    sh.log(&format!("init: {none} of {answered} peers asked have no newer headers"));
+    none >= 2 && none * 2 > answered
+}
+
 /// Follow the best chain's headers: ask, check the work, hand them to the connector, ask again.
 pub fn header_thread(params: &'static ChainParams, sh: Arc<Shared>, to_node: Sender<Msg>) {
     // all cores: while headers come, the blocks behind them are few and light
@@ -86,6 +110,12 @@ pub fn header_thread(params: &'static ChainParams, sh: Arc<Shared>, to_node: Sen
                 }
             };
             if entries.is_empty() {
+                // init: the headers are complete only when more than half of the peers asked (at least 2) have
+                // nothing newer than our tip; a peer with more becomes the header peer
+                if crate::stage::in_headers_phase(&sh) && !peers_agree(params, &sh, &loc, &peer.addr.to_string()) {
+                    sh.log("init: another peer has newer headers, going on with it");
+                    break;
+                }
                 crate::stage::headers_caught_up(&sh);
                 // caught up: look again in a while, or as soon as a peer tells of a new block
                 for _ in 0..20 {

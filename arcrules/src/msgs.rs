@@ -2,7 +2,7 @@
 use crate::tx::{internal, shown, Tx, Txid};
 use crate::*;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 pub const MARKER_SEED: &[u8] = b"DogecoinArcade Class B marker v1"; // config.py MARKER_SEED
@@ -13,6 +13,7 @@ pub const ARCM: &[u8] = b"arcm";
 pub const PACKET: usize = 31; // 1 Folgenummer + 30 Daten
 pub const MAX_PACKETS: usize = 255;
 
+#[derive(Default, Clone)]
 pub struct Item {
     pub h: u32,
     pub txid: String,
@@ -27,6 +28,35 @@ pub struct Msgs {
     pub items: Vec<Item>,
     /// Adresse -> (pubkey, Hoehe, txid, Name, selbst angekuendigt?)
     pub keys: HashMap<String, (String, u32, String, String, bool)>,
+    /// chaind: what this block changed (old values first); None in arcadeos-admin
+    pub journal: Option<Journal>,
+}
+
+pub type KeyRec = (String, u32, String, String, bool);
+
+#[derive(Default, Clone)]
+pub struct Journal {
+    pub keys: BTreeMap<String, Option<KeyRec>>,
+    /// items before the block, when it added some
+    pub items: Option<usize>,
+}
+
+impl Msgs {
+    pub fn undo(&mut self, j: &Journal) {
+        for (a, old) in &j.keys {
+            match old {
+                Some(k) => {
+                    self.keys.insert(a.clone(), k.clone());
+                }
+                None => {
+                    self.keys.remove(a);
+                }
+            }
+        }
+        if let Some(n) = j.items {
+            self.items.truncate(n);
+        }
+    }
 }
 
 pub fn marker_script() -> Vec<u8> {
@@ -167,9 +197,17 @@ impl Msgs {
                 let who = claimed.unwrap_or_else(|| from.clone());
                 let keep = self.keys.get(&who).map(|k| k.4 && !own).unwrap_or(false);
                 if !keep {
+                    if let Some(j) = self.journal.as_mut() {
+                        if !j.keys.contains_key(&who) {
+                            j.keys.insert(who.clone(), self.keys.get(&who).cloned());
+                        }
+                    }
                     self.keys.insert(who, (key, h, txid.clone(), name, own));
                 }
             }
+        }
+        if let Some(j) = self.journal.as_mut() {
+            j.items.get_or_insert(self.items.len());
         }
         self.items.push(Item { h, txid, from, p });
     }
