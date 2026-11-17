@@ -17,7 +17,7 @@ mod types;
 
 use core::fmt;
 
-use crate::types::{c_int64, c_uchar, c_uint};
+use crate::types::{c_int, c_int64, c_uchar, c_uint};
 
 /// Do not enable any verification.
 pub const VERIFY_NONE: c_uint = 0;
@@ -159,6 +159,52 @@ pub fn verify_with_flags_and_tx_time(
     r
 }
 
+/// ARCADE PATCH (chaind): all inputs of one transaction in one call: the transaction is read and its signature-hash
+/// data precomputed once (Core's CheckInputScripts), not once per input. `spent[i]` is the coin input i spends;
+/// with `taproot_outputs` they are also the spent outputs Taproot needs. The result is that of
+/// [`verify_with_flags_and_sighash_prefix`] / [`verify_with_flags_and_tx_time`] for inputs 0.. in order, stopping
+/// at the first failure: `Err((input, error))`. `tx_time`: a PPCoin-style transaction's time (Kotia).
+pub fn verify_tx(
+    spent: &[Utxo],
+    spending_transaction: &[u8],
+    taproot_outputs: bool,
+    flags: u32,
+    sighash_prefix: Option<&[u8; 32]>,
+    tx_time: Option<u32>,
+) -> Result<(), (usize, Error)> {
+    if let Some(p) = sighash_prefix {
+        unsafe { ffi::arcade_set_sighash_prefix(p.as_ptr()) };
+    }
+    if let Some(t) = tx_time {
+        unsafe { ffi::arcade_set_tx_time(1, t) };
+    }
+    let mut error = Error::ERR_SCRIPT;
+    let mut failed: c_uint = 0;
+    let ret = unsafe {
+        ffi::arcade_verify_tx(
+            spending_transaction.as_ptr(),
+            spending_transaction.len() as c_uint,
+            spent.as_ptr() as *const c_uchar,
+            spent.len() as c_uint,
+            taproot_outputs as c_int,
+            flags as c_uint,
+            &mut failed,
+            &mut error,
+        )
+    };
+    if tx_time.is_some() {
+        unsafe { ffi::arcade_set_tx_time(0, 0) };
+    }
+    if sighash_prefix.is_some() {
+        unsafe { ffi::arcade_set_sighash_prefix(core::ptr::null()) };
+    }
+    if ret != 1 {
+        Err((failed as usize, error))
+    } else {
+        Ok(())
+    }
+}
+
 /// Same as verify but with flags that turn past soft fork features on or off.
 pub fn verify_with_flags(
     spent_output_script: &[u8],
@@ -236,6 +282,18 @@ pub mod ffi {
         pub fn arcade_set_tx_time(set: c_int, t: u32);
 
         /// Returns `libbitcoinconsensus` version.
+        /// ARCADE PATCH (chaind): every input of one transaction in one call (see `verify_tx`).
+        pub fn arcade_verify_tx(
+            tx_to: *const c_uchar,
+            tx_to_len: c_uint,
+            spent: *const c_uchar,
+            n_spent: c_uint,
+            taproot_outputs: c_int,
+            flags: c_uint,
+            failed_in: *mut c_uint,
+            err: *mut Error,
+        ) -> c_int;
+
         pub fn bitcoinconsensus_version() -> c_int;
 
         /// Verifies that the transaction input correctly spends the previous

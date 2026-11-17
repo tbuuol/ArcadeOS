@@ -38,6 +38,14 @@ pub fn verify_all_scripts() -> bool {
     *V.get_or_init(|| std::env::var("CHAIND_ASSUME_VALID").map_or(true, |v| v != "1"))
 }
 
+/// CHAIND_ASSUME_VALID=<block hash> (as Core's -assumevalid, e.g. the defaultAssumeValid of Core's chainparams.cpp):
+/// the scripts of that block and the blocks under it are not checked, if it is on our best header chain with two
+/// weeks of headers on top (node.rs `assumed_valid`); everything else is checked as always. None: all scripts checked.
+pub fn assume_valid_block() -> Option<Hash256> {
+    static V: std::sync::OnceLock<Option<Hash256>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("CHAIND_ASSUME_VALID").ok().filter(|v| v.len() == 64).and_then(|v| Hash256::from_hex(&v).ok()))
+}
+
 /// The script flags to check a block at `height` with, or None when its scripts aren't checked:
 /// the chain has no block rules, or the block is under the newest checkpoint ("assume valid":
 /// V1 lets no fork start under it) and ARCADE_VERIFY_ALL_SCRIPTS is off.
@@ -284,8 +292,28 @@ pub fn check_info(params: &ChainParams, blk: &Block, height: u32, spent: &[Vec<S
 }
 
 /// The scripts of one transaction (not the coinbase), against the coins it spends: the script part
-/// of [`check_info`], for a worker thread.
+/// of [`check_info`], for a worker thread. All inputs in one call to the verifier (the transaction read and its
+/// signature-hash data computed once); the same result as [`tx_scripts_per_input`], which checks one input per call.
 pub fn tx_scripts(params: &ChainParams, tx: &Tx, sp: &[Spent], height: u32, flags: u32) -> Result<(), Broken> {
+    let utxos: Vec<bitcoinconsensus::Utxo> =
+        sp.iter().map(|s| bitcoinconsensus::Utxo { script_pubkey: s.script.as_ptr(), script_pubkey_len: s.script.len() as u32, value: s.value as i64 }).collect();
+    let fail = |(i, e): (usize, bitcoinconsensus::Error)| Broken { tx: tx.txid, why: format!("input {i}: script check failed ({e:?}) (mandatory-script-verify-flag-failed)") };
+    // PPCoin-style (Kotia): the verifier reads Bitcoin's layout; the time goes into the signature hash separately
+    if let Some(time) = tx.time {
+        let mut plain = tx.clone();
+        plain.time = None;
+        let bytes = plain.encode_legacy();
+        return bitcoinconsensus::verify_tx(&utxos, &bytes, false, flags, None, Some(time)).map_err(fail);
+    }
+    let Some(br) = params.block_rules else { return Ok(()) };
+    let prefix = (br.sighash_prefix)(height);
+    let bytes = script_bytes(tx);
+    bitcoinconsensus::verify_tx(&utxos, &bytes, flags & SCRIPT_TAPROOT != 0, flags, prefix, None).map_err(fail)
+}
+
+/// [`tx_scripts`] as it was: one verifier call per input (each reads the transaction again). Kept to compare.
+#[allow(dead_code)]
+pub fn tx_scripts_per_input(params: &ChainParams, tx: &Tx, sp: &[Spent], height: u32, flags: u32) -> Result<(), Broken> {
     // PPCoin-style (Kotia): the verifier reads Bitcoin's layout; the time goes into the signature hash separately
     if let Some(time) = tx.time {
         let mut plain = tx.clone();
@@ -313,4 +341,121 @@ pub fn tx_scripts(params: &ChainParams, tx: &Tx, sp: &[Spent], height: u32, flag
         }
     }
     Ok(())
+}
+
+/// Old (one verifier call per input) against new (one call per transaction) on real blocks of a chaind directory,
+/// read-only from its files: every transaction as it is, and changed so that it must fail (a spent coin's script
+/// or value altered); both must give the same result, the same failing input and the same error.
+/// CMP_DIR=<chaind dir> CMP_CHAIN=ltcmain|ltctest|peptest|kotia CMP_FMT=<record format 1|2> CMP_FROM=<height> CMP_N=<blocks>
+#[cfg(test)]
+mod cmp_tests {
+    use super::*;
+    use std::os::unix::fs::FileExt;
+
+    fn read(f: &std::fs::File, pos: &std::fs::File, h: u32) -> Option<Vec<u8>> {
+        let mut p = [0u8; 12];
+        pos.read_exact_at(&mut p, h as u64 * 12).ok()?;
+        let off = u64::from_le_bytes(p[..8].try_into().unwrap());
+        let n = u32::from_le_bytes(p[8..].try_into().unwrap()) as usize;
+        if n == 0 {
+            return None;
+        }
+        let mut v = vec![0u8; n];
+        f.read_exact_at(&mut v, off).ok()?;
+        Some(v)
+    }
+
+    /// this thread's CPU time in seconds (the box is busy: wall time would count the other processes)
+    fn cpu() -> f64 {
+        extern "C" {
+            fn clock_gettime(clk: i32, ts: *mut [i64; 2]) -> i32;
+        }
+        let mut ts = [0i64; 2];
+        unsafe { clock_gettime(3 /* CLOCK_THREAD_CPUTIME_ID */, &mut ts) };
+        ts[0] as f64 + ts[1] as f64 / 1e9
+    }
+
+    #[test]
+    fn batch_equals_per_input_on_real_blocks() {
+        let Ok(dir) = std::env::var("CMP_DIR") else { eprintln!("CMP_DIR not set: skipped"); return };
+        let p: &ChainParams = match std::env::var("CMP_CHAIN").unwrap().as_str() {
+            "ltcmain" => &arcade_chain::params::LITECOIN_MAIN,
+            "ltctest" => &arcade_chain::params::LITECOIN_TEST,
+            "peptest" => &arcade_chain::params::PEPECOIN_TEST,
+            "kotia" => &arcade_chain::params::KOTIA_MAIN,
+            c => panic!("chain {c}"),
+        };
+        crate::store::TXTIME.store(p.format.tx_time, std::sync::atomic::Ordering::Relaxed);
+        crate::store::FORMAT.store(std::env::var("CMP_FMT").map_or(1, |f| f.parse().unwrap()), std::sync::atomic::Ordering::Relaxed);
+        let from: u32 = std::env::var("CMP_FROM").unwrap().parse().unwrap();
+        let n: u32 = std::env::var("CMP_N").unwrap().parse().unwrap();
+        let o = |f: &str| std::fs::File::open(format!("{dir}/{f}")).unwrap();
+        let (blocks, blkpos, undo, undopos) = (o("blocks.dat"), o("blkpos.dat"), o("undo.dat"), o("undopos.dat"));
+        let (mut txs, mut inputs, mut fails, mut t_old, mut t_new) = (0u64, 0u64, 0u64, 0f64, 0f64);
+        for h in from..from + n {
+            let Some(raw) = read(&blocks, &blkpos, h) else { panic!("no block {h}") };
+            let b = Block::parse_with(&raw, &p.format).expect("parses");
+            let und = crate::store::decode_undo(&read(&undo, &undopos, h).expect("undo")).expect("undo parses");
+            let flags = if p.format.tx_time { Some(crate::kotia::script_flags(b.header.time)) } else { script_flags(p, h, true) };
+            let Some(flags) = flags else { continue };
+            // the coins each input spends: from the undo record in input order, or made earlier in this block
+            let mut made: std::collections::HashMap<crate::store::OutKey, (u64, Vec<u8>)> = Default::default();
+            let mut ui = und.into_iter();
+            let mut work: Vec<(usize, Vec<(u64, Vec<u8>)>)> = Vec::new();
+            for (ti, tx) in b.txs.iter().enumerate() {
+                let mut sp = Vec::new();
+                if !tx.is_coinbase() {
+                    for inp in &tx.inputs {
+                        let k = crate::store::outkey(&inp.prevout.txid, inp.prevout.vout);
+                        let c = match made.remove(&k) {
+                            Some(c) => c,
+                            None => {
+                                let (uk, c) = ui.next().expect("undo entry");
+                                assert_eq!(uk, k, "undo order at {h}");
+                                (c.value, c.script)
+                            }
+                        };
+                        sp.push(c);
+                    }
+                }
+                for (v, out) in tx.outputs.iter().enumerate() {
+                    made.insert(crate::store::outkey(&tx.txid, v as u32), (out.value, out.script_pubkey.clone()));
+                }
+                if ti > 0 && !sp.is_empty() {
+                    work.push((ti, sp));
+                }
+            }
+            for (ti, sp) in work {
+                let tx = &b.txs[ti];
+                let mut cases = vec![sp.clone()];
+                // must fail: the last input's coin worth one more (segwit/taproot sign the value), the first's script changed
+                let mut c1 = sp.clone();
+                let last = c1.len() - 1;
+                c1[last].0 += 1;
+                cases.push(c1);
+                let mut c2 = sp.clone();
+                if let Some(x) = c2[0].1.last_mut() { *x ^= 1 } else { c2[0].1.push(0x51) }
+                cases.push(c2);
+                for (ci, case) in cases.iter().enumerate() {
+                    let refs: Vec<Spent> = case.iter().map(|(v, s)| Spent { value: *v, script: s, height: 0, coinbase: false, pegout: false }).collect();
+                    let t = cpu();
+                    let a = tx_scripts_per_input(p, tx, &refs, h, flags);
+                    t_old += if ci == 0 { cpu() - t } else { 0.0 };
+                    let t = cpu();
+                    let bn = tx_scripts(p, tx, &refs, h, flags);
+                    t_new += if ci == 0 { cpu() - t } else { 0.0 };
+                    assert_eq!(a, bn, "block {h} tx {} case {ci}", tx.txid.to_hex());
+                    if ci == 0 {
+                        assert!(a.is_ok(), "block {h} tx {}: a stored block fails its scripts: {a:?}", tx.txid.to_hex());
+                        txs += 1;
+                        inputs += refs.len() as u64;
+                    } else if a.is_err() {
+                        fails += 1;
+                    }
+                }
+            }
+        }
+        eprintln!("CMP {}: blocks {from}..{} txs {txs} inputs {inputs} | changed cases rejected alike {fails} | CPU old {t_old:.2}s new {t_new:.2}s ({:.0} vs {:.0} inputs/s, x{:.2})",
+            p.name, from + n - 1, inputs as f64 / t_old, inputs as f64 / t_new, t_old / t_new);
+    }
 }

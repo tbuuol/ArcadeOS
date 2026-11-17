@@ -14,6 +14,8 @@
 //!   CHAIND_BATCH       blocks per download request                               (64)
 //!   CHAIND_SYNC_MB     memory for the pipeline while syncing                     (256)
 //!   CHAIND_ASSUME_VALID=1  skip scripts below the newest checkpoint              (off: all scripts checked)
+//!   CHAIND_ASSUME_VALID=<block hash>  as Core's -assumevalid: no scripts checked up to that block, if it is on
+//!                      the best header chain with two weeks of headers on top (rules.rs)  (off: all checked)
 //!   CHAIND_COOKIE      where to write the RPC cookie                             (<dir>/.cookie)
 //!   CHAIND_STAKE_WATCH file of scriptPubKeys (hex) to stake as a dry run (Kotia)  (off)
 //!   CHAIND_STAKE_KEYS  Kotia staking keys (dumpwallet file): signed check         (off)
@@ -177,6 +179,10 @@ fn main() {
         rayon::current_num_threads(),
         if rules::verify_all_scripts() { "all checked" } else { "checked above the newest checkpoint" }
     ));
+    if let Some(av) = rules::assume_valid_block() {
+        let h = store.height_of(&av).map_or("not in our headers yet".to_string(), |h| format!("height {h}"));
+        sh.log(&format!("assume valid: no scripts checked up to block {} ({h}) once two weeks of headers are on top", av.to_hex()));
+    }
     if let Ok(path) = std::env::var("CHAIND_WALLET") {
         match wallet::Wallet::load(params, &path) {
             Ok(mut w) => {

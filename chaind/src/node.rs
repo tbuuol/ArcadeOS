@@ -600,7 +600,13 @@ impl Connector {
         self.inputs_seen += spent.iter().map(|s| s.len() as u64).sum::<u64>();
         self.sh.ctip.store(height, Ordering::SeqCst);
         let _ = id;
-        let flags = if p.format.tx_time { Some(crate::kotia::script_flags(b.header.time)) } else { rules::script_flags(p, height, rules::verify_all_scripts()) };
+        let flags = if p.format.tx_time {
+            Some(crate::kotia::script_flags(b.header.time))
+        } else if self.assumed_valid(height) {
+            None
+        } else {
+            rules::script_flags(p, height, rules::verify_all_scripts())
+        };
         match flags {
             Some(flags) => {
                 let bytes: u64 = spent.iter().flatten().map(|s| s.script.len() as u64 + 48).sum::<u64>() + raw_len;
@@ -630,6 +636,22 @@ impl Connector {
             }
         }
         Ok(())
+    }
+
+    /// CHAIND_ASSUME_VALID=<hash>: the block at `height` is that block or under it on our best chain, and the best
+    /// headers go two weeks past it (as Core asks): its scripts need no check. Everything else of it still is.
+    fn assumed_valid(&self, height: u32) -> bool {
+        let Some(av) = rules::assume_valid_block() else { return false };
+        let st = self.store();
+        let Some(h) = st.height_of(&av) else { return false };
+        if height > h || st.id_at(h) != Some(av) {
+            return false;
+        }
+        let htip = self.sh.htip.load(Ordering::SeqCst);
+        match (st.header(h), st.header(htip)) {
+            (Some((_, a)), Some((_, t))) => htip > h && t.time >= a.time.saturating_add(14 * 86400),
+            _ => false,
+        }
     }
 
     fn advance_verified(&mut self) {

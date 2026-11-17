@@ -3,6 +3,10 @@ extern crate cc;
 use std::env;
 
 fn main() {
+    // ARCADE PATCH (chaind): the cc crate prints rerun-if-env-changed, which turns off cargo's default rerun on any
+    // change in the package: name the C++ sources, so a patch there is built
+    println!("cargo:rerun-if-changed=depend/bitcoin/src");
+    println!("cargo:rerun-if-changed=build.rs");
     // Check whether we can use 64-bit compilation
     let use_64bit_compilation = if env::var("CARGO_CFG_TARGET_POINTER_WIDTH").unwrap() == "64" {
         let check = cc::Build::new()

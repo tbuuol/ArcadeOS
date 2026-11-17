@@ -160,3 +160,65 @@ unsigned int bitcoinconsensus_version()
     // Just use the API version for now
     return BITCOINCONSENSUS_API_VER;
 }
+
+// ARCADE PATCH (chaind): every input of one transaction in one call. The transaction is read once and its
+// PrecomputedTransactionData built once (as Core's CheckInputScripts does), instead of once per input,
+// which made a transaction with n inputs cost O(n^2). The result is exactly that of calling verify_script
+// for inputs 0..nSpent-1 in order and stopping at the first failure: the same checks in the same order,
+// the same error codes; *failedIn tells which input failed. spent[i] is the coin input i spends;
+// with taprootOutputs the same array is passed as the spent outputs (Taproot), otherwise none are.
+extern "C" int arcade_verify_tx(const unsigned char *txTo, unsigned int txToLen, const UTXO *spent, unsigned int nSpent,
+                                int taprootOutputs, unsigned int flags, unsigned int *failedIn, bitcoinconsensus_error *err)
+{
+    if (failedIn) *failedIn = 0;
+    if (nSpent == 0) {
+        set_error(err, bitcoinconsensus_ERR_OK);
+        return 1;
+    }
+    if (!verify_flags(flags)) {
+        return set_error(err, bitcoinconsensus_ERR_INVALID_FLAGS);
+    }
+    if (flags & bitcoinconsensus_SCRIPT_FLAGS_VERIFY_TAPROOT && !taprootOutputs) {
+        return set_error(err, bitcoinconsensus_ERR_SPENT_OUTPUTS_REQUIRED);
+    }
+    unsigned int nIn = 0;
+    try {
+        TxInputStream stream(PROTOCOL_VERSION, txTo, txToLen);
+        CTransaction tx(deserialize, stream);
+
+        std::vector<CTxOut> spent_outputs;
+        if (taprootOutputs) {
+            if (nSpent != tx.vin.size()) {
+                return set_error(err, bitcoinconsensus_ERR_SPENT_OUTPUTS_MISMATCH);
+            }
+            for (size_t i = 0; i < nSpent; i++) {
+                spent_outputs.emplace_back(spent[i].value, CScript(spent[i].scriptPubKey, spent[i].scriptPubKey + spent[i].scriptPubKeySize));
+            }
+        }
+        if (GetSerializeSize(tx, PROTOCOL_VERSION) != txToLen) {
+            // verify_script checks the index first: an input past the end would have failed with that
+            if (tx.vin.empty()) return set_error(err, bitcoinconsensus_ERR_TX_INDEX);
+            return set_error(err, bitcoinconsensus_ERR_TX_SIZE_MISMATCH);
+        }
+        PrecomputedTransactionData txdata(tx);
+        if (taprootOutputs && flags & bitcoinconsensus_SCRIPT_FLAGS_VERIFY_TAPROOT) {
+            txdata.Init(tx, std::move(spent_outputs));
+        }
+        for (nIn = 0; nIn < nSpent; nIn++) {
+            if (failedIn) *failedIn = nIn;
+            if (nIn >= tx.vin.size()) {
+                return set_error(err, bitcoinconsensus_ERR_TX_INDEX);
+            }
+            // Regardless of the verification result, the tx did not error.
+            set_error(err, bitcoinconsensus_ERR_OK);
+            const CAmount amount(spent[nIn].value);
+            CScript spk(spent[nIn].scriptPubKey, spent[nIn].scriptPubKey + spent[nIn].scriptPubKeySize);
+            if (!VerifyScript(tx.vin[nIn].scriptSig, spk, &tx.vin[nIn].scriptWitness, flags, TransactionSignatureChecker(&tx, nIn, amount, txdata, MissingDataBehavior::FAIL), nullptr)) {
+                return 0;
+            }
+        }
+        return 1;
+    } catch (const std::exception&) {
+        return set_error(err, bitcoinconsensus_ERR_TX_DESERIALIZE);
+    }
+}

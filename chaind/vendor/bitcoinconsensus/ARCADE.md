@@ -17,3 +17,8 @@ Cargo.toml.
   signature hash (Kotia, PPCoin-style transactions); `ARCADE_VERIFY_DERKEY` (1 << 29), Kotia's pubkey encoding rule.
 - `bitcoinconsensus.cpp`: the flag check also lets LOW_S (1 << 3) and DERKEY (1 << 29) through.
 - `src/lib.rs`: `verify_with_flags_and_tx_time`.
+- `bitcoinconsensus.cpp`: `arcade_verify_tx`, every input of one transaction in one call (the transaction read and its
+  `PrecomputedTransactionData` built once, as Core's `CheckInputScripts`); the same result, failing input and error
+  code as one `verify_script` per input. `src/lib.rs`: `verify_tx` (with the sighash prefix or tx time per thread).
+- `build.rs`: `rerun-if-changed` for the C++ sources (the cc crate's `rerun-if-env-changed` turned off cargo's default
+  rerun, so a patch in `depend/` was not rebuilt).
