@@ -122,7 +122,7 @@ fn told(a: &Ask, confirmations: Option<u64>) -> Value {
 
 /// Was das Fenster fuer die Karte braucht
 fn for_window(app: &App, a: &Ask) -> Value {
-    let tag = app.index.lock().unwrap().by_addr.get(&a.to_address).cloned();
+    let tag = crate::cx::tag_of(app, &a.to_address);
     json!({"id": a.id, "kind": a.kind, "to": a.to, "to_address": a.to_address, "to_tag": tag, "amount": a.amount, "sats": a.sats,
         "inscription": a.inscription, "name": a.name, "label": a.label, "note": a.note, "status": a.status, "created": a.created})
 }
@@ -173,7 +173,7 @@ pub fn resolve_to(app: &App, to: &str) -> Result<String, String> {
     let t = to.trim();
     if let Some(tag) = t.strip_prefix('@') {
         let tag = tag.to_ascii_lowercase();
-        return app.index.lock().unwrap().tags.get(&tag).map(|x| x.0.clone()).ok_or_else(|| format!("nobody holds @{tag} on this chain"));
+        return crate::cx::holder(app, &tag).map(|x| x.0).ok_or_else(|| format!("nobody holds @{tag} on this chain"));
     }
     // nur Pepecoin-Testnet: andere Netze (Mainnet) haben andere Versionsbytes und sind hier unlesbar
     crate::utxo::key_of(t).map(|_| t.to_string()).ok_or_else(|| "not a Pepecoin testnet address (mainnet is refused)".to_string())

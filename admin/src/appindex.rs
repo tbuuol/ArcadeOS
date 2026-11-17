@@ -1,174 +1,33 @@
-//! App-Index: die Apps der Arcades, aus der eigenen Pepecoin-Testnet-Chain gelesen (dogecoin-arcade games.py und
-//! inscriptions.py: eine App ist eine Inschrift, die eine Seite ist - text/html - und in ihrem JSON-Feld ein
-//! Objekt "app" oder "game" mit einem Namen traegt). Eigener Code; dieselben Regeln:
-//!
-//! - Inschriften kommen in Stuecken (AnyData, meist Class B): "INSC" 01 01 id(8) countdown(2) clen(2) body. Das
-//!   Stueck mit dem hoechsten countdown traegt das Manifest (Groesse, sha256, Inhaltstyp, JSON). Je Absender und id
-//!   zaehlt jedes countdown einmal. Fertig ist eine Inschrift, wenn alle Stuecke da sind; ihr Inhalt muss dann den
-//!   sha256 des Manifests haben, sonst ist sie keine. Name: die txid des Manifest-Stuecks; Ersteller: der Absender.
-//! - Eine Karte je Ersteller und Name (ohne Gross/Klein): die neueste ersetzt die aeltere.
-//! - Alles auf der Chain sind Worte von irgendwem: Felder werden auf ihre Laenge gekuerzt, Kaputtes faellt weg.
-//!
-//! Ab ACTIVATION, Block fuer Block, mit Reorg-Erkennung; Stand in <state>/appindex.json. Was davon Nutzer sehen,
-//! entscheidet der Betreiber (apps.rs: jede App zuerst AUS).
+//! App-Index (Pepecoin-Testnet): die Regeln liegen in arcrules (apps.rs), den Index fuehrt chaind (arcade.rs). Hier nur
+//! die Fragen an chaind (cx.rs), unter den Namen, die die anderen Teile dieser Box schon benutzen.
 
-use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
-
-use serde_json::{json, Value};
+pub use arcrules::apps::*;
+#[cfg(test)]
+use arcrules::tx::Txid;
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 
-use crate::utxo::{batch, internal, read_block, shown, Txid};
-use crate::{log, rpc, App, ACTIVATION};
-pub use arcrules::apps::*;
-
-const BATCH: u32 = 200;
-
-
-
-/// chaind fuehrt den App-Index (pass.rs): seinen Stand uebernehmen
-pub fn replace(i: Idx) {
-    *idx().lock().unwrap() = i;
+fn app() -> &'static crate::App {
+    crate::cx::app()
 }
 
 pub fn inscription(txid: &str) -> Option<Insc> {
-    idx().lock().unwrap().insc.get(txid).cloned()
+    crate::cx::inscription(app(), txid)
 }
 
-
-
-
-fn idx() -> &'static Mutex<Idx> {
-    static I: OnceLock<Mutex<Idx>> = OnceLock::new();
-    I.get_or_init(Default::default)
+pub fn by_number(n: u64) -> Option<(String, Insc)> {
+    crate::cx::by_number(app(), n)
 }
 
-// ------------------------------------------------------------------ Karten lesen (games.py parse)
-
-
-
-
-
-/// Die aktuellen Karten: je Ersteller und Name die neueste
+/// Die App-Karten (je Ersteller und Name die neueste)
 pub fn cards() -> Vec<Card> {
-    let g = idx().lock().unwrap();
-    let mut all = g.cards.clone();
-    all.sort_by(|a, b| (b.h, b.pos).cmp(&(a.h, a.pos)));
-    let mut seen = std::collections::HashSet::new();
-    all.into_iter().filter(|c| seen.insert((c.creator.clone(), c.game["name"].as_str().unwrap_or("").to_lowercase()))).collect()
+    crate::cx::cards(app())
 }
 
+/// (gelesen bis Block, Inschriften, unfertige)
 pub fn progress() -> (u32, u64, usize) {
-    let g = idx().lock().unwrap();
-    (g.height, g.inscriptions, g.pending.len())
-}
-
-// ------------------------------------------------------------------ Stuecke zusammensetzen
-
-
-
-
-// ------------------------------------------------------------------ Ablauf
-
-
-/// Ein Stueck weiterlesen, in `ix`; `path`: dorthin speichern (None beim Neulesen im Hintergrund)
-fn step(app: &App, ix: &Mutex<Idx>, path: Option<&PathBuf>, marker: &[u8]) -> Result<bool, String> {
-    let cfg = &app.cfg;
-    let tip = rpc(cfg, "getblockcount", json!([]))?.as_u64().ok_or("getblockcount")? as u32;
-    let height = {
-        let mut g = ix.lock().unwrap();
-        if g.hash == [0; 32] {
-            let h = g.height;
-            g.hash = internal(rpc(cfg, "getblockhash", json!([h]))?.as_str().unwrap_or(""))?;
-        }
-        if tip < g.height {
-            let back = tip.saturating_sub(10).max(ACTIVATION as u32);
-            g.rewind(back, crate::utxo::hash_at(cfg, back)?)?;
-        }
-        g.height
-    };
-    if tip <= height {
-        return Ok(false);
-    }
-    let to = tip.min(height + BATCH);
-    let hashes = batch(cfg, "getblockhash", (height + 1..=to).map(|h| json!([h])))?;
-    let blocks = batch(cfg, "getblock", hashes.iter().map(|h| json!([h, false])))?;
-    let mut g = ix.lock().unwrap();
-    if g.height != height {
-        return Ok(true);
-    }
-    let mut look = |t: &Txid, n: u32| prevout(cfg, t, n);
-    let before = g.cards.len();
-    for (i, b) in blocks.iter().enumerate() {
-        let raw = hex::decode(b.as_str().unwrap_or("")).map_err(|e| e.to_string())?;
-        let (hash, prev, txs) = read_block(&raw)?;
-        let h = height + 1 + i as u32;
-        if prev != g.hash {
-            log(&format!("App-Index: Reorg bei Block {h}, lese die letzten Bloecke neu"));
-            let to = h.saturating_sub(20).max(ACTIVATION as u32);
-            g.rewind(to, crate::utxo::hash_at(cfg, to)?)?;
-            return Ok(true);
-        }
-        for (pos, tx) in txs.iter().enumerate() {
-            g.apply(tx, marker, h, pos as u32, &mut look);
-        }
-        g.height = h;
-        g.hash = hash;
-    }
-    if let Some(path) = path {
-        if g.cards.len() != before || g.height == tip || g.height % 10_000 < BATCH {
-            g.save(path);
-        }
-    }
-    Ok(g.height < tip)
-}
-
-
-
-pub fn run(app: Arc<App>) {
-    let path = app.cfg.state.join("appindex.json");
-    let marker = crate::msgs::marker();
-    let (loaded, version) = Idx::load(&path);
-    *idx().lock().unwrap() = loaded;
-    if version != VERSION {
-        // alte Fassung: weiter zeigen, waehrend eine neue von vorn gelesen wird; dann tauschen
-        log("App-Index: lese neu (Fassung 4: Tausch, Buendel, Uebertragungen)");
-        let fresh = Mutex::new(Idx { height: ACTIVATION as u32 - 1, ..Default::default() });
-        loop {
-            match step(&app, &fresh, None, &marker) {
-                Ok(true) => continue,
-                Ok(false) => break,
-                Err(e) => {
-                    log(&format!("App-Index (neu lesen): {e}"));
-                    std::thread::sleep(Duration::from_secs(20));
-                }
-            }
-        }
-        let fresh = fresh.into_inner().unwrap();
-        fresh.save(&path);
-        *idx().lock().unwrap() = fresh;
-        log("App-Index: neu gelesen, Fassung 4 gilt");
-    }
-    let mut logged = false;
-    loop {
-        match step(&app, idx(), Some(&path), &marker) {
-            Ok(true) => continue,
-            Ok(false) => {
-                if !logged {
-                    let (h, n, _) = progress();
-                    log(&format!("App-Index: bis Block {h} gelesen, {n} Inschriften, {} Apps", cards().len()));
-                    logged = true;
-                }
-                std::thread::sleep(Duration::from_secs(10));
-            }
-            Err(e) => {
-                log(&format!("App-Index: {e}"));
-                std::thread::sleep(Duration::from_secs(20));
-            }
-        }
-    }
+    let v = crate::cx::info(app());
+    (v["height"].as_u64().unwrap_or(0) as u32, v["inscriptions"].as_u64().unwrap_or(0), v["pending"].as_u64().unwrap_or(0) as usize)
 }
 
 #[cfg(test)]
@@ -224,22 +83,6 @@ mod tests {
         d.extend_from_slice(b"hi\0\0\0");
         assert_eq!(chunk(&d), Some(([9; 8], 3, &b"hi"[..])));
     }
-}
-
-
-
-
-/// Alle Inschriften (fuer die Lese-Schnittstellen r.rs): (txid, Inschrift), neueste zuerst
-pub fn all_newest_first() -> Vec<(String, Insc)> {
-    let g = idx().lock().unwrap();
-    let mut v: Vec<(String, Insc)> = g.insc.iter().map(|(t, i)| (t.clone(), i.clone())).collect();
-    v.sort_by(|a, b| b.1.number.cmp(&a.1.number));
-    v
-}
-
-pub fn by_number(n: u64) -> Option<(String, Insc)> {
-    let g = idx().lock().unwrap();
-    g.insc.iter().find(|(_, i)| i.number == n).map(|(t, i)| (t.clone(), i.clone()))
 }
 
 #[cfg(test)]
@@ -310,28 +153,6 @@ mod transfer_tests {
         ix.apply(&tx, &marker, 10, 1, &mut |_, _| None);
         assert_eq!(ix.insc[&piece].owner, "nSomebodyElse");
     }
-}
-
-// ------------------------------------------------------------------ Tausch und Buendel (inscriptions.py Swap, Bundle, Leg)
-
-
-
-
-
-
-
-
-
-
-
-
-/// Ausgabe einer frueheren Transaktion (fuer `inputs`): ueber den Knoten
-fn prevout(cfg: &crate::Cfg, t: &Txid, n: u32) -> Option<(Option<String>, u64)> {
-    let hexs = rpc(cfg, "getrawtransaction", json!([shown(t), 0])).ok()?;
-    let raw = hex::decode(hexs.as_str()?).ok()?;
-    let tx = crate::utxo::parse_tx(&raw).ok()?;
-    let (v, s) = tx.outs.get(n as usize)?;
-    Some((out_addr(s), *v))
 }
 
 #[cfg(test)]
@@ -471,7 +292,3 @@ mod swap_tests {
         assert_eq!(ix.insc[Y].owner, b);
     }
 }
-
-// ------------------------------------------------------------------ Probelauf fuer Tausche (trade.rs)
-
-

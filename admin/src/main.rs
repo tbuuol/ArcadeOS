@@ -40,6 +40,7 @@ mod viewer;
 mod sendreq;
 mod trade;
 mod pass;
+mod cx;
 use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
 use ripemd::Ripemd160;
 use serde_json::{json, Value};
@@ -160,12 +161,10 @@ fn rpc_post(cfg: &Cfg, body: &str) -> Result<Value, String> {
 
 struct App {
     cfg: Cfg,
-    index: Mutex<Index>,
     admin: Mutex<Value>, // admin.json: operator, name, pending
     nonces: Mutex<HashMap<String, u64>>,
     offers: Mutex<HashMap<String, (String, Value, String)>>, // offer id -> (tag, unsigned tx, Adresse)
     utxo: Mutex<utxo::Utxo>,
-    msgs: Mutex<msgs::Msgs>,
 }
 
 impl App {
@@ -196,7 +195,7 @@ impl App {
     fn write_about(&self) {
         let admin = self.admin.lock().unwrap().clone();
         let Some(addr) = admin["operator"]["address"].as_str() else { return };
-        let tag = self.index.lock().unwrap().by_addr.get(addr).cloned().unwrap_or_default();
+        let tag = crate::cx::tag_of(self, addr).unwrap_or_default();
         let mut about = json!({"tag": tag, "name": admin["name"], "version": self.version()});
         if !admin["owner"].is_null() {
             about["owner"] = admin["owner"].clone();
@@ -213,102 +212,7 @@ impl App {
 }
 
 // ------------------------------------------------------------------ @name-Index aus der Chain
-fn index_block(app: &App, height: u64) -> Result<String, String> {
-    let cfg = &app.cfg;
-    let hash = rpc(cfg, "getblockhash", json!([height]))?.as_str().unwrap_or("").to_string();
-    let block = rpc(cfg, "getblock", json!([hash, true]))?;
-    let txids: Vec<String> = block["tx"].as_array().cloned().unwrap_or_default().iter().filter_map(|t| t.as_str().map(String::from)).collect();
-    for txid in txids.iter().skip(1) {
-        let tx = rpc(cfg, "getrawtransaction", json!([txid, 1]))?;
-        let vouts = tx["vout"].as_array().cloned().unwrap_or_default();
-        let mut found = None;
-        for o in &vouts {
-            let spk = hex::decode(o["scriptPubKey"]["hex"].as_str().unwrap_or("")).unwrap_or_default();
-            if let Some(d) = op_return_data(&spk) {
-                if d.starts_with(MARKER) {
-                    found = parse_tag_data(&d);
-                    break;
-                }
-            }
-        }
-        let Some((kind, tag)) = found else { continue };
-        // Absender (Class C): Besitzer des ERSTEN Inputs (tx.py determine_sender)
-        let vin0 = &tx["vin"][0];
-        let prev = rpc(cfg, "getrawtransaction", json!([vin0["txid"], 1]))?;
-        let n = vin0["vout"].as_u64().unwrap_or(0) as usize;
-        let spk = hex::decode(prev["vout"][n]["scriptPubKey"]["hex"].as_str().unwrap_or("")).unwrap_or_default();
-        let Some(sender) = script_address(&spk) else { continue };
-        // Empfaenger einer Uebergabe (tx.py determine_reference)
-        let addrs: Vec<String> = vouts
-            .iter()
-            .filter_map(|o| script_address(&hex::decode(o["scriptPubKey"]["hex"].as_str().unwrap_or("")).unwrap_or_default()))
-            .collect();
-        let reference = match addrs.len() {
-            0 => None,
-            1 => Some(addrs[0].clone()),
-            _ => {
-                let mut r = None;
-                let mut change_removed = false;
-                for a in &addrs {
-                    if *a == sender && !change_removed {
-                        change_removed = true;
-                        continue;
-                    }
-                    r = Some(a.clone());
-                }
-                r
-            }
-        };
-        app.index.lock().unwrap().apply(kind, &tag, &sender, reference.as_deref(), txid, height);
-        log(&format!("Block {height}: @{tag} {} {sender}", if kind == KIND_CLAIM { "beansprucht von" } else { "uebergeben von" }));
-    }
-    Ok(hash)
-}
 
-fn indexer(app: Arc<App>) {
-    let path = app.cfg.state.join("tags.json");
-    loop {
-        let step = (|| -> Result<(), String> {
-            let tip = rpc(&app.cfg, "getblockcount", json!([]))?.as_u64().unwrap_or(0);
-            // Umbau der Chain? Dann von vorn (der Index ist klein)
-            let (h, stored) = {
-                let ix = app.index.lock().unwrap();
-                (ix.height, ix.hash.clone())
-            };
-            if h >= ACTIVATION && !stored.is_empty() {
-                let now_hash = rpc(&app.cfg, "getblockhash", json!([h])).ok().and_then(|v| v.as_str().map(String::from));
-                if now_hash.as_deref() != Some(stored.as_str()) {
-                    log("Chain hat sich umgebaut: Namens-Index neu");
-                    *app.index.lock().unwrap() = Index { height: ACTIVATION - 1, ..Default::default() };
-                }
-            }
-            let mut height = app.index.lock().unwrap().height;
-            let mut changed = false;
-            while height < tip {
-                let hash = index_block(&app, height + 1)?;
-                height += 1;
-                {
-                    let mut ix = app.index.lock().unwrap();
-                    ix.height = height;
-                    ix.hash = hash;
-                }
-                changed = true;
-                if height % 2000 == 0 {
-                    app.index.lock().unwrap().save(&path);
-                }
-            }
-            if changed {
-                app.index.lock().unwrap().save(&path);
-                app.write_about();
-            }
-            Ok(())
-        })();
-        if let Err(e) = step {
-            log(&format!("Index: {e}"));
-        }
-        std::thread::sleep(Duration::from_secs(20));
-    }
-}
 
 /// Claims im Mempool fuer diesen Namen (noch nicht in einem Block)
 fn pending_claims(app: &App, tag: &str) -> Vec<String> {
@@ -338,11 +242,8 @@ fn err(code: u16, msg: impl Into<String>) -> Resp {
 fn status(app: &App) -> Resp {
     let admin = app.admin.lock().unwrap().clone();
     let chain = rpc(&app.cfg, "getblockchaininfo", json!([])).ok();
-    let (ix_height, tag) = {
-        let ix = app.index.lock().unwrap();
-        let tag = admin["operator"]["address"].as_str().and_then(|a| ix.by_addr.get(a).cloned());
-        (ix.height, tag)
-    };
+    let ix_height = crate::cx::height(app);
+    let tag = admin["operator"]["address"].as_str().and_then(|a| crate::cx::tag_of(app, a));
     (200, json!({
         "node_id": app.node_id(),
         "version": app.version(),
@@ -440,7 +341,7 @@ fn name_check_for(app: &App, q: &str, me: Option<&str>) -> Value {
         Ok(t) => t,
         Err(e) => return json!({"ok": false, "reason": e}),
     };
-    let held = app.index.lock().unwrap().tags.get(&tag).cloned();
+    let held = crate::cx::holder(app, &tag);
     if let Some((a, tx, h)) = held {
         let mine = me == Some(a.as_str());
         return json!({"ok": mine, "tag": tag, "taken": !mine, "mine": mine, "by": a, "txid": tx, "height": h,
@@ -450,7 +351,7 @@ fn name_check_for(app: &App, q: &str, me: Option<&str>) -> Value {
     if !pending.is_empty() {
         return json!({"ok": false, "tag": tag, "pending": pending, "reason": "wird gerade beansprucht (unbestaetigt)"});
     }
-    let ready = chain_tip(app).map(|t| app.index.lock().unwrap().height + 1 >= t).unwrap_or(false);
+    let ready = chain_tip(app).map(|t| crate::cx::height(app) + 1 >= t).unwrap_or(false);
     json!({"ok": ready, "tag": tag, "free": true, "reason": if ready { "frei" } else { "Namens-Index noch nicht fertig" }})
 }
 
@@ -716,8 +617,8 @@ fn main() {
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_else(|| json!({"operator": null, "name": "", "pending": null, "owner": null}));
-    let index = Index::load(&cfg.state.join("tags.json"));
-    let app = Arc::new(App { cfg, index: Mutex::new(index), admin: Mutex::new(admin), nonces: Default::default(), offers: Default::default(), utxo: Default::default(), msgs: Default::default() });
+    let app = Arc::new(App { cfg, admin: Mutex::new(admin), nonces: Default::default(), offers: Default::default(), utxo: Default::default() });
+    cx::set_app(app.clone());
     // ADMIN_ONLY=share: nur das Teilen (Tests mit eigener meshd-Instanz; keine Indizes)
     if env("ADMIN_ONLY", "") != "share" {
         app.write_about();

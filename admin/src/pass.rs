@@ -8,44 +8,17 @@
 //! Ohne einen solchen Knoten (arcadeinfo unbekannt) laufen die alten Leser wie bisher (Rueckweg: alter Knoten).
 
 use super::*;
-use std::sync::OnceLock;
 
-static ON: OnceLock<bool> = OnceLock::new();
-
-/// Fragt die Box chaind? (erst nach der Entscheidung beim Start; vorher: nein)
+/// Pepecoin-Testnet fragt immer chaind (kein eigener Index, kein Rueckweg auf alte Leser)
 pub fn on() -> bool {
-    ON.get().copied().unwrap_or(false)
+    true
 }
 
-/// Kennt der Knoten arcadeinfo? Wartet, bis er antwortet (beim Booten startet er nach uns).
-fn decide(app: &App) -> bool {
-    loop {
-        match rpc(&app.cfg, "arcadeinfo", json!([])) {
-            Ok(v) => return !v.is_null(),
-            Err(e) if e.to_ascii_lowercase().contains("method") || e.contains("-32601") => return false,
-            Err(_) => std::thread::sleep(Duration::from_secs(5)),
-        }
-    }
-}
-
-/// Die Leser starten: chaind fragen, oder (alter Knoten) die vier alten Leser
+/// Die Fragen an chaind starten: Fortschritt fuer die Guthaben und den Monitor, eigene Transaktionen anmelden
 pub fn start(app: Arc<App>) {
-    let on = decide(&app);
-    let _ = ON.set(on);
-    if !on {
-        log("Pepecoin-Testnet: Knoten ohne Arcade-Index, die bisherigen Leser laufen");
-        let a = app.clone();
-        std::thread::spawn(move || indexer(a));
-        let a = app.clone();
-        std::thread::spawn(move || msgs::run(a));
-        let a = app.clone();
-        std::thread::spawn(move || appindex::run(a));
-        utxo::run(app);
-        return;
-    }
     log("Pepecoin-Testnet: chaind fuehrt Guthaben, Inschriften, @names und Nachrichten; diese Box fragt nur");
     let a = app.clone();
-    std::thread::spawn(move || utxo::run(a)); // nur noch die anderen Ketten und index-progress.json
+    std::thread::spawn(move || utxo::run(a)); // die anderen Ketten und index-progress.json
     run(app);
 }
 
@@ -88,11 +61,10 @@ fn watch_history(app: &App) {
 }
 
 fn run(app: Arc<App>) {
-    let mut have: [Option<u64>; 3] = [None; 3];
     let mut watched = false;
-    let mut logged = false;
+    let mut about = std::time::Instant::now() - Duration::from_secs(60);
     loop {
-        let step = (|| -> Result<bool, String> {
+        let step = (|| -> Result<(), String> {
             let si = rpc(&app.cfg, "getstageinfo", json!([]))?;
             let written = si["written"].as_u64().unwrap_or(0) as u32;
             let headers = si["headers"].as_u64().unwrap_or(0).max(si["network_height"].as_u64().unwrap_or(0)) as u32;
@@ -103,32 +75,14 @@ fn run(app: Arc<App>) {
                 watch_history(&app);
                 watched = true;
             }
-            let mut changed = false;
-            for (i, kind) in ["apps", "msgs", "names"].iter().enumerate() {
-                let r = rpc(&app.cfg, "arcadestate", json!([kind, have[i]]))?;
-                let Some(s) = r.get("state") else { continue };
-                match i {
-                    0 => appindex::replace(arcrules::apps::Idx::from_value(s).0),
-                    1 => *app.msgs.lock().unwrap() = arcrules::msgs::Msgs::from_value(s),
-                    _ => {
-                        *app.index.lock().unwrap() = Index::from_value(s);
-                        app.write_about();
-                    }
-                }
-                have[i] = r["version"].as_u64();
-                changed = true;
+            if about.elapsed() > Duration::from_secs(30) {
+                app.write_about();
+                about = std::time::Instant::now();
             }
-            Ok(changed)
+            Ok(())
         })();
-        match step {
-            Ok(changed) => {
-                if changed && !logged {
-                    let (h, n, _) = appindex::progress();
-                    log(&format!("chaind: Arcade-Index bis Block {h}, {n} Inschriften, {} Apps, {} Namen", appindex::cards().len(), app.index.lock().unwrap().tags.len()));
-                    logged = true;
-                }
-            }
-            Err(e) => log(&format!("chaind: {e}")),
+        if let Err(e) = step {
+            log(&format!("chaind: {e}"));
         }
         std::thread::sleep(Duration::from_secs(3));
     }

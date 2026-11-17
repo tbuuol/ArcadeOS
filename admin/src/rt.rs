@@ -164,7 +164,7 @@ fn the_app() -> &'static OnceLock<Arc<App>> {
 /// Ein Mitglied, wie die App es sieht (web/realtime.py who): {id, node, address, tag, guest}
 fn member_of(m: &str, node: &str, cred: Option<&Value>) -> Value {
     let address = cred.and_then(|c| c["a"].as_str()).map(String::from);
-    let tag = address.as_ref().and_then(|a| the_app().get().and_then(|app| app.index.lock().unwrap().by_addr.get(a).cloned()));
+    let tag = address.as_ref().and_then(|a| the_app().get().and_then(|app| crate::cx::tag_of(app, a)));
     json!({"id": m, "node": &node[..16.min(node.len())], "address": address, "tag": tag, "guest": address.is_none()})
 }
 
@@ -275,7 +275,7 @@ fn hello(cookie: &str) -> (u16, Value) {
     let mut out = json!({"ok": true, "online": true, "cert": {"network": NETWORK, "node": node, "expires": x}});
     match crate::public::account_of(cookie) {
         Some((_, address)) => {
-            let tag = the_app().get().and_then(|app| app.index.lock().unwrap().by_addr.get(&address).cloned());
+            let tag = the_app().get().and_then(|app| crate::cx::tag_of(app, &address));
             out["who"] = json!({"kind": "account", "address": address, "tag": tag});
             out["sign"] = json!({"message": cert_message(&node, &address, x), "expires": x});
         }

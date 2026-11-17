@@ -1,108 +1,8 @@
-//! Messenger (arcm, Pepecoin-Testnet): sammelt ab ACTIVATION jede arcm-Nutzlast aus Class C (OP_RETURN "arcd") und
-//! Class B (Marker-Output + 1-aus-n-Multisig, mit der Absender-Adresse verschleiert) und fuehrt das Verzeichnis
-//! der angekuendigten X25519-Schluessel. Entschluesselt wird NUR im Browser (Probe-Entschluesselung): die Box sieht
-//! keine Inhalte, keine Empfaenger und keine geheimen Schluessel.
-//!
-//! Format wie dogecoin-arcade (envelope.py, encoding.py), damit Nachrichten zwischen den Arcades gehen:
-//!   Nutzlast = AnyData (00 00 00 c8) || "arcm" 01 <Typ> ...
-//!   Typ 1: clen(2, BE) || crypto_box_seal(Empfaenger, Absender-pk || nonce || crypto_box("arcm" 01 01 || Text))
-//!   Typ 3: X25519-pk(32) [ 01 hash160(20) len name ] [02 hash160] [03 len tag] ...
-use super::utxo::{batch, internal, read_block, shown, Tx, Txid};
+//! Messenger (arcm, Pepecoin-Testnet): die Regeln liegen in arcrules (msgs.rs), die Nachrichten und das
+//! Schluessel-Verzeichnis fuehrt chaind (arcade.rs; Fragen: cx.rs). Hier: Class-B/Class-C-Ausgaben bauen.
+//! Entschluesselt wird NUR im Browser: die Box sieht keine Inhalte, keine Empfaenger und keine geheimen Schluessel.
 use super::*;
 pub use arcrules::msgs::*;
-
-const BATCH: u32 = 200;
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-fn step(app: &App, path: &PathBuf, marker: &[u8]) -> Result<bool, String> {
-    let cfg = &app.cfg;
-    let tip = rpc(cfg, "getblockcount", json!([]))?.as_u64().ok_or("getblockcount")? as u32;
-    let height = {
-        let mut m = app.msgs.lock().unwrap();
-        if m.hash == [0; 32] {
-            let h = m.height;
-            m.hash = internal(rpc(cfg, "getblockhash", json!([h]))?.as_str().unwrap_or(""))?;
-        }
-        if tip < m.height {
-            let back = tip.saturating_sub(10).max(ACTIVATION as u32);
-            m.rewind(back, crate::utxo::hash_at(cfg, back - 1)?)?;
-        }
-        m.height
-    };
-    if tip <= height {
-        return Ok(false);
-    }
-    let to = tip.min(height + BATCH);
-    let hashes = batch(cfg, "getblockhash", (height + 1..=to).map(|h| json!([h])))?;
-    let blocks = batch(cfg, "getblock", hashes.iter().map(|h| json!([h, false])))?;
-    let mut m = app.msgs.lock().unwrap();
-    if m.height != height {
-        return Ok(true);
-    }
-    let mut found = false;
-    for (i, b) in blocks.iter().enumerate() {
-        let raw = hex::decode(b.as_str().unwrap_or("")).map_err(|e| e.to_string())?;
-        let (hash, prev, txs) = read_block(&raw)?;
-        let h = height + 1 + i as u32;
-        if prev != m.hash {
-            log(&format!("Messenger: Reorg bei Block {h}, lese die letzten Bloecke neu"));
-            let to = h.saturating_sub(20).max(ACTIVATION as u32);
-            m.rewind(to, crate::utxo::hash_at(cfg, to - 1)?)?;
-            return Ok(true);
-        }
-        for tx in &txs {
-            if let Some((from, p)) = extract(tx, marker) {
-                m.add(h, shown(&tx.txid), from, p);
-                found = true;
-            }
-        }
-        m.height = h;
-        m.hash = hash;
-    }
-    if found || m.height == tip || m.height % 10_000 < BATCH {
-        m.save(path);
-    }
-    Ok(m.height < tip)
-}
-
-
-
-
-pub fn run(app: Arc<App>) {
-    let path = app.cfg.state.join("arcm.json");
-    let marker = marker_script();
-    *app.msgs.lock().unwrap() = Msgs::load(&path);
-    let mut logged = false;
-    loop {
-        match step(&app, &path, &marker) {
-            Ok(true) => continue,
-            Ok(false) => {
-                if !logged {
-                    let m = app.msgs.lock().unwrap();
-                    log(&format!("Messenger: bis Block {} gelesen, {} Nutzlasten, {} Schluessel", m.height, m.items.len(), m.keys.len()));
-                    logged = true;
-                }
-                std::thread::sleep(Duration::from_secs(5));
-            }
-            Err(e) => {
-                log(&format!("Messenger: {e}"));
-                std::thread::sleep(Duration::from_secs(15));
-            }
-        }
-    }
-}
 
 // ------------------------------------------------------------------ Senden: Class B / Class C bauen
 
@@ -204,6 +104,3 @@ mod tests {
         }
     }
 }
-
-
-

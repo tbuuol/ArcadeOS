@@ -192,21 +192,21 @@ fn dec_key(b: &[u8]) -> Option<arcrules::msgs::KeyRec> {
     Some((hex::encode(d.bytes()?), d.u32()?, d.txid()?, d.string()?, d.u32()? == 1))
 }
 
-fn msg_key(h: u32, txid: &str) -> Vec<u8> {
+/// height + the message's place in its block (the order the rules read them)
+fn msg_key(h: u32, n: u32) -> Vec<u8> {
     let mut v = h.to_be_bytes().to_vec();
-    v.extend_from_slice(&Enc(Vec::new()).txid(txid).0);
+    v.extend_from_slice(&n.to_be_bytes());
     v
 }
 
 fn enc_msg(i: &Item) -> Vec<u8> {
-    Enc(Vec::new()).addr(&i.from).bytes(&i.p).0.clone()
+    Enc(Vec::new()).txid(&i.txid).addr(&i.from).bytes(&i.p).0.clone()
 }
 
 fn dec_msg(k: &[u8], v: &[u8]) -> Option<Item> {
     let h = u32::from_be_bytes(k.get(..4)?.try_into().ok()?);
-    let txid = Dec(&k[4..], 0).txid()?;
     let mut d = Dec(v, 0);
-    Some(Item { h, txid, from: d.addr()?, p: d.bytes()?.to_vec() })
+    Some(Item { h, txid: d.txid()?, from: d.addr()?, p: d.bytes()?.to_vec() })
 }
 
 fn insc_o_key(owner: &str, number: u64) -> Vec<u8> {
@@ -368,8 +368,8 @@ impl Arcade {
             }
             keys.extend(j.msgs.keys.keys().map(|k| (k.clone(), ())));
             cards.extend(j.cards.keys().map(|k| (k.clone(), ())));
-            for i in &j.items {
-                st.msg.put(w, &msg_key(i.h, &i.txid), &enc_msg(i)).unwrap();
+            for (n, i) in j.items.iter().enumerate() {
+                st.msg.put(w, &msg_key(i.h, n as u32), &enc_msg(i)).unwrap();
             }
             if *h >= keep_from {
                 st.undo_db.put(w, &undo_key(*h), &enc_undo(j)).unwrap();
@@ -447,8 +447,8 @@ impl Arcade {
         let Some(raw) = st.undo_db.get(w, &undo_key(h)).map_err(|e| e.to_string())? else { return Ok(()) };
         let j = dec_undo(raw).ok_or(format!("arcade undo {h} unreadable"))?;
         self.undo_block(&j);
-        for i in &j.items {
-            let _ = st.msg.delete(w, &msg_key(i.h, &i.txid));
+        for (n, i) in j.items.iter().enumerate() {
+            let _ = st.msg.delete(w, &msg_key(i.h, n as u32));
         }
         // the rows it changed get their old values: written as the current state of those rows
         self.unwritten.push((0, BlockJournal { items: Vec::new(), ..j }));
@@ -507,7 +507,7 @@ fn enc_undo(j: &BlockJournal) -> Vec<u8> {
     }
     e.u32(j.items.len() as u32);
     for i in &j.items {
-        e.bytes(&msg_key(i.h, &i.txid));
+        e.bytes(&msg_key(i.h, 0));
     }
     e.0
 }
@@ -552,7 +552,7 @@ fn dec_undo(b: &[u8]) -> Option<BlockJournal> {
     }
     for _ in 0..d.u32()? {
         let k = d.bytes()?;
-        j.items.push(Item { h: u32::from_be_bytes(k.get(..4)?.try_into().ok()?), txid: Dec(&k[4..], 0).txid()?, from: String::new(), p: Vec::new() });
+        j.items.push(Item { h: u32::from_be_bytes(k.get(..4)?.try_into().ok()?), txid: String::new(), from: String::new(), p: Vec::new() });
     }
     Some(j)
 }
@@ -673,23 +673,66 @@ pub fn rpc(sh: &Shared, m: &str, p: &[Value]) -> Option<Result<Value, (i64, Stri
                 }
                 Value::Object(o)
             }
-            // messages from a height on: [from height, count]
+            // messages in chain order: [from (their place in the list), count, kind (payload byte 5; 0: all)]
             "listmsgs" => {
-                let from = num(0, 0) as u32;
+                let from = num(0, 0) as usize;
                 let count = num(1, 1000).min(20_000) as usize;
+                let kind = num(2, 0) as u8;
                 let mut out = Vec::new();
-                let lo = from.to_be_bytes();
-                let range: (Bound<&[u8]>, Bound<&[u8]>) = (Bound::Included(&lo[..]), Bound::Unbounded);
-                for x in st.msg.range(&r, &range).map_err(e)? {
+                let total = st.msg.len(&r).map_err(e)? as usize;
+                for (n, x) in st.msg.iter(&r).map_err(e)?.enumerate().skip(from) {
                     let (k, v) = x.map_err(e)?;
                     if let Some(i) = dec_msg(k, v) {
-                        out.push(json!([i.h, i.txid, i.from, hex::encode(&i.p)]));
+                        if kind == 0 || i.p.get(5) == Some(&kind) {
+                            out.push(json!({"i": n, "h": i.h, "txid": i.txid, "from": i.from, "p": hex::encode(&i.p)}));
+                        }
                     }
                     if out.len() >= count {
                         break;
                     }
                 }
-                Value::Array(out)
+                json!({"total": total, "items": out})
+            }
+            // inscriptions newest first, with filters: {owner, creator, after (number), offset, limit, count_only}
+            "queryinscriptions" => {
+                let f = p.first().cloned().unwrap_or(Value::Null);
+                let (owner, creator) = (f["owner"].as_str().filter(|s| !s.is_empty()), f["creator"].as_str().filter(|s| !s.is_empty()));
+                let after = f["after"].as_i64().unwrap_or(-1);
+                let (offset, limit) = (f["offset"].as_u64().unwrap_or(0) as usize, f["limit"].as_u64().unwrap_or(100).min(5000) as usize);
+                let count_only = f["count_only"].as_bool().unwrap_or(false);
+                let mut nums: Vec<u32> = Vec::new();
+                match owner {
+                    Some(o) => {
+                        let pre = akey(o);
+                        for x in st.insc_o.prefix_iter(&r, &pre).map_err(e)? {
+                            let (k, _) = x.map_err(e)?;
+                            nums.push(u32::from_be_bytes(k[pre.len()..].try_into().unwrap()));
+                        }
+                        nums.reverse();
+                    }
+                    None => {
+                        for x in st.insc_n.rev_iter(&r).map_err(e)? {
+                            let (k, _) = x.map_err(e)?;
+                            nums.push(u32::from_be_bytes(k.try_into().unwrap()));
+                        }
+                    }
+                }
+                let (mut n, mut rows) = (0usize, Vec::new());
+                for num_ in nums.into_iter().filter(|x| (*x as i64) > after) {
+                    let Some(k) = st.insc_n.get(&r, &num_.to_be_bytes()).map_err(e)? else { continue };
+                    let Some(i) = st.insc.get(&r, k).map_err(e)?.and_then(dec_insc) else { continue };
+                    if creator.is_some_and(|c| i.creator != c) {
+                        continue;
+                    }
+                    if !count_only && n >= offset && rows.len() < limit {
+                        rows.push(insc_json(&hex::encode(k), &i));
+                    }
+                    n += 1;
+                    if !count_only && rows.len() >= limit {
+                        break;
+                    }
+                }
+                json!({"count": n, "rows": rows})
             }
             "getinscriptioncontent" => {
                 let (ctype, body) = content(sh, &arg(0)).map_err(|(c, m)| (-(c as i64), m))?;

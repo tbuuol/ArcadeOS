@@ -508,11 +508,7 @@ pub fn run(app: Arc<App>) {
         let ix = ix.clone();
         std::thread::spawn(move || run_chain(&ix.cfg, ix.chain, &ix.u));
     }
-    // im einen Durchlauf fuehrt chaind die Guthaben (getaddresscoins); dieser Faden hat dann nichts mehr zu tun
-    if crate::pass::on() {
-        return;
-    }
-    run_chain(&app.cfg, &PEPE, &app.utxo);
+    // Pepecoin-Testnet: chaind fuehrt die Guthaben (getaddresscoins); hier kein eigener Index
 }
 
 /// Der eine Durchlauf: die Coins einer Adresse von chaind (Adressindex in seine Coin-Tabelle, Mempool eingerechnet),

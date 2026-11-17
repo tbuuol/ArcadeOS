@@ -54,7 +54,7 @@ pub fn status(app: &App) -> Value {
         .iter()
         .map(|b| json!({"id": b.id, "name": b.name, "url": b.url, "about": b.about, "builtin": true, "on": is_on(&v, b.id, b.default_on)}))
         .collect();
-    let names = app.index.lock().unwrap().by_addr.clone();
+    let names = crate::cx::tags_by_addr(app);
     for c in crate::appindex::cards() {
         let g = &c.game;
         let id = crate::appindex::app_key(&c.creator, g["name"].as_str().unwrap_or(""));
@@ -72,7 +72,7 @@ pub fn public_list(app: &App) -> Value {
     let v = settings(app);
     let mut list: Vec<Value> = BUILTIN.iter().filter(|b| is_on(&v, b.id, b.default_on)).map(|b| json!({"id": b.id, "name": b.name, "url": b.url, "about": b.about})).collect();
     // eingeschriebene, die der Betreiber eingeschaltet hat: Karte und die Seite, die Spielen oeffnet (play, sonst die Karte)
-    let names = app.index.lock().unwrap().by_addr.clone();
+    let names = crate::cx::tags_by_addr(app);
     for c in crate::appindex::cards() {
         let g = &c.game;
         let id = crate::appindex::app_key(&c.creator, g["name"].as_str().unwrap_or(""));
