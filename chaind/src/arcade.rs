@@ -752,6 +752,74 @@ pub fn rpc(sh: &Shared, m: &str, p: &[Value]) -> Option<Result<Value, (i64, Stri
                 }
                 json!({"count": n, "rows": rows})
             }
+            // the swap preview: what the index would do with this transaction (raw hex) at the next block. Its inputs'
+            // coins come from the coin set or the mempool, the owners from the insc table (options: prev [[address,
+            // sats]...], owners {txid: address}, height - for checking against what happened). Answer: each input's
+            // address and amount, the inscriptions its trade names with their owner before and after, the changes.
+            "arcadesimulate" => {
+                let raw = hex::decode(arg(0)).map_err(|_| (-22, "TX decode failed".to_string()))?;
+                let opts = p.get(1).cloned().unwrap_or(Value::Null);
+                let tx = arcrules::tx::parse_tx(&raw).map_err(|e| (-22, e))?;
+                let prev: Vec<(Option<String>, u64)> = match opts["prev"].as_array() {
+                    Some(a) => a.iter().map(|x| (x[0].as_str().map(String::from), x[1].as_u64().unwrap_or(0))).collect(),
+                    None => {
+                        let mp = sh.mempool.lock().unwrap();
+                        tx.ins.iter().map(|i| {
+                            let txid = arcade_chain::Hash256(i.prev.0);
+                            let k = crate::store::outkey(&txid, i.prev.1);
+                            mp.coin(&k).or_else(|| st.coins.get(&r, &k).ok().flatten().and_then(crate::store::Coin::decode))
+                                .map(|c| (arcrules::script_address(&c.script), c.value))
+                                .unwrap_or_else(|| (arcrules::msgs::input_addr(i), 0))
+                        }).collect()
+                    }
+                };
+                let mut owners: Vec<(String, String)> = Vec::new();
+                for x in st.insc.iter(&r).map_err(e)? {
+                    let (k, v) = x.map_err(e)?;
+                    if let Some(i) = dec_insc(v) {
+                        owners.push((hex::encode(k), i.owner));
+                    }
+                }
+                if let Some(o) = opts["owners"].as_object() {
+                    for (t, a) in o {
+                        let a = a.as_str().unwrap_or("").to_string();
+                        match owners.iter_mut().find(|x| x.0 == *t) {
+                            Some(x) => x.1 = a,
+                            None => owners.push((t.clone(), a)),
+                        }
+                    }
+                }
+                let h = opts["height"].as_u64().map(|h| h as u32).unwrap_or(sh.flushed.load(std::sync::atomic::Ordering::SeqCst) + 1);
+                let after = arcrules::apps::simulate(&owners, &raw, &prev, h).ok_or((-22, "the index cannot read it".to_string()))?;
+                // the inscriptions the trade names (swap, bundle, transfer)
+                let mut named: Vec<String> = Vec::new();
+                if let Some((_, d)) = arcrules::msgs::anydata(&tx, &arcrules::msgs::marker()) {
+                    let mut legs: Vec<arcrules::apps::Leg> = Vec::new();
+                    if let Some((g, t)) = d.strip_prefix(b"INSC\x01\x05").and_then(arcrules::apps::parse_swap) {
+                        legs.extend([g, t]);
+                    } else if let Some(b) = d.strip_prefix(b"INSC\x01\x08").and_then(arcrules::apps::parse_bundle) {
+                        legs.extend(b.give.into_iter().chain(b.take));
+                    } else if let Some(t) = d.strip_prefix(b"INSC\x01\x02").and_then(|t| t.get(..32)) {
+                        named.push(hex::encode(t));
+                    }
+                    named.extend(legs.into_iter().filter_map(|l| match l { arcrules::apps::Leg::Insc(t) => Some(t), _ => None }));
+                }
+                let mut changes = Vec::new();
+                let mut ins = serde_json::Map::new();
+                for ((t, before), (_, now)) in owners.iter().zip(&after) {
+                    if before != now {
+                        changes.push(json!({"txid": t, "from": before, "to": now}));
+                    }
+                    if before != now || named.contains(t) {
+                        ins.insert(t.clone(), json!({"before": before, "after": now}));
+                    }
+                }
+                for t in &named {
+                    ins.entry(t.clone()).or_insert(Value::Null); // named but not an inscription here
+                }
+                json!({"height": h, "inputs": prev.iter().map(|(a, v)| json!({"address": a, "sats": v})).collect::<Vec<_>>(),
+                    "inscriptions": ins, "changes": changes})
+            }
             "getinscriptioncontent" => {
                 let (ctype, body) = content(sh, &r, &arg(0)).map_err(|(c, m)| (-(c as i64), m))?;
                 json!({"type": ctype, "hex": hex::encode(body)})

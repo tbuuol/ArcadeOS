@@ -116,3 +116,10 @@ pub fn set_app(a: Arc<App>) {
 pub fn app() -> &'static App {
     APP.get().expect("cx::set_app at start")
 }
+
+/// Die Tausch-Vorschau von chaind (arcadesimulate): (Inschrift, Besitzer danach) fuer die Inschriften, die die
+/// Transaktion nennt; Eingaenge und Besitzer kennt chaind selbst
+pub fn simulate(app: &App, raw: &[u8]) -> Option<Vec<(String, String)>> {
+    let v = ask(app, "arcadesimulate", json!([hex::encode(raw)]))?;
+    Some(v["inscriptions"].as_object()?.iter().filter_map(|(t, x)| Some((t.clone(), x["after"].as_str()?.to_string()))).collect())
+}
