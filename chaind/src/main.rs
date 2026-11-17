@@ -107,6 +107,30 @@ fn main() {
     if args.get(1).map(|s| s.as_str()) == Some("cli") {
         cli(&args[2..]);
     }
+    // `chaind compact <dir>` (node stopped): drop a transaction index left from before, then rewrite the database
+    // with only its live pages (LMDB never shrinks its file by itself); the old file is replaced at the end.
+    if args.get(1).map(|s| s.as_str()) == Some("compact") {
+        let dir = std::path::Path::new(&args[2]);
+        let real = std::fs::canonicalize(dir.join("chain.lmdb")).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) });
+        let st = store::Store::open(dir).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) });
+        let t0 = std::time::Instant::now();
+        let n = st.env.read_txn().ok().and_then(|r| st.txi.len(&r).ok()).unwrap_or(0);
+        if n > 0 {
+            let mut w = st.env.write_txn().expect("lmdb write");
+            st.txi.clear(&mut w).expect("drop txi");
+            w.commit().expect("lmdb commit");
+            println!("transaction index dropped ({n} entries) in {:.1}s", t0.elapsed().as_secs_f64());
+        }
+        let tmp = real.join("data.mdb.compact");
+        let _ = std::fs::remove_file(&tmp);
+        st.env.copy_to_file(&tmp, heed::CompactionOption::Enabled).unwrap_or_else(|e| { eprintln!("copy: {e}"); std::process::exit(1) });
+        let before = std::fs::metadata(real.join("data.mdb")).map(|m| m.len()).unwrap_or(0);
+        let after = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+        drop(st);
+        std::fs::rename(&tmp, real.join("data.mdb")).unwrap_or_else(|e| { eprintln!("rename: {e}"); std::process::exit(1) });
+        println!("compacted {} MB -> {} MB in {:.1}s", before >> 20, after >> 20, t0.elapsed().as_secs_f64());
+        std::process::exit(0);
+    }
     // `chaind dbinfo <dir>`: what LMDB really holds (the file only ever grows to its high-water mark)
     if args.get(1).map(|s| s.as_str()) == Some("dbinfo") {
         let st = store::Store::open(std::path::Path::new(&args[2])).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) });
@@ -144,6 +168,19 @@ fn main() {
         eprintln!("chaind: {e}");
         std::process::exit(1)
     })));
+    // No transaction index (fixed rule since 2026-11-17): one left from before is dropped; its pages go back to LMDB
+    // for the coins (`chaind compact <dir>` with the node stopped gives the space back to the disk).
+    {
+        let n = store.env.read_txn().ok().and_then(|r| store.txi.len(&r).ok()).unwrap_or(0);
+        if n > 0 {
+            let t0 = std::time::Instant::now();
+            eprintln!("dropping the transaction index left from before ({n} entries) ...");
+            let mut w = store.env.write_txn().expect("lmdb write");
+            store.txi.clear(&mut w).expect("drop txi");
+            w.commit().expect("lmdb commit");
+            eprintln!("transaction index dropped in {:.1}s", t0.elapsed().as_secs_f64());
+        }
+    }
     // the workers run libbitcoinconsensus and secp256k1, which keep big buffers on the stack: 16 MB each
     // (std's 2 MB overflowed on a Litecoin testnet block); it is address space, only what is touched is memory
     let _ = rayon::ThreadPoolBuilder::new().stack_size(16 << 20).thread_name(|i| format!("work{i}")).build_global();

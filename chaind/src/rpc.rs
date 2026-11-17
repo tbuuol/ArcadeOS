@@ -357,7 +357,18 @@ fn call(sh: &Shared, m: &str, p: &[Value], tn: &Sender<Msg>) -> R {
                 }
                 return Ok(tx_json(sh, &t));
             }
-            let (raw, h) = find_tx(sh, &txid).ok_or((-5, "No such mempool or blockchain transaction. Use gettransaction for wallet transactions.".to_string()))?;
+            // No transaction index (fixed rule): a confirmed transaction is found with the hash of its block (as Core
+            // without -txindex, third parameter), or still through an index left in an old directory
+            let in_block = p.get(2).and_then(|v| v.as_str()).and_then(|s| Hash256::from_hex(s).ok()).and_then(|bh| {
+                let h = st.height_of(&bh).filter(|h| *h <= tip)?;
+                let b = arcade_chain::Block::parse_with(&st.block(h)?, &sh.params.format).ok()?;
+                b.txs.into_iter().find(|t| t.txid == txid).map(|t| (t.raw, h))
+            });
+            let (raw, h) = in_block.or_else(|| find_tx(sh, &txid)).ok_or((-5, if p.get(2).is_some() {
+                "No such transaction found in the provided block.".to_string()
+            } else {
+                "No such mempool transaction. Use -txindex or provide a block hash to enable blockchain transaction queries.".to_string()
+            }))?;
             if verbosity(p.get(1), 0) == 0 {
                 return Ok(json!(hex::encode(&raw)));
             }

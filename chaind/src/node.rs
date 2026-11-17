@@ -348,6 +348,7 @@ fn header_rules(p: &ChainParams, h: &Header, parent: &Header, height: u32, below
 }
 
 /// Where each transaction of a raw block starts and how long it is (for the tx index).
+#[allow(dead_code)]
 fn tx_spans(b: &Block) -> Vec<(u32, u32)> {
     let mut off = 80 + b.auxpow.as_ref().map_or(0, |a| a.raw.len());
     let mut v = Vec::new();
@@ -588,15 +589,8 @@ impl Connector {
         let st = self.store();
         st.put_block(height, &raw);
         st.put_undo(height, &encode_undo(&undo));
+        // No transaction index (fixed rule since 2026-11-17): the database holds only the unspent coins.
         self.txi_marks.push((height, self.txi_put.len()));
-        for (i, ((off, len), tx)) in tx_spans(&b).into_iter().zip(&b.txs).enumerate() {
-            let mut v = [0u8; 8];
-            v[..4].copy_from_slice(&off.to_le_bytes());
-            v[4..].copy_from_slice(&len.to_le_bytes());
-            let (k, kl) = txi_key(&tx.txid, height, i as u16);
-            self.txi_put.push((k, kl as u8, v, if store::fmt() >= 2 { 0 } else { 8 }));
-        }
-        self.cache_bytes += b.txs.len() * 40;
         self.inputs_seen += spent.iter().map(|s| s.len() as u64).sum::<u64>();
         self.sh.ctip.store(height, Ordering::SeqCst);
         let _ = id;
