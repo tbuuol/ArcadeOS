@@ -642,6 +642,11 @@ pub fn simulate(owners: &[(String, String)], raw: &[u8], prev: &[(Option<String>
 /// AnyData payload by its creator, the chunks joined, the manifest read, the content cut to its size and checked
 /// against its sha256. Err: (HTTP status, reason).
 pub fn assemble(ins: &Insc, pieces: &[Vec<u8>], marker: &[u8]) -> Result<Vec<u8>, (u16, String)> {
+    assemble_with_json(ins, pieces, marker).map(|x| x.0)
+}
+
+/// [`assemble`], with the manifest's JSON metadata (read from the pieces, not stored anywhere)
+pub fn assemble_with_json(ins: &Insc, pieces: &[Vec<u8>], marker: &[u8]) -> Result<(Vec<u8>, String), (u16, String)> {
     let mut stream = Vec::new();
     for raw in pieces {
         let tx = crate::tx::parse_tx(raw).map_err(|e| (502, e))?;
@@ -652,10 +657,10 @@ pub fn assemble(ins: &Insc, pieces: &[Vec<u8>], marker: &[u8]) -> Result<Vec<u8>
         let (_, _, body) = chunk(&data).ok_or((502, "piece is not a chunk".to_string()))?;
         stream.extend_from_slice(body);
     }
-    let (total, sha, _, _, rest) = manifest(&stream).ok_or((502, "no manifest".to_string()))?;
+    let (total, sha, _, js, rest) = manifest(&stream).ok_or((502, "no manifest".to_string()))?;
     let total = total as usize;
     if rest.len() < total || <[u8; 32]>::from(Sha256::digest(&rest[..total])) != sha {
         return Err((502, "content does not match its hash".into()));
     }
-    Ok(rest[..total].to_vec())
+    Ok((rest[..total].to_vec(), js))
 }

@@ -6,7 +6,8 @@
 //! last stage::UNDO_KEEP blocks) for reorgs.
 //!
 //! Tables (only what an answer needs; addresses in 21 bytes, txids in 32):
-//!   insc   txid -> number, height, position, owner, creator, content type, size, sha256, json, pieces (txid, height)
+//!   insc   txid -> number, height, position, owner, creator, content type, size, sha256, pieces (txid, height)
+//!          (the JSON metadata and the content are read from the pieces' raw blocks when asked)
 //!   insc_n number -> txid                        insc_o owner + number -> ()
 //!   card   creator + name -> txid, creator, height, position, card fields (json)
 //!   pend   creator + id -> first height, pieces (countdown, body, txid, height, position)   (unfinished inscriptions)
@@ -102,7 +103,7 @@ fn akey(a: &str) -> Vec<u8> {
 
 fn enc_insc(i: &Insc) -> Vec<u8> {
     let mut e = Enc(Vec::new());
-    e.u32(i.number as u32).u32(i.h).u32(i.pos).addr(&i.owner).addr(&i.creator).bytes(i.ctype.as_bytes()).u32(i.total).bytes(&i.sha).bytes(i.json.as_bytes());
+    e.u32(i.number as u32).u32(i.h).u32(i.pos).addr(&i.owner).addr(&i.creator).bytes(i.ctype.as_bytes()).u32(i.total).bytes(&i.sha);
     e.u32(i.pieces.len() as u32);
     for (t, h) in i.pieces.iter().zip(&i.piece_h) {
         e.txid(t).u32(*h);
@@ -117,7 +118,8 @@ fn dec_insc(b: &[u8]) -> Option<Insc> {
     let ctype = d.string()?;
     let total = d.u32()?;
     let sha: [u8; 32] = d.bytes()?.try_into().ok()?;
-    let json = d.string()?;
+    // the JSON metadata is not stored: it is read from the pieces when asked (meta)
+    let json = String::new();
     let n = d.u32()?;
     let (mut pieces, mut piece_h) = (Vec::new(), Vec::new());
     for _ in 0..n {
@@ -559,9 +561,24 @@ fn dec_undo(b: &[u8]) -> Option<BlockJournal> {
 
 // ------------------------------------------------------------------ answers (from the tables, what is written)
 
-fn insc_json(txid: &str, i: &Insc) -> Value {
+/// An inscription for an answer; its JSON metadata read from its pieces' raw blocks (not stored)
+fn insc_json(sh: &Shared, txid: &str, i: &Insc) -> Value {
+    let js = pieces(sh, i).ok().and_then(|raws| arcrules::apps::assemble_with_json(i, &raws, &arcrules::msgs::marker()).ok()).map(|x| x.1).unwrap_or_default();
     json!({"txid": txid, "number": i.number, "h": i.h, "pos": i.pos, "owner": i.owner, "creator": i.creator, "ctype": i.ctype,
-        "total": i.total, "sha": hex::encode(i.sha), "json": i.json, "pieces": i.pieces, "piece_h": i.piece_h})
+        "total": i.total, "sha": hex::encode(i.sha), "json": js, "pieces": i.pieces, "piece_h": i.piece_h})
+}
+
+/// The raw transactions of an inscription's pieces, from their blocks
+fn pieces(sh: &Shared, ins: &Insc) -> Result<Vec<Vec<u8>>, (u16, String)> {
+    let mut raws = Vec::new();
+    for (t, h) in ins.pieces.iter().zip(&ins.piece_h) {
+        let id = arcade_chain::Hash256::from_hex(t).map_err(|_| (502, "piece id".to_string()))?;
+        let raw = sh.store.block(*h).ok_or((503, format!("block {h} not on disk")))?;
+        let b = arcade_chain::Block::parse_with(&raw, &sh.params.format).map_err(|e| (502, e.to_string()))?;
+        let tx = b.txs.into_iter().find(|x| x.txid == id).ok_or((502, format!("piece {t} not in block {h}")))?;
+        raws.push(tx.raw);
+    }
+    Ok(raws)
 }
 
 pub fn rpc(sh: &Shared, m: &str, p: &[Value]) -> Option<Result<Value, (i64, String)>> {
@@ -582,7 +599,7 @@ pub fn rpc(sh: &Shared, m: &str, p: &[Value]) -> Option<Result<Value, (i64, Stri
                 let t = arg(0);
                 let k = hex::decode(&t).map_err(|_| (-8, "txid".to_string()))?;
                 match st.insc.get(&r, &k).map_err(e)?.and_then(dec_insc) {
-                    Some(i) => insc_json(&t, &i),
+                    Some(i) => insc_json(sh, &t, &i),
                     None => Value::Null,
                 }
             }
@@ -591,7 +608,7 @@ pub fn rpc(sh: &Shared, m: &str, p: &[Value]) -> Option<Result<Value, (i64, Stri
                 match st.insc_n.get(&r, &n.to_be_bytes()).map_err(e)? {
                     Some(k) => {
                         let t = hex::encode(k);
-                        st.insc.get(&r, k).map_err(e)?.and_then(dec_insc).map(|i| insc_json(&t, &i)).unwrap_or(Value::Null)
+                        st.insc.get(&r, k).map_err(e)?.and_then(dec_insc).map(|i| insc_json(sh, &t, &i)).unwrap_or(Value::Null)
                     }
                     None => Value::Null,
                 }
@@ -608,7 +625,7 @@ pub fn rpc(sh: &Shared, m: &str, p: &[Value]) -> Option<Result<Value, (i64, Stri
                     for x in st.insc_n.rev_range(&r, &range).map_err(e)? {
                         let (_, k) = x.map_err(e)?;
                         if let Some(i) = st.insc.get(&r, k).map_err(e)?.and_then(dec_insc) {
-                            out.push(insc_json(&hex::encode(k), &i));
+                            out.push(insc_json(sh, &hex::encode(k), &i));
                         }
                         if out.len() >= count {
                             break;
@@ -624,7 +641,7 @@ pub fn rpc(sh: &Shared, m: &str, p: &[Value]) -> Option<Result<Value, (i64, Stri
                     for n in nums.into_iter().rev().filter(|n| *n < before).take(count) {
                         if let Some(k) = st.insc_n.get(&r, &n.to_be_bytes()).map_err(e)? {
                             if let Some(i) = st.insc.get(&r, k).map_err(e)?.and_then(dec_insc) {
-                                out.push(insc_json(&hex::encode(k), &i));
+                                out.push(insc_json(sh, &hex::encode(k), &i));
                             }
                         }
                     }
@@ -725,7 +742,7 @@ pub fn rpc(sh: &Shared, m: &str, p: &[Value]) -> Option<Result<Value, (i64, Stri
                         continue;
                     }
                     if !count_only && n >= offset && rows.len() < limit {
-                        rows.push(insc_json(&hex::encode(k), &i));
+                        rows.push(insc_json(sh, &hex::encode(k), &i));
                     }
                     n += 1;
                     if !count_only && rows.len() >= limit {
@@ -752,14 +769,7 @@ pub fn content(sh: &Shared, txid: &str) -> Result<(String, Vec<u8>), (u16, Strin
         let k = hex::decode(txid).map_err(|_| (400, "not an inscription id".to_string()))?;
         st.insc.get(&r, &k).map_err(|e| (503, e.to_string()))?.and_then(dec_insc).ok_or((404, "no such inscription".to_string()))?
     };
-    let mut raws = Vec::new();
-    for (t, h) in ins.pieces.iter().zip(&ins.piece_h) {
-        let id = arcade_chain::Hash256::from_hex(t).map_err(|_| (502, "piece id".to_string()))?;
-        let raw = st.block(*h).ok_or((503, format!("block {h} not on disk")))?;
-        let b = arcade_chain::Block::parse_with(&raw, &sh.params.format).map_err(|e| (502, e.to_string()))?;
-        let tx = b.txs.into_iter().find(|x| x.txid == id).ok_or((502, format!("piece {t} not in block {h}")))?;
-        raws.push(tx.raw);
-    }
+    let raws = pieces(sh, &ins)?;
     let body = arcrules::apps::assemble(&ins, &raws, &arcrules::msgs::marker())?;
     Ok((ins.ctype, body))
 }
