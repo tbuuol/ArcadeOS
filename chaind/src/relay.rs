@@ -59,7 +59,7 @@ pub fn send_block(sh: &Arc<Shared>, raw: &[u8]) {
     }
     for a in sh.peers().into_iter().take(8) {
         let (p, raw, sh2) = (sh.params, raw.to_vec(), sh.clone());
-        std::thread::spawn(move || match arcade_chain::p2p::Peer::connect_with(p, &a, Duration::from_secs(8), false) {
+        crate::ctx::spawn(move || match arcade_chain::p2p::Peer::connect_with(p, &a, Duration::from_secs(8), false) {
             Ok(mut peer) => {
                 let _ = peer.send("block", &raw);
                 std::thread::sleep(Duration::from_secs(3));

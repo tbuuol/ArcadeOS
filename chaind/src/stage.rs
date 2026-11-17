@@ -23,8 +23,7 @@ pub const LIVE: u8 = 2;
 pub const UNDO_KEEP: u32 = 300;
 
 pub fn on() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("CHAIND_STAGED").is_ok_and(|v| v == "1"))
+    crate::ctx::flag("STAGED")
 }
 
 pub fn name(s: u8) -> &'static str {

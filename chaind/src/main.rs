@@ -37,6 +37,7 @@ mod relay;
 mod wallet;
 mod node;
 mod index;
+mod ctx;
 mod stage;
 mod arcade;
 mod rpc;
@@ -159,24 +160,34 @@ fn main() {
             eprintln!("chaind run: {e}");
             std::process::exit(1)
         });
-        let chains = parse_conf(&conf);
-        // the per-chain settings are still read from the environment (and a few process-wide values: the record
-        // format, PPCoin times): one chain per process until they are per chain
-        if chains.len() != 1 {
-            eprintln!("chaind run: {} chains enabled; this build runs exactly one per process (Pepecoin testnet now)", chains.len());
+        let mut chains = parse_conf(&conf);
+        // [chaind]: the process' own settings: SYNC_MB = the ONE memory budget all chains share
+        let total_mb: u64 = chains.iter().find(|c| c.0 == "chaind").and_then(|c| c.1.iter().find(|kv| kv.0.eq_ignore_ascii_case("SYNC_MB")))
+            .and_then(|kv| kv.1.parse().ok()).unwrap_or(600);
+        chains.retain(|c| c.0 != "chaind");
+        if chains.is_empty() {
+            eprintln!("chaind run: no chain enabled");
             std::process::exit(1);
         }
-        for (name, kv) in &chains {
-            for (k, v) in kv {
-                std::env::set_var(format!("CHAIND_{}", k.to_ascii_uppercase()), v);
+        let n = chains.len() as u64;
+        let mut threads = Vec::new();
+        for (name, mut kv) in chains {
+            if !kv.iter().any(|x| x.0.eq_ignore_ascii_case("SYNC_MB")) {
+                kv.push(("SYNC_MB".into(), (total_mb / n).max(64).to_string()));
             }
-            std::env::set_var("CHAIND_CHAIN", name);
+            kv.push(("RUN".into(), "1".into()));
+            let c = ctx::Ctx::new(&name, &kv);
+            threads.push((name.clone(), std::thread::Builder::new().name(name.clone()).spawn(move || {
+                ctx::enter(c);
+                // a panic stops this chain only; the others go on
+                if std::panic::catch_unwind(chain_main).is_err() {
+                    eprintln!("chaind run: chain {name} stopped by a panic");
+                }
+            }).expect("chain thread")));
         }
-        let name = chains[0].0.clone();
-        let r = std::panic::catch_unwind(chain_main);
-        if r.is_err() {
-            eprintln!("chaind run: chain {name} stopped by a panic");
-            std::process::exit(3);
+        for (name, t) in threads {
+            let _ = t.join();
+            eprintln!("chaind run: chain {name} ended");
         }
         std::process::exit(0);
     }
@@ -199,7 +210,7 @@ fn parse_conf(s: &str) -> Vec<(String, Vec<(String, String)>)> {
 
 /// One chain: its settings from the environment (CHAIND_*)
 fn chain_main() {
-    let params: &'static ChainParams = match env("CHAIND_CHAIN", "peptest").as_str() {
+    let params: &'static ChainParams = match crate::ctx::get_or("CHAIN", "peptest").as_str() {
         "peptest" => &PEPECOIN_TEST,
         "pepmain" => &PEPECOIN_MAIN,
         "ltctest" => &LITECOIN_TEST,
@@ -211,11 +222,11 @@ fn chain_main() {
             std::process::exit(1);
         }
     };
-    let dir = std::path::PathBuf::from(std::env::var("CHAIND_DIR").unwrap_or_else(|_| {
+    let dir = std::path::PathBuf::from(crate::ctx::get("DIR").ok_or(()).unwrap_or_else(|_| {
         eprintln!("chaind: set CHAIND_DIR");
         std::process::exit(1)
     }));
-    store::TXTIME.store(params.format.tx_time, std::sync::atomic::Ordering::Relaxed);
+    crate::ctx::current().txtime.store(params.format.tx_time, std::sync::atomic::Ordering::Relaxed);
     let store: &'static store::Store = Box::leak(Box::new(store::Store::open(&dir).unwrap_or_else(|e| {
         eprintln!("chaind: {e}");
         std::process::exit(1)
@@ -236,9 +247,9 @@ fn chain_main() {
     // the workers run libbitcoinconsensus and secp256k1, which keep big buffers on the stack: 16 MB each
     // (std's 2 MB overflowed on a Litecoin testnet block); it is address space, only what is touched is memory
     let _ = rayon::ThreadPoolBuilder::new().stack_size(16 << 20).thread_name(|i| format!("work{i}")).build_global();
-    let sync_mb: u64 = env("CHAIND_SYNC_MB", "256").parse().unwrap_or(256);
+    let sync_mb: u64 = crate::ctx::get_or("SYNC_MB", "256").parse().unwrap_or(256);
     let budget = node::Budget { inflight_bytes: (sync_mb / 4) << 20, cache_bytes: ((sync_mb * 3 / 4) << 20) as usize, script_window: 2000 };
-    let peers: Vec<String> = match std::env::var("CHAIND_PEERS") {
+    let peers: Vec<String> = match crate::ctx::get("PEERS").ok_or(()) {
         Ok(p) => p.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
         Err(_) => {
             let mut v: Vec<String> = params.fixed_peers.iter().map(|s| s.to_string()).collect();
@@ -272,7 +283,7 @@ fn chain_main() {
         let h = store.height_of(&av).map_or("not in our headers yet".to_string(), |h| format!("height {h}"));
         sh.log(&format!("assume valid: no scripts checked up to block {} ({h}) once two weeks of headers are on top", av.to_hex()));
     }
-    if let Ok(path) = std::env::var("CHAIND_WALLET") {
+    if let Ok(path) = crate::ctx::get("WALLET").ok_or(()) {
         match wallet::Wallet::load(params, &path) {
             Ok(mut w) => {
                 let t = std::time::Instant::now();
@@ -288,7 +299,7 @@ fn chain_main() {
         }
     }
     // Kotia: its own wallet (kotia_wallet.rs; not the faucet wallet above)
-    if let Ok(path) = std::env::var("CHAIND_KOTIA_WALLET") {
+    if let Ok(path) = crate::ctx::get("KOTIA_WALLET").ok_or(()) {
         match kotia_wallet::load(params, &path) {
             Ok((n, labelled)) => sh.log(&format!("kotia wallet: {n} keys ({labelled} with a label)")),
             Err(e) => sh.log(&e),
@@ -304,7 +315,7 @@ fn chain_main() {
         }
         hex::encode(b)
     });
-    let cpath = std::env::var("CHAIND_COOKIE").map(std::path::PathBuf::from).unwrap_or_else(|_| dir.join(".cookie"));
+    let cpath = crate::ctx::get("COOKIE").map(std::path::PathBuf::from).unwrap_or_else(|| dir.join(".cookie"));
     if let Some(d) = cpath.parent() {
         let _ = std::fs::create_dir_all(d);
     }
@@ -314,41 +325,41 @@ fn chain_main() {
         let _ = std::fs::set_permissions(&cpath, std::fs::Permissions::from_mode(0o600));
     }
     {
-        let (sh, tx, bind) = (sh.clone(), tx.clone(), env("CHAIND_RPC", "127.0.0.1:44880"));
-        std::thread::spawn(move || rpc::serve(sh, bind, cookie, tx));
+        let (sh, tx, bind) = (sh.clone(), tx.clone(), crate::ctx::get_or("RPC", "127.0.0.1:44880"));
+        crate::ctx::spawn(move || rpc::serve(sh, bind, cookie, tx));
     }
     // share port for other arcades (through arcadeos-admin): 127.0.0.1 only, chain reads + signed txs only (rpc.rs SHARED)
-    if let Ok(bind) = std::env::var("CHAIND_RPC_SHARE") {
+    if let Ok(bind) = crate::ctx::get("RPC_SHARE").ok_or(()) {
         let (sh, tx) = (sh.clone(), tx.clone());
-        std::thread::spawn(move || rpc::serve_share(sh, bind, tx));
+        crate::ctx::spawn(move || rpc::serve_share(sh, bind, tx));
     }
     {
         let (sh, tx) = (sh.clone(), tx.clone());
-        std::thread::spawn(move || net::header_thread(params, sh, tx));
+        crate::ctx::spawn(move || net::header_thread(params, sh, tx));
     }
-    let n: usize = env("CHAIND_DOWNLOADERS", "6").parse().unwrap_or(6);
+    let n: usize = crate::ctx::get_or("DOWNLOADERS", "6").parse().unwrap_or(6);
     for i in 0..n {
         let (sh, tx) = (sh.clone(), tx.clone());
-        std::thread::spawn(move || net::download_thread(params, sh, i, tx));
+        crate::ctx::spawn(move || net::download_thread(params, sh, i, tx));
     }
     for i in 0..2 {
         let sh = sh.clone();
-        std::thread::spawn(move || relay::relay_thread(params, sh, i));
+        crate::ctx::spawn(move || relay::relay_thread(params, sh, i));
     }
     // incoming peers (seed node): block data only, see listen.rs
-    if let Ok(b) = std::env::var("CHAIND_LISTEN") {
+    if let Ok(b) = crate::ctx::get("LISTEN").ok_or(()) {
         listen::start(sh.clone(), &b);
     }
     // Kotia: staking (dry run, signed check or staking; see stake.rs)
-    if std::env::var("CHAIND_STAKE_WATCH").is_ok() || std::env::var("CHAIND_STAKE_KEYS").is_ok() {
+    if crate::ctx::get("STAKE_WATCH").is_some() || crate::ctx::get("STAKE_KEYS").is_some() {
         let sh = sh.clone();
-        std::thread::spawn(move || stake::run(sh));
+        crate::ctx::spawn(move || stake::run(sh));
     }
     // SIGTERM / SIGINT: stop cleanly (the connector writes everything that passed)
     {
         let sh = sh.clone();
         let mut signals = signal_hook::iterator::Signals::new([signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT]).expect("signals");
-        std::thread::spawn(move || {
+        crate::ctx::spawn(move || {
             if signals.forever().next().is_some() {
                 sh.log("stop requested");
                 sh.stop.store(true, Ordering::SeqCst);

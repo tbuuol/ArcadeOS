@@ -50,7 +50,7 @@ fn listen(sh: Arc<Shared>, bind: String, auth: Option<String>, to_node: Sender<M
     sh.log(&format!("rpc on {bind}{}", if auth.is_none() { " (share port: chain reads and signed transactions only)" } else { "" }));
     for s in l.incoming().flatten() {
         let (sh, auth, tn) = (sh.clone(), auth.clone(), to_node.clone());
-        std::thread::spawn(move || {
+        crate::ctx::spawn(move || {
             let _ = handle(&sh, s, auth.as_deref(), &tn);
         });
     }

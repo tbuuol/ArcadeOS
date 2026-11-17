@@ -60,8 +60,8 @@ struct Hit {
 
 pub fn run(sh: Arc<Shared>) {
     let st = sh.store;
-    let watch_path = std::env::var("CHAIND_STAKE_WATCH").ok();
-    let keys = match std::env::var("CHAIND_STAKE_KEYS") {
+    let watch_path = crate::ctx::get("STAKE_WATCH");
+    let keys = match crate::ctx::get("STAKE_KEYS").ok_or(()) {
         Ok(path) => match Keys::load(sh.params, &path) {
             Ok(k) => Some(k),
             Err(e) => {
@@ -71,9 +71,9 @@ pub fn run(sh: Arc<Shared>) {
         },
         Err(_) => None,
     };
-    let live = keys.is_some() && std::env::var("CHAIND_STAKE").as_deref() == Ok("1");
-    let off_file = std::env::var("CHAIND_STAKE_OFF")
-        .unwrap_or_else(|_| format!("{}/stake-off", std::env::var("CHAIND_DIR").unwrap_or_else(|_| ".".into())));
+    let live = keys.is_some() && crate::ctx::flag("STAKE");
+    let off_file = crate::ctx::get("STAKE_OFF")
+        .unwrap_or_else(|| format!("{}/stake-off", crate::ctx::get_or("DIR", ".")));
     let mode = if live { "STAKING (hits that pass every check are sent)" } else if keys.is_some() { "signed check (built and signed, nothing sent)" } else { "dry run (built unsigned, nothing signed or sent)" };
     let self_ok = match stakeblock::self_test(sh.params) {
         Ok(()) => {

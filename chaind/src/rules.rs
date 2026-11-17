@@ -34,16 +34,14 @@ pub struct Broken {
 /// a chain's history, as Core with -assumevalid=0).
 pub fn verify_all_scripts() -> bool {
     // chaind checks every script from block 1 on, as Core with -assumevalid=0, unless told not to
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("CHAIND_ASSUME_VALID").map_or(true, |v| v != "1"))
+    crate::ctx::get("ASSUME_VALID").map_or(true, |v| v != "1")
 }
 
 /// CHAIND_ASSUME_VALID=<block hash> (as Core's -assumevalid, e.g. the defaultAssumeValid of Core's chainparams.cpp):
 /// the scripts of that block and the blocks under it are not checked, if it is on our best header chain with two
 /// weeks of headers on top (node.rs `assumed_valid`); everything else is checked as always. None: all scripts checked.
 pub fn assume_valid_block() -> Option<Hash256> {
-    static V: std::sync::OnceLock<Option<Hash256>> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("CHAIND_ASSUME_VALID").ok().filter(|v| v.len() == 64).and_then(|v| Hash256::from_hex(&v).ok()))
+    crate::ctx::get("ASSUME_VALID").filter(|v| v.len() == 64).and_then(|v| Hash256::from_hex(&v).ok())
 }
 
 /// The script flags to check a block at `height` with, or None when its scripts aren't checked:
@@ -385,8 +383,8 @@ mod cmp_tests {
             "kotia" => &arcade_chain::params::KOTIA_MAIN,
             c => panic!("chain {c}"),
         };
-        crate::store::TXTIME.store(p.format.tx_time, std::sync::atomic::Ordering::Relaxed);
-        crate::store::FORMAT.store(std::env::var("CMP_FMT").map_or(1, |f| f.parse().unwrap()), std::sync::atomic::Ordering::Relaxed);
+        crate::ctx::current().txtime.store(p.format.tx_time, std::sync::atomic::Ordering::Relaxed);
+        crate::ctx::current().fmt.store(std::env::var("CMP_FMT").map_or(1, |f| f.parse().unwrap()), std::sync::atomic::Ordering::Relaxed);
         let from: u32 = std::env::var("CMP_FROM").unwrap().parse().unwrap();
         let n: u32 = std::env::var("CMP_N").unwrap().parse().unwrap();
         let o = |f: &str| std::fs::File::open(format!("{dir}/{f}")).unwrap();

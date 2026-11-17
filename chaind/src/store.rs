@@ -34,18 +34,16 @@ pub struct Coin {
 }
 
 /// The chain has transaction times (Kotia): coins carry them. Set at start from the chain's format.
-pub static TXTIME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 fn txtime() -> bool {
-    TXTIME.load(std::sync::atomic::Ordering::Relaxed)
+    crate::ctx::txtime()
 }
 
 const PEGOUT_BIT: u64 = 1 << 31;
 
 /// The record format of this directory: 1 = coins as they are, tx index with positions (the first chaind);
 /// 2 = coins compressed as Core does it, tx index of txid prefix + height only. Set once, when the directory is new.
-pub static FORMAT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
 pub fn fmt() -> u8 {
-    FORMAT.load(std::sync::atomic::Ordering::Relaxed)
+    crate::ctx::fmt()
 }
 
 /// Core's CompressAmount: trailing zeros as an exponent (1.00000000 coins -> a byte or two)
@@ -265,12 +263,12 @@ impl Store {
             Some(v) => v.first().copied().unwrap_or(1),
             None if meta.get(&w, b"tip").map_err(|e| e.to_string())?.is_some() => 1,
             None => {
-                let want: u8 = std::env::var("CHAIND_FORMAT").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
+                let want: u8 = crate::ctx::get("FORMAT").and_then(|v| v.parse().ok()).unwrap_or(2);
                 meta.put(&mut w, b"fmt", &[want]).map_err(|e| e.to_string())?;
                 want
             }
         };
-        FORMAT.store(f_now, std::sync::atomic::Ordering::Relaxed);
+        crate::ctx::current().fmt.store(f_now, std::sync::atomic::Ordering::Relaxed);
         w.commit().map_err(|e| e.to_string())?;
         let f = |n| open(dir, n).map_err(|e| format!("{n}: {e}"));
         let blocks = f("blocks.dat")?;

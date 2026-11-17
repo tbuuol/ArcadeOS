@@ -83,8 +83,11 @@ fn peers_agree(params: &ChainParams, sh: &Shared, loc: &[Hash256], this: &str) -
 /// Follow the best chain's headers: ask, check the work, hand them to the connector, ask again.
 pub fn header_thread(params: &'static ChainParams, sh: Arc<Shared>, to_node: Sender<Msg>) {
     // all cores: while headers come, the blocks behind them are few and light
-    let n = rayon::current_num_threads();
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(n).stack_size(16 << 20).thread_name(|i| format!("pow{i}")).build().unwrap();
+    // one pool for all chains' header work
+    static POW: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    let pool = POW.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new().num_threads(rayon::current_num_threads()).stack_size(16 << 20).thread_name(|i| format!("pow{i}")).build().unwrap()
+    });
     let mut start = 0;
     while !sh.stop.load(Ordering::Relaxed) {
         let Some(mut peer) = connect(params, &sh, start) else {
@@ -188,7 +191,7 @@ pub fn download_thread(params: &'static ChainParams, sh: Arc<Shared>, no: usize,
     }
     let mut start = no;
     // blocks per request: far peers answer in one round trip what would otherwise take many
-    let batch: u32 = std::env::var("CHAIND_BATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
+    let batch: u32 = crate::ctx::get("BATCH").and_then(|v| v.parse().ok()).unwrap_or(64);
     while !sh.stop.load(Ordering::Relaxed) {
         let Some(mut peer) = connect(params, &sh, start) else {
             std::thread::sleep(Duration::from_secs(10));

@@ -19,8 +19,7 @@ use std::sync::atomic::Ordering;
 pub type AKey = [u8; 21];
 
 pub fn on() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("CHAIND_INDEX").is_ok_and(|v| v == "1"))
+    crate::ctx::flag("INDEX")
 }
 
 /// The index key of an output script: P2PKH and P2SH only (as the arcade's wallet index always had it).

@@ -67,10 +67,10 @@ pub fn start(sh: Arc<Shared>, binds: &str) {
         };
         sh.log(&format!("listen on {b} (incoming peers: block data only, nothing taken in)"));
         let (sh, l) = (sh.clone(), l.clone());
-        std::thread::spawn(move || accept(sh, l, listener));
+        crate::ctx::spawn(move || accept(sh, l, listener));
     }
     let (sh2, l2) = (sh.clone(), l.clone());
-    std::thread::spawn(move || announcer(sh2, l2));
+    crate::ctx::spawn(move || announcer(sh2, l2));
 }
 
 /// "[::]:46174" takes IPv4 and IPv6 (Linux dual stack); "0.0.0.0:46174" IPv4 only.
@@ -95,7 +95,7 @@ fn accept(sh: Arc<Shared>, l: Arc<Listen>, listener: TcpListener) {
             }
         }
         let (sh, l) = (sh.clone(), l.clone());
-        std::thread::spawn(move || {
+        crate::ctx::spawn(move || {
             let id = l.next.fetch_add(1, Ordering::Relaxed);
             let _ = serve(&sh, &l, s, addr, ip, id);
             l.peers.lock().unwrap().retain(|p| p.id != id);

@@ -156,11 +156,16 @@ impl Shared {
             headers_done: false.into(),
             init_phase: 0.into(),
             phase_target: 0.into(),
-            import: std::env::var("CHAIND_IMPORT").ok().and_then(|d| crate::store::Import::open(std::path::Path::new(&d)).ok()),
+            import: crate::ctx::get("IMPORT").and_then(|d| crate::store::Import::open(std::path::Path::new(&d)).ok()),
         }
     }
 
     pub fn log(&self, s: &str) {
+        // several chains in one process (chaind run): each line says which
+        if crate::ctx::flag("RUN") {
+            eprintln!("[{:>7.1}s] {}: {s}", self.started.elapsed().as_secs_f64(), self.params.name);
+            return;
+        }
         eprintln!("[{:>7.1}s] {s}", self.started.elapsed().as_secs_f64());
     }
 
