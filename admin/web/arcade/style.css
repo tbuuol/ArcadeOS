@@ -72,3 +72,9 @@ a.btnlink { color:var(--pri); font-size:.88rem; }
   .kv { grid-template-columns:1fr; gap:2px; } .kv b { margin-top:8px; }
   .words { grid-template-columns:repeat(2, 1fr); }
 }
+/* Ketten (v7) */
+.chains { display:grid; grid-template-columns:repeat(auto-fill, minmax(180px, 1fr)); gap:10px; }
+.chain { background:#06192a; border:1px solid var(--line); border-radius:10px; padding:10px 12px; min-width:0; }
+.chain .cbal { font-size:1.3rem; font-weight:700; margin:6px 0 2px; }
+.chain .addr { margin:8px 0 0; padding:6px 8px; }
+.chain progress { width:100%; height:8px; accent-color:var(--pri); }

@@ -223,13 +223,18 @@ fn rpc(cfg: &Cfg, method: &str, params: Value) -> Result<Value, String> {
 
 /// Rohe JSON-RPC-Anfrage (einzeln oder als Batch-Liste)
 fn rpc_post(cfg: &Cfg, body: &str) -> Result<Value, String> {
-    let cookie = std::fs::read_to_string(&cfg.cookie).map_err(|e| format!("RPC-Cookie: {e} (laeuft pepecoind?)"))?;
-    let auth = base64::engine::general_purpose::STANDARD.encode(cookie.trim());
+    // ohne Cookie-Pfad: Share-Port eines chaind (nur lesende Aufrufe, kein Login; utxo.rs weitere Ketten)
+    let auth = if cfg.cookie.as_os_str().is_empty() {
+        String::new()
+    } else {
+        let cookie = std::fs::read_to_string(&cfg.cookie).map_err(|e| format!("RPC-Cookie: {e} (laeuft pepecoind?)"))?;
+        format!("Authorization: Basic {}\r\n", base64::engine::general_purpose::STANDARD.encode(cookie.trim()))
+    };
     let mut s = TcpStream::connect(&cfg.rpc).map_err(|e| format!("RPC: {e}"))?;
     s.set_read_timeout(Some(Duration::from_secs(120))).ok();
     write!(
         s,
-        "POST / HTTP/1.1\r\nHost: {}\r\nAuthorization: Basic {auth}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST / HTTP/1.1\r\nHost: {}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         cfg.rpc,
         body.len()
     )
@@ -832,6 +837,8 @@ fn route(app: &App, method: &str, url: &str, body: &Value) -> Resp {
         ("POST", "/chains") => set_chains(app, body),
         ("GET", "/apps") => (200, apps::status(app)),
         ("POST", "/apps") => set_apps(app, body),
+        // Index-Stand je Kette (nur LAN); mit chain=&addr= die Coins einer Adresse (Stichproben gegen gettxout)
+        ("GET", "/utxo") => (200, utxo_status(app, query)),
         _ => err(404, "unbekannt"),
     }
 }
@@ -935,4 +942,25 @@ fn selftest() {
     ix.apply(KIND_TRANSFER, "bobby", "A", Some("C"), "t4", 4);
     assert_eq!(ix.by_addr.get("C").map(String::as_str), Some("bobby"));
     println!("selftest ok");
+}
+
+/// GET /admin/api/utxo: Stand und Groesse jedes UTXO-Index; ?chain=kot&addr=K... liefert die Coins dieser Adresse
+fn utxo_status(app: &App, query: &str) -> Value {
+    let q = |k: &str| query.split('&').find_map(|kv| kv.strip_prefix(k).and_then(|r| r.strip_prefix('='))).unwrap_or("");
+    if !q("addr").is_empty() {
+        let r = if q("chain") == "test" || q("chain").is_empty() { utxo::coins(app, q("addr")) } else { utxo::coins_on(q("chain"), q("addr")) };
+        return match r {
+            Ok(c) => json!({"coins": c}),
+            Err(e) => json!({"error": e}),
+        };
+    }
+    let row = |id: &str, u: &utxo::Utxo| {
+        let ((h, t), (a, n)) = (u.progress(), u.size());
+        json!({"chain": id, "height": h, "tip": t, "ready": u.ready(), "addresses": a, "coins": n})
+    };
+    let mut v = vec![row("test", &app.utxo.lock().unwrap())];
+    for ix in utxo::others() {
+        v.push(row(ix.chain.id, &ix.u.lock().unwrap()));
+    }
+    json!({"chains": v})
 }

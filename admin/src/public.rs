@@ -783,6 +783,10 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
             }
             match (r.method, path) {
                 ("GET", "/api/me") => me(app, p, &pk),
+                ("GET", "/api/wallets") => {
+                    let addr = p.accounts.lock().unwrap()[pk.as_str()]["address"].as_str().unwrap_or("").to_string();
+                    ok(json!({"wallets": utxo::wallets(app, &addr)}))
+                }
                 ("POST", "/api/faucet") => faucet(app, p, r, &pk),
                 ("POST", "/api/claim") => claim_public(app, p, &pk, r.body["tag"].as_str().unwrap_or("")),
                 ("POST", "/api/send") => send_public(app, p, &pk, r.body),
