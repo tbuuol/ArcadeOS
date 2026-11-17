@@ -632,7 +632,11 @@ impl Connector {
                 });
             }
             None => {
+                // no scripts to wait for (assume valid, a chain without script rules): it counts as checked now;
+                // only a Scripts message moved the verified tip before, so a run of such blocks filled the script
+                // window and the sync stood still
                 self.done.insert(height);
+                self.advance_verified();
             }
         }
         Ok(())
