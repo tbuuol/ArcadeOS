@@ -130,6 +130,13 @@ fn one(sh: &Shared, c: &Value, tn: &Sender<Msg>, share: bool) -> Value {
         return json!({"result": null, "error": {"code": -32601, "message": format!("a shared node does not answer {m}")}, "id": id});
     }
     let r = call(sh, m, &p, tn).map(|v| match (share, m) {
+        // the box's own sends: watched (CHAIND_INDEX), so their confirmations can be told without a transaction index
+        (false, "sendrawtransaction" | "sendtoaddress") if crate::index::on() => {
+            if let Some(t) = v.as_str().and_then(|s| Hash256::from_hex(s).ok()) {
+                let _ = crate::index::watch(sh, &[t]);
+            }
+            v
+        }
         // of the network info only what a borrower needs (the relay fee); the rest describes this machine
         (true, "getnetworkinfo") => json!({"version": v["version"], "subversion": v["subversion"], "protocolversion": v["protocolversion"], "relayfee": v["relayfee"]}),
         _ => v,
@@ -364,7 +371,13 @@ fn call(sh: &Shared, m: &str, p: &[Value], tn: &Sender<Msg>) -> R {
                 let b = arcade_chain::Block::parse_with(&st.block(h)?, &sh.params.format).ok()?;
                 b.txs.into_iter().find(|t| t.txid == txid).map(|t| (t.raw, h))
             });
-            let (raw, h) = in_block.or_else(|| find_tx(sh, &txid)).ok_or((-5, if p.get(2).is_some() {
+            // or, for the box's own transactions (CHAIND_INDEX watch list), in the block the pass saw them in
+            let watched = || {
+                let h = crate::index::watched_height(sh, &txid)?;
+                let b = arcade_chain::Block::parse_with(&st.block(h)?, &sh.params.format).ok()?;
+                b.txs.into_iter().find(|t| t.txid == txid).map(|t| (t.raw, h))
+            };
+            let (raw, h) = in_block.or_else(watched).or_else(|| find_tx(sh, &txid)).ok_or((-5, if p.get(2).is_some() {
                 "No such transaction found in the provided block.".to_string()
             } else {
                 "No such mempool transaction. Use -txindex or provide a block hash to enable blockchain transaction queries.".to_string()
@@ -492,6 +505,97 @@ fn call(sh: &Shared, m: &str, p: &[Value], tn: &Sender<Msg>) -> R {
             let s = if sh.params.format.segwit { crate::utxo::stats_v2(st) } else { crate::utxo::stats(st) }.map_err(|e| (-1, e))?;
             Ok(json!({"height": s.height, "bestblock": s.best.to_hex(), "transactions": s.transactions, "txouts": s.txouts,
                       "hash_serialized": s.hash.to_hex(), "hash_serialized_2": s.hash.to_hex(), "total_amount": s.total as f64 / 1e8}))
+        }
+        // CHAIND_INDEX (index.rs): the coins of addresses, from the address index into the coin set, with the mempool
+        // (spent there: left out; paid there: confirmations 0) unless the second parameter is false
+        "getaddresscoins" if crate::index::on() => {
+            let addrs: Vec<String> = match p.first() {
+                Some(Value::String(a)) => vec![a.clone()],
+                Some(Value::Array(v)) => v.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
+                _ => return err(-8, "address or list of addresses"),
+            };
+            let with_mempool = p.get(1).and_then(|v| v.as_bool()).unwrap_or(true);
+            let keys: Vec<crate::index::AKey> = addrs.iter().map(|a| crate::index::akey_of(sh.params, a).ok_or((-5, format!("Invalid address {a}")))).collect::<Result<_, _>>()?;
+            let at = sh.flushed.load(Ordering::SeqCst);
+            let r = st.env.read_txn().map_err(|e| (-1, e.to_string()))?;
+            let mp = sh.mempool.lock().unwrap();
+            let mut out = Vec::new();
+            for (a, k) in addrs.iter().zip(&keys) {
+                let script = hex::encode(crate::index::script_of(k));
+                for item in st.addr.prefix_iter(&r, k).map_err(|e| (-1, e.to_string()))? {
+                    let (key, _) = item.map_err(|e| (-1, e.to_string()))?;
+                    let ok: crate::store::OutKey = key[21..].try_into().map_err(|_| (-1, "addr index".to_string()))?;
+                    if with_mempool && mp.spends(&ok).is_some() {
+                        continue;
+                    }
+                    let Some(c) = st.coins.get(&r, &ok).ok().flatten().and_then(crate::store::Coin::decode) else { continue };
+                    let txid = Hash256(ok[..32].try_into().unwrap());
+                    out.push(json!({"address": a, "txid": txid.to_hex(), "vout": u32::from_be_bytes(ok[32..].try_into().unwrap()), "sats": c.value,
+                        "height": c.height, "confirmations": at.saturating_sub(c.height) + 1, "coinbase": c.coinbase, "scriptPubKey": script}));
+                }
+                if with_mempool {
+                    for id in &mp.order {
+                        let t = &mp.txs[id];
+                        for (v, o) in t.tx.outputs.iter().enumerate() {
+                            if crate::index::akey(&o.script_pubkey).as_ref() == Some(k) && mp.spends(&crate::store::outkey(id, v as u32)).is_none() {
+                                out.push(json!({"address": a, "txid": id.to_hex(), "vout": v, "sats": o.value, "height": null, "confirmations": 0,
+                                    "coinbase": false, "scriptPubKey": script}));
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(json!({"height": at, "coins": out}))
+        }
+        // CHAIND_INDEX: blocks from..from+count-1 (at most up to what is written): their hash and parent, and each data
+        // transaction (OP_RETURN / bare multisig) raw, with the coins its inputs spent (value, script)
+        "getdatatxs" if crate::index::on() => {
+            let from = p.first().and_then(|v| v.as_u64()).ok_or((-8, "from height".to_string()))? as u32;
+            let count = p.get(1).and_then(|v| v.as_u64()).unwrap_or(100).clamp(1, 2000) as u32;
+            let at = sh.flushed.load(Ordering::SeqCst);
+            let r = st.env.read_txn().map_err(|e| (-1, e.to_string()))?;
+            let mut blocks = Vec::new();
+            let mut h = from.max(1);
+            while h <= at && h < from.max(1) + count {
+                let (id, hd) = st.header(h).ok_or((-1, format!("no header {h}")))?;
+                let mut recs: Vec<(u16, Vec<(u64, Vec<u8>)>)> = Vec::new();
+                for item in st.data.prefix_iter(&r, &h.to_be_bytes()).map_err(|e| (-1, e.to_string()))? {
+                    let (k, v) = item.map_err(|e| (-1, e.to_string()))?;
+                    let pos = u16::from_be_bytes(k[4..6].try_into().unwrap());
+                    recs.push((pos, crate::index::decode_inputs(v).ok_or((-1, format!("data record {h}/{pos}")))?));
+                }
+                let mut txs = Vec::new();
+                if !recs.is_empty() {
+                    let b = Block::parse_with(&st.block(h).ok_or((-1, format!("no block {h}")))?, &sh.params.format).map_err(|e| (-1, e.to_string()))?;
+                    for (pos, ins) in recs {
+                        let t = b.txs.get(pos as usize).ok_or((-1, format!("no tx {h}/{pos}")))?;
+                        txs.push(json!({"pos": pos, "txid": t.txid.to_hex(), "hex": hex::encode(&t.raw),
+                            "ins": ins.iter().map(|(v, s)| json!([v, hex::encode(s)])).collect::<Vec<_>>()}));
+                    }
+                }
+                blocks.push(json!({"height": h, "hash": id.to_hex(), "prev": hd.prev.to_hex(), "time": hd.time, "txs": txs}));
+                h += 1;
+            }
+            Ok(json!({"tip": at, "blocks": blocks}))
+        }
+        // CHAIND_INDEX: watch the box's own transactions (sends through this RPC are watched by themselves); answers
+        // each one's block height (0: not in a block yet). Only from now on: one already in a block is found by the
+        // pass only when it reads that block again (a new index).
+        "watchtx" if crate::index::on() => {
+            let ids: Vec<Hash256> = match p.first() {
+                Some(Value::Array(v)) => v.iter().map(hash_param).collect::<Result<_, _>>()?,
+                Some(v) => vec![hash_param(v)?],
+                None => vec![],
+            };
+            crate::index::watch(sh, &ids).map_err(|e| (-1, e))?;
+            // with a height: look for the ones not seen yet in the blocks from there to the tip, once (the box's
+            // history from before the watch list; the raw blocks are read, nothing is indexed)
+            if let Some(from) = p.get(1).and_then(|v| v.as_u64()) {
+                let n = crate::index::scan(sh, &ids, from as u32).map_err(|e| (-1, e))?;
+                sh.log(&format!("watchtx: {} transactions looked for from block {from}, {n} found", ids.len()));
+            }
+            let w = sh.watch.lock().unwrap();
+            Ok(Value::Object(ids.iter().map(|t| (t.to_hex(), json!(w.get(t).copied().unwrap_or(0)))).collect()))
         }
         "uptime" => Ok(json!(sh.started.elapsed().as_secs())),
         "stop" => {

@@ -36,6 +36,7 @@ mod rt;
 mod viewer;
 mod sendreq;
 mod trade;
+mod pass;
 use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
 use ripemd::Ripemd160;
 use serde_json::{json, Value};
@@ -865,15 +866,10 @@ fn main() {
     // ADMIN_ONLY=share: nur das Teilen (Tests mit eigener meshd-Instanz; keine Indizes)
     if env("ADMIN_ONLY", "") != "share" {
         app.write_about();
+        // Pepecoin-Testnet lesen: ein Durchlauf mit chaind (CHAIND_INDEX), sonst die bisherigen Leser (@names, UTXO,
+        // Messenger, App-Index: welche Apps es gibt; was Nutzer sehen, schaltet der Betreiber: apps.rs). pass.rs
         let a = app.clone();
-        std::thread::spawn(move || indexer(a));
-        let a = app.clone();
-        std::thread::spawn(move || utxo::run(a));
-        let a = app.clone();
-        std::thread::spawn(move || msgs::run(a));
-        // App-Index aus der Chain (welche Apps es gibt; was Nutzer sehen, schaltet der Betreiber: apps.rs)
-        let a = app.clone();
-        std::thread::spawn(move || appindex::run(a));
+        std::thread::spawn(move || pass::start(a));
         // Inschriften ausliefern (Sandbox; Caddy: /content/* der Arcade-Seite)
         let a = app.clone();
         let cl = env("ADMIN_CONTENT_LISTEN", "127.0.0.1:8098");

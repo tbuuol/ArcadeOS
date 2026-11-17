@@ -42,8 +42,16 @@ pub fn get(app: &App, txid: &str) -> Result<(String, Vec<u8>), (u16, String)> {
     }
     let marker = crate::msgs::marker();
     let mut stream = Vec::new();
-    for t in &ins.pieces {
-        let hexs = rpc(&app.cfg, "getrawtransaction", serde_json::json!([t, 0])).map_err(|e| (503, format!("piece {t}: {e}")))?;
+    for (i, t) in ins.pieces.iter().enumerate() {
+        // chaind ohne Transaktions-Index: das Stueck aus seinem Block (Hoehe aus dem App-Index)
+        let params = match ins.piece_h.get(i) {
+            Some(h) => {
+                let bh = rpc(&app.cfg, "getblockhash", serde_json::json!([h])).map_err(|e| (503, format!("piece {t}: {e}")))?;
+                serde_json::json!([t, 0, bh])
+            }
+            None => serde_json::json!([t, 0]),
+        };
+        let hexs = rpc(&app.cfg, "getrawtransaction", params).map_err(|e| (503, format!("piece {t}: {e}")))?;
         let raw = hex::decode(hexs.as_str().unwrap_or("")).map_err(|_| (502, "piece is not hex".to_string()))?;
         let tx = crate::utxo::parse_tx(&raw).map_err(|e| (502, e))?;
         let (from, data) = crate::msgs::anydata(&tx, &marker).ok_or((502, "piece carries no data".to_string()))?;

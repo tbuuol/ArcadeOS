@@ -202,6 +202,10 @@ pub struct Store {
     pub hidx: Database<Bytes, Bytes>,
     pub coins: Database<Bytes, Bytes>,
     pub txi: Database<Bytes, Bytes>,
+    /// CHAIND_INDEX (index.rs): address + outpoint, data transactions' inputs, watched transactions
+    pub addr: Database<Bytes, Bytes>,
+    pub data: Database<Bytes, Bytes>,
+    pub watch: Database<Bytes, Bytes>,
     headers: File,
     blocks: File,
     blkpos: File,
@@ -237,6 +241,9 @@ impl Store {
         let hidx = env.create_database(&mut w, Some("hidx")).map_err(|e| e.to_string())?;
         let coins = env.create_database(&mut w, Some("coins")).map_err(|e| e.to_string())?;
         let txi = env.create_database(&mut w, Some("txi")).map_err(|e| e.to_string())?;
+        let addr = env.create_database(&mut w, Some("addr")).map_err(|e| e.to_string())?;
+        let data = env.create_database(&mut w, Some("data")).map_err(|e| e.to_string())?;
+        let watch = env.create_database(&mut w, Some("watch")).map_err(|e| e.to_string())?;
         // the record format: what the directory has, 2 for a new one
         let f_now = match meta.get(&w, b"fmt").map_err(|e| e.to_string())? {
             Some(v) => v.first().copied().unwrap_or(1),
@@ -259,6 +266,9 @@ impl Store {
             hidx,
             coins,
             txi,
+            addr,
+            data,
+            watch,
             headers: f("headers.dat")?,
             blocks,
             blkpos: f("blkpos.dat")?,

@@ -36,6 +36,7 @@ mod net;
 mod relay;
 mod wallet;
 mod node;
+mod index;
 mod rpc;
 mod rules;
 mod stake;
@@ -136,7 +137,7 @@ fn main() {
         let st = store::Store::open(std::path::Path::new(&args[2])).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) });
         let r = st.env.read_txn().unwrap();
         let mut total = 0u64;
-        for (name, db) in [("coins", &st.coins), ("txi", &st.txi), ("meta", &st.meta)] {
+        for (name, db) in [("coins", &st.coins), ("txi", &st.txi), ("meta", &st.meta), ("addr", &st.addr), ("data", &st.data), ("watch", &st.watch)] {
             let s = db.stat(&r).unwrap();
             let pages = (s.branch_pages + s.leaf_pages + s.overflow_pages) as u64;
             total += pages * s.page_size as u64;

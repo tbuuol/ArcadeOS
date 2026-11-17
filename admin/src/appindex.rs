@@ -43,6 +43,8 @@ pub struct Insc {
     pub owner: String,
     pub json: String,
     pub pos: u32,
+    /// Hoehe jedes Stuecks (wie `pieces`): /content liest sie aus ihrem Block (ein chaind ohne Transaktions-Index)
+    pub piece_h: Vec<u32>,
 }
 
 pub fn inscription(txid: &str) -> Option<Insc> {
@@ -205,7 +207,8 @@ impl Idx {
         let number = self.inscriptions - 1;
         self.insc.insert(first_txid.clone(), Insc { ctype: ctype.clone(), total: total as u32, sha, creator: from.to_string(), h,
             number, owner: from.to_string(), json: js.clone(), pos,
-            pieces: (0..=top).rev().map(|c| p.pieces[&c].1.clone()).collect() });
+            pieces: (0..=top).rev().map(|c| p.pieces[&c].1.clone()).collect(),
+            piece_h: (0..=top).rev().map(|c| p.pieces[&c].2).collect() });
         if !ctype.to_ascii_lowercase().starts_with("text/html") {
             return;
         }
@@ -246,7 +249,7 @@ impl Idx {
         let cards: Vec<Value> = self.cards.iter().map(|c| json!({"txid": c.txid, "creator": c.creator, "h": c.h, "pos": c.pos, "game": c.game})).collect();
         let pending: Vec<Value> = self.pending.iter().map(|((from, id), p)| json!({"from": from, "id": hex::encode(id), "first_h": p.first_h,
             "pieces": p.pieces.iter().map(|(c, (b, t, h, pos))| json!([c, hex::encode(b), t, h, pos])).collect::<Vec<_>>()})).collect();
-        let insc: serde_json::Map<String, Value> = self.insc.iter().map(|(t, i)| (t.clone(), json!([i.ctype, i.total, hex::encode(i.sha), i.creator, i.h, i.pieces, i.number, i.owner, i.json, i.pos])))
+        let insc: serde_json::Map<String, Value> = self.insc.iter().map(|(t, i)| (t.clone(), json!([i.ctype, i.total, hex::encode(i.sha), i.creator, i.h, i.pieces, i.number, i.owner, i.json, i.pos, i.piece_h])))
             .collect();
         let v = json!({"version": VERSION, "height": self.height, "hash": shown(&self.hash), "inscriptions": self.inscriptions, "cards": cards, "pending": pending, "insc": insc});
         let tmp = path.with_extension("new");
@@ -261,7 +264,7 @@ impl Idx {
         // aeltere Fassung ohne die Stuecke jeder Inschrift: von vorn lesen. Fassung 3 (ohne Tausch/Buendel, txid der
         // Uebertragung verdreht) wird geladen und gezeigt, bis Fassung 4 neu gelesen ist (run)
         let version = v["version"].as_u64().unwrap_or(0);
-        if version != 3 && version != VERSION {
+        if !(3..=VERSION).contains(&version) {
             return (i, VERSION);
         }
         for (t, x) in v["insc"].as_object().into_iter().flatten() {
@@ -270,7 +273,8 @@ impl Idx {
                 creator: x[3].as_str().unwrap_or("").into(), h: x[4].as_u64().unwrap_or(0) as u32,
                 pieces: x[5].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)).collect(),
                 number: x[6].as_u64().unwrap_or(0), owner: x[7].as_str().unwrap_or("").into(), json: x[8].as_str().unwrap_or("").into(),
-                pos: x[9].as_u64().unwrap_or(0) as u32 });
+                pos: x[9].as_u64().unwrap_or(0) as u32,
+                piece_h: x[10].as_array().into_iter().flatten().filter_map(|h| h.as_u64().map(|h| h as u32)).collect() });
         }
         i.height = v["height"].as_u64().unwrap_or(i.height as u64) as u32;
         i.hash = internal(v["hash"].as_str().unwrap_or("")).unwrap_or([0; 32]);
@@ -297,7 +301,7 @@ impl Idx {
 // ------------------------------------------------------------------ Ablauf
 
 /// Fassung der Datei: 4 = mit Tausch und Buendel, txid der Uebertragung wie angezeigt
-const VERSION: u64 = 4;
+const VERSION: u64 = 5;
 
 /// Ein Stueck weiterlesen, in `ix`; `path`: dorthin speichern (None beim Neulesen im Hintergrund)
 fn step(app: &App, ix: &Mutex<Idx>, path: Option<&PathBuf>, marker: &[u8]) -> Result<bool, String> {
@@ -348,6 +352,50 @@ fn step(app: &App, ix: &Mutex<Idx>, path: Option<&PathBuf>, marker: &[u8]) -> Re
         }
     }
     Ok(g.height < tip)
+}
+
+/// Der eine Durchlauf (pass.rs): Stand laden; ohne die Hoehen der Stuecke (Fassung vor 5) von vorn
+pub fn pass_init(path: &PathBuf) {
+    let (loaded, version) = Idx::load(path);
+    let ok = version == VERSION && loaded.insc.values().all(|i| i.piece_h.len() == i.pieces.len());
+    *idx().lock().unwrap() = if ok { loaded } else {
+        log("App-Index: lese im Durchlauf neu (Fassung 5: Hoehe jedes Stuecks)");
+        Idx { height: ACTIVATION as u32 - 1, ..Default::default() }
+    };
+}
+
+/// Der eine Durchlauf (pass.rs): diese Bloecke lesen (die schon gelesenen ueberspringen); true nach einem Reorg
+pub fn pass_feed(app: &App, blocks: &[crate::pass::PBlock], path: &PathBuf, marker: &[u8]) -> Result<bool, String> {
+    let mut g = idx().lock().unwrap();
+    let before = g.cards.len();
+    let mut read = false;
+    for b in blocks {
+        if b.h <= g.height {
+            continue;
+        }
+        if b.h != g.height + 1 {
+            return Err(format!("App-Index: Luecke vor Block {}", b.h));
+        }
+        if g.hash == [0; 32] {
+            let h = g.height;
+            g.hash = internal(rpc(&app.cfg, "getblockhash", json!([h]))?.as_str().unwrap_or(""))?;
+        }
+        if b.prev != g.hash {
+            log(&format!("App-Index: Reorg bei Block {}, lese die letzten Bloecke neu", b.h));
+            g.rewind(&app.cfg, b.h.saturating_sub(20).max(ACTIVATION as u32))?;
+            return Ok(true);
+        }
+        for t in &b.txs {
+            g.apply(&t.tx, marker, b.h, t.pos, &mut |x: &Txid, n: u32| t.look(x, n));
+        }
+        g.height = b.h;
+        g.hash = b.hash;
+        read = true;
+    }
+    if read && (g.cards.len() != before || blocks.last().is_some_and(|b| b.h == g.height) || g.height % 10_000 < 500) {
+        g.save(path);
+    }
+    Ok(false)
 }
 
 pub fn run(app: Arc<App>) {
@@ -645,7 +693,7 @@ mod transfer_tests {
     }
 
     fn held_by(owner: &str) -> Insc {
-        Insc { ctype: "text/html".into(), total: 1, sha: [0; 32], creator: owner.into(), h: 1, pieces: vec![], number: 7, owner: owner.into(), json: String::new(), pos: 0 }
+        Insc { ctype: "text/html".into(), total: 1, sha: [0; 32], creator: owner.into(), h: 1, pieces: vec![], piece_h: vec![], number: 7, owner: owner.into(), json: String::new(), pos: 0 }
     }
 
     #[test]
@@ -865,7 +913,7 @@ mod swap_tests {
     }
 
     fn held(owner: &str) -> Insc {
-        Insc { ctype: "image/png".into(), total: 1, sha: [0; 32], creator: owner.into(), h: 1, pieces: vec![], number: 1, owner: owner.into(), json: String::new(), pos: 0 }
+        Insc { ctype: "image/png".into(), total: 1, sha: [0; 32], creator: owner.into(), h: 1, pieces: vec![], piece_h: vec![], number: 1, owner: owner.into(), json: String::new(), pos: 0 }
     }
 
     fn pay(addr: &str, v: u64) -> (u64, String) {
@@ -973,7 +1021,7 @@ pub fn simulate(owners: &[(String, String)], raw: &[u8], prev: &[(Option<String>
     let tx = crate::utxo::parse_tx(raw).ok()?;
     let mut ix = Idx::default();
     for (t, o) in owners {
-        ix.insc.insert(t.clone(), Insc { ctype: String::new(), total: 0, sha: [0; 32], creator: o.clone(), h: 0, pieces: vec![], number: 0, owner: o.clone(), json: String::new(), pos: 0 });
+        ix.insc.insert(t.clone(), Insc { ctype: String::new(), total: 0, sha: [0; 32], creator: o.clone(), h: 0, pieces: vec![], piece_h: vec![], number: 0, owner: o.clone(), json: String::new(), pos: 0 });
     }
     let at: Vec<(Txid, u32)> = tx.ins.iter().map(|i| i.prev).collect();
     let mut look = |t: &Txid, n: u32| at.iter().position(|p| p.0 == *t && p.1 == n).and_then(|i| prev.get(i).cloned());

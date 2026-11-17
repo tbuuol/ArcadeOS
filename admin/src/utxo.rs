@@ -398,6 +398,12 @@ impl Utxo {
         (self.height, self.tip)
     }
 
+    /// Der eine Durchlauf (pass.rs): wie weit chaind geschrieben hat und wie weit die Header sind
+    pub fn set_progress(&mut self, height: u32, tip: u32) {
+        self.height = height;
+        self.tip = tip;
+    }
+
     /// Adressen und Coins im Index (fuer die Speicher-Schaetzung)
     pub fn size(&self) -> (usize, usize) {
         (self.coins.len(), self.coins.values().map(|v| v.len()).sum())
@@ -634,7 +640,20 @@ pub fn run(app: Arc<App>) {
         let ix = ix.clone();
         std::thread::spawn(move || run_chain(&ix.cfg, ix.chain, &ix.u));
     }
+    // im einen Durchlauf fuehrt chaind die Guthaben (getaddresscoins); dieser Faden hat dann nichts mehr zu tun
+    if crate::pass::on() {
+        return;
+    }
     run_chain(&app.cfg, &PEPE, &app.utxo);
+}
+
+/// Der eine Durchlauf: die Coins einer Adresse von chaind (Adressindex in seine Coin-Tabelle, Mempool eingerechnet),
+/// in der Form von `Utxo::list`
+fn chaind_coins(app: &App, addr: &str) -> Result<Vec<Value>, String> {
+    let v = rpc(&app.cfg, "getaddresscoins", json!([addr]))?;
+    Ok(v["coins"].as_array().cloned().unwrap_or_default().into_iter()
+        .map(|c| json!({"txid": c["txid"], "vout": c["vout"], "sats": c["sats"], "confirmations": c["confirmations"], "scriptPubKey": c["scriptPubKey"]}))
+        .collect())
 }
 
 /// Unverbrauchte Coins einer Adresse (wie listunspent, Betrag in "sats")
@@ -645,6 +664,10 @@ pub fn coins(app: &App, addr: &str) -> Result<Vec<Value>, String> {
         let (h, t) = u.progress();
         return Err(format!("Guthaben-Index baut noch auf (Block {h} von {t})"));
     }
+    if crate::pass::on() {
+        drop(u);
+        return chaind_coins(app, addr);
+    }
     Ok(u.list(&k))
 }
 
@@ -654,7 +677,13 @@ pub fn wallets(app: &App, addr: &str) -> Value {
     let one = |c: &Chain, u: &Utxo| {
         let (h, t) = u.progress();
         let ready = u.ready();
-        let list = if ready { u.list(&k) } else { Vec::new() };
+        let list = if !ready {
+            Vec::new()
+        } else if c.id == PEPE.id && crate::pass::on() {
+            chaind_coins(app, addr).unwrap_or_default()
+        } else {
+            u.list(&k)
+        };
         let sum = |conf: bool| list.iter().filter(|x| (x["confirmations"].as_u64().unwrap_or(0) > 0) == conf).map(|x| x["sats"].as_u64().unwrap_or(0)).sum::<u64>();
         json!({"chain": c.id, "name": c.name, "unit": c.unit, "address": address_on(c, &k), "ready": ready,
             "height": h, "tip": t, "confirmed": if ready { json!(sum(true)) } else { Value::Null },

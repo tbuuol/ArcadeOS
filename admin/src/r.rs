@@ -144,6 +144,10 @@ pub fn handle(app: &App, path: &str, query: &str, referer: &str) -> Option<(u16,
         ["send", id] => crate::sendreq::status(app, id),
         // Ist eine Transaktion im Block? (fuer Tausche: settled erst nach dem Block)
         ["tx", txid] if txid.len() == 64 && txid.bytes().all(|c| c.is_ascii_hexdigit()) => {
+            // chaind ohne Transaktions-Index: gefragte Transaktionen beobachtet er ab jetzt (Tausch: bis zum Block)
+            if crate::pass::on() {
+                let _ = rpc(&app.cfg, "watchtx", json!([txid.to_ascii_lowercase()]));
+            }
             match rpc(&app.cfg, "getrawtransaction", json!([txid.to_ascii_lowercase(), 1])) {
                 Ok(v) => {
                     let c = v["confirmations"].as_u64().unwrap_or(0);

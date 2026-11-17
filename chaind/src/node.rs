@@ -85,6 +85,8 @@ pub struct Shared {
     peer_heights: Mutex<VecDeque<u32>>,
     /// Kotia staker: what getstakinginfo reports (set by stake.rs)
     pub stake: Mutex<StakeState>,
+    /// CHAIND_INDEX: the box's own transactions -> the height of their block (0: not confirmed), index.rs
+    pub watch: Mutex<HashMap<Hash256, u32>>,
 }
 
 impl Shared {
@@ -137,6 +139,7 @@ impl Shared {
             script_bytes: 0.into(),
             peer_heights: Mutex::new(VecDeque::new()),
             stake: Mutex::new(StakeState::default()),
+            watch: Mutex::new(if crate::index::on() { crate::index::load_watch(store) } else { HashMap::new() }),
             import: std::env::var("CHAIND_IMPORT").ok().and_then(|d| crate::store::Import::open(std::path::Path::new(&d)).ok()),
         }
     }
@@ -232,6 +235,8 @@ struct Entry {
     coin: Option<Coin>,
     /// not in LMDB (made since the last write): spending it needs no delete there
     fresh: bool,
+    /// CHAIND_INDEX: the address of a coin that goes (coin None): its address index entry goes with it
+    akey: Option<crate::index::AKey>,
 }
 
 pub fn is_unspendable(p: &ChainParams, script: &[u8]) -> bool {
@@ -248,14 +253,14 @@ pub fn output_unspendable(p: &ChainParams, value: u64, script: &[u8]) -> bool {
 
 /// A block spends coin `k`: a coin made since the last write just goes, one in LMDB is marked for deletion.
 /// Returns the bytes the cache grew by.
-fn cache_spend(cache: &mut HashMap<OutKey, Entry>, k: OutKey) -> usize {
+fn cache_spend(cache: &mut HashMap<OutKey, Entry>, k: OutKey, akey: Option<crate::index::AKey>) -> usize {
     match cache.get(&k) {
         Some(e) if e.fresh => {
             cache.remove(&k);
             0
         }
         _ => {
-            cache.insert(k, Entry { coin: None, fresh: false });
+            cache.insert(k, Entry { coin: None, fresh: false, akey });
             36 + 64
         }
     }
@@ -265,26 +270,26 @@ fn cache_spend(cache: &mut HashMap<OutKey, Entry>, k: OutKey) -> usize {
 fn cache_create(cache: &mut HashMap<OutKey, Entry>, k: OutKey, coin: Coin) -> usize {
     let fresh = !cache.contains_key(&k);
     let n = 36 + 64 + coin.script.len();
-    cache.insert(k, Entry { coin: Some(coin), fresh });
+    cache.insert(k, Entry { coin: Some(coin), fresh, akey: None });
     n
 }
 
 /// Take one connected (not yet written) block back out of the coin cache: the coins it made go, the coins it
 /// spent (its undo record) come back. A coin it made that the cache already had to put to LMDB is deleted
 /// there; a coin that comes back is always put (it may or may not be in LMDB; putting it is right either way).
-fn take_back(cache: &mut HashMap<OutKey, Entry>, created: &[OutKey], undo: Vec<(OutKey, Coin)>) {
-    for k in created {
+fn take_back(cache: &mut HashMap<OutKey, Entry>, created: &[(OutKey, Option<crate::index::AKey>)], undo: Vec<(OutKey, Coin)>) {
+    for (k, akey) in created {
         match cache.get(k) {
             Some(e) if e.fresh => {
                 cache.remove(k);
             }
             _ => {
-                cache.insert(*k, Entry { coin: None, fresh: false });
+                cache.insert(*k, Entry { coin: None, fresh: false, akey: *akey });
             }
         }
     }
     for (k, c) in undo {
-        cache.insert(k, Entry { coin: Some(c), fresh: false });
+        cache.insert(k, Entry { coin: Some(c), fresh: false, akey: None });
     }
 }
 
@@ -296,7 +301,9 @@ pub struct Connector {
     retries: HashMap<u32, u32>,
     cache: HashMap<OutKey, Entry>,
     cache_bytes: usize,
-    txi_put: Vec<([u8; 14], u8, [u8; 8], u8)>,
+    /// CHAIND_INDEX: data transactions' inputs and watched transactions' heights, written with the coins
+    idx_data: Vec<([u8; 6], Vec<u8>)>,
+    idx_watch: Vec<(Hash256, u32)>,
     done: std::collections::BTreeSet<u32>,
     draining: bool,
     rtxn: Option<heed::RoTxn<'static>>,
@@ -310,8 +317,8 @@ pub struct Connector {
     moved_tip: u32,
     stalls: u64,
     script_sizes: HashMap<u32, u64>,
-    /// for each block connected since the last write: where its entries in `txi_put` start
-    txi_marks: Vec<(u32, usize)>,
+    /// for each block connected since the last write: where its entries in `idx_data` and `idx_watch` start
+    idx_marks: Vec<(u32, usize, usize)>,
     /// Kotia: stake modifier and last blocks of each kind
     pos: Option<crate::kotia::PosState>,
 }
@@ -374,7 +381,8 @@ impl Connector {
             retries: HashMap::new(),
             cache: HashMap::new(),
             cache_bytes: 0,
-            txi_put: Vec::new(),
+            idx_data: Vec::new(),
+            idx_watch: Vec::new(),
             done: Default::default(),
             draining: false,
             rtxn: None,
@@ -387,7 +395,7 @@ impl Connector {
             moved_tip: 0,
             stalls: 0,
             script_sizes: HashMap::new(),
-            txi_marks: Vec::new(),
+            idx_marks: Vec::new(),
             pos: None,
         }
     }
@@ -520,13 +528,15 @@ impl Connector {
         let mut spent_keys: Vec<OutKey> = Vec::new();
         let mut created_mine: Vec<(OutKey, Coin)> = Vec::new();
         let wallet_on = self.sh.wallet.lock().unwrap().is_some();
+        let index_on = crate::index::on();
         for tx in &b.txs {
             let mut sp = Vec::with_capacity(tx.inputs.len());
             if !tx.is_coinbase() {
                 for inp in &tx.inputs {
                     let k = outkey(&inp.prevout.txid, inp.prevout.vout);
                     let c = self.coin(&k).ok_or_else(|| format!("tx {} spends a coin that does not exist or is spent (bad-txns-inputs-missingorspent)", tx.txid.to_hex()))?;
-                    self.cache_bytes += cache_spend(&mut self.cache, k);
+                    let akey = if index_on { crate::index::akey(&c.script) } else { None };
+                    self.cache_bytes += cache_spend(&mut self.cache, k, akey);
                     if wallet_on {
                         spent_keys.push(k);
                     }
@@ -590,7 +600,24 @@ impl Connector {
         st.put_block(height, &raw);
         st.put_undo(height, &encode_undo(&undo));
         // No transaction index (fixed rule since 2026-11-17): the database holds only the unspent coins.
-        self.txi_marks.push((height, self.txi_put.len()));
+        self.idx_marks.push((height, self.idx_data.len(), self.idx_watch.len()));
+        if index_on {
+            for (pos, (tx, sp)) in b.txs.iter().zip(&spent).enumerate() {
+                if pos > 0 && crate::index::data_tx(tx) {
+                    let ins: Vec<(u64, &[u8])> = sp.iter().map(|s| (s.value, &s.script[..])).collect();
+                    self.idx_data.push((crate::index::data_key(height, pos as u16), crate::index::encode_inputs(&ins)));
+                }
+            }
+            let mut w = self.sh.watch.lock().unwrap();
+            if !w.is_empty() {
+                for tx in &b.txs {
+                    if let Some(h) = w.get_mut(&tx.txid) {
+                        *h = height;
+                        self.idx_watch.push((tx.txid, height));
+                    }
+                }
+            }
+        }
         self.inputs_seen += spent.iter().map(|s| s.len() as u64).sum::<u64>();
         self.sh.ctip.store(height, Ordering::SeqCst);
         let _ = id;
@@ -691,14 +718,36 @@ impl Connector {
                 None => {}
             }
         }
-        self.txi_put.sort_unstable();
-        for (k, kl, v, vl) in &self.txi_put {
-            st.txi.put(&mut w, &k[..*kl as usize], &v[..*vl as usize]).unwrap();
+        // the address index: from the same entries, in the same transaction
+        let mut ntx = 0;
+        if crate::index::on() {
+            let mut ak: Vec<([u8; 57], bool)> = entries
+                .iter()
+                .filter_map(|(k, e)| match &e.coin {
+                    Some(c) => crate::index::akey(&c.script).map(|a| (crate::index::addr_key(&a, k), true)),
+                    None if !e.fresh => e.akey.map(|a| (crate::index::addr_key(&a, k), false)),
+                    None => None,
+                })
+                .collect();
+            ak.sort_unstable();
+            for (k, put) in &ak {
+                if *put {
+                    st.addr.put(&mut w, k, &[]).unwrap();
+                } else {
+                    let _ = st.addr.delete(&mut w, k);
+                }
+            }
+            for (k, v) in &self.idx_data {
+                st.data.put(&mut w, k, v).unwrap();
+            }
+            for (t, h) in &self.idx_watch {
+                st.watch.put(&mut w, &t.0, &h.to_le_bytes()).unwrap();
+            }
+            ntx = self.idx_data.len();
         }
-        let ntx = self.txi_put.len();
-        self.txi_put.clear();
-        self.txi_put.shrink_to(1 << 16);
-        self.txi_marks.clear();
+        self.idx_data = Vec::new();
+        self.idx_watch.clear();
+        self.idx_marks.clear();
         st.meta.put(&mut w, b"tip", &ctip.to_le_bytes()).unwrap();
         if t0.elapsed() > Duration::from_secs(10) {
             self.sh.log(&format!("writing coins at {ctip}: committing"));
@@ -708,7 +757,7 @@ impl Connector {
         self.cache_bytes = 0;
         self.sh.flushed.store(ctip, Ordering::SeqCst);
         if t0.elapsed() > Duration::from_secs(1) {
-            self.sh.log(&format!("wrote coins at {ctip}: {puts} new, {dels} spent, {ntx} txs indexed, in {:.1}s", t0.elapsed().as_secs_f64()));
+            self.sh.log(&format!("wrote coins at {ctip}: {puts} new, {dels} spent, {ntx} data txs, in {:.1}s", t0.elapsed().as_secs_f64()));
         }
         for s in self.want_flush.drain(..) {
             let _ = s.send(ctip);
@@ -728,15 +777,30 @@ impl Connector {
             let b = Block::parse_with(&raw, &p.format).expect("stored block parses");
             let undo = decode_undo(&st.undo(h).expect("undo")).expect("undo parses");
             let mut w = st.env.write_txn().unwrap();
+            let index_on = crate::index::on();
             for (i, tx) in b.txs.iter().enumerate().rev() {
-                for v in 0..tx.outputs.len() as u32 {
-                    let _ = st.coins.delete(&mut w, &outkey(&tx.txid, v));
+                for (v, o) in tx.outputs.iter().enumerate() {
+                    let k = outkey(&tx.txid, v as u32);
+                    let _ = st.coins.delete(&mut w, &k);
+                    if let Some(a) = crate::index::akey(&o.script_pubkey).filter(|_| index_on) {
+                        let _ = st.addr.delete(&mut w, &crate::index::addr_key(&a, &k));
+                    }
                 }
                 let (k, kl) = txi_key(&tx.txid, h, i as u16);
                 let _ = st.txi.delete(&mut w, &k[..kl]);
+                if index_on {
+                    let _ = st.data.delete(&mut w, &crate::index::data_key(h, i as u16));
+                    if let Some(x) = self.sh.watch.lock().unwrap().get_mut(&tx.txid).filter(|x| **x == h) {
+                        *x = 0;
+                        let _ = st.watch.put(&mut w, &tx.txid.0, &0u32.to_le_bytes());
+                    }
+                }
             }
             for (k, c) in &undo {
                 st.coins.put(&mut w, k, &c.encode()).unwrap();
+                if let Some(a) = crate::index::akey(&c.script).filter(|_| crate::index::on()) {
+                    st.addr.put(&mut w, &crate::index::addr_key(&a, k), &[]).unwrap();
+                }
             }
             h -= 1;
             st.meta.put(&mut w, b"tip", &h.to_le_bytes()).unwrap();
@@ -839,17 +903,32 @@ impl Connector {
             let raw = st.block(h).expect("connected block in the file");
             let b = Block::parse_with(&raw, &p.format).expect("connected block parses");
             let undo = decode_undo(&st.undo(h).expect("undo of a connected block")).expect("undo parses");
-            let created: Vec<OutKey> = b
+            let index_on = crate::index::on();
+            let created: Vec<(OutKey, Option<crate::index::AKey>)> = b
                 .txs
                 .iter()
-                .flat_map(|tx| tx.outputs.iter().enumerate().filter(|(_, o)| !output_unspendable(p, o.value, &o.script_pubkey)).map(|(v, _)| outkey(&tx.txid, v as u32)))
+                .flat_map(|tx| {
+                    tx.outputs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, o)| !output_unspendable(p, o.value, &o.script_pubkey))
+                        .map(|(v, o)| (outkey(&tx.txid, v as u32), if index_on { crate::index::akey(&o.script_pubkey) } else { None }))
+                })
                 .collect();
             take_back(&mut self.cache, &created, undo);
             h -= 1;
         }
-        let at = self.txi_marks.iter().find(|m| m.0 == to + 1).map(|m| m.1).expect("tx index mark of the first block taken back");
-        self.txi_put.truncate(at);
-        self.txi_marks.retain(|m| m.0 <= to);
+        let &(_, at_data, at_watch) = self.idx_marks.iter().find(|m| m.0 == to + 1).expect("index mark of the first block taken back");
+        self.idx_data.truncate(at_data);
+        let gone: Vec<Hash256> = self.idx_watch.drain(at_watch..).map(|x| x.0).collect();
+        let mut w = self.sh.watch.lock().unwrap();
+        for t in gone {
+            if let Some(h) = w.get_mut(&t) {
+                *h = 0;
+            }
+        }
+        drop(w);
+        self.idx_marks.retain(|m| m.0 <= to);
         self.done.retain(|x| *x <= to);
         self.sh.ctip.store(to, Ordering::SeqCst);
     }
@@ -973,7 +1052,10 @@ mod tests {
     use super::*;
 
     fn coin(v: u64, height: u32) -> Coin {
-        Coin { value: v, height, coinbase: false, script: vec![0x51, v as u8], pegout: false, time: 0 }
+        let mut script = vec![0x76, 0xa9, 0x14];
+        script.extend_from_slice(&[v as u8; 20]);
+        script.extend_from_slice(&[0x88, 0xac]);
+        Coin { value: v, height, coinbase: false, script, pegout: false, time: 0 }
     }
 
     fn key(n: u32) -> OutKey {
@@ -999,6 +1081,27 @@ mod tests {
         d
     }
 
+    /// The address index after a write of `cache` (as flush does), and what it must be: the coin set's addresses.
+    fn addr_written(da: &std::collections::BTreeSet<[u8; 57]>, cache: &HashMap<OutKey, Entry>) -> std::collections::BTreeSet<[u8; 57]> {
+        let mut d = da.clone();
+        for (k, e) in cache {
+            match &e.coin {
+                Some(c) => {
+                    d.insert(crate::index::addr_key(&crate::index::akey(&c.script).unwrap(), k));
+                }
+                None if !e.fresh => {
+                    d.remove(&crate::index::addr_key(&e.akey.expect("a coin that goes knows its address"), k));
+                }
+                None => {}
+            }
+        }
+        d
+    }
+
+    fn addr_of(coins: &BTreeMap<OutKey, Vec<u8>>) -> std::collections::BTreeSet<[u8; 57]> {
+        coins.iter().map(|(k, v)| crate::index::addr_key(&crate::index::akey(&Coin::decode(v).unwrap().script).unwrap(), k)).collect()
+    }
+
     /// Blocks connected as `connect` does (spend, then make), some written, the rest taken back again:
     /// LMDB ends exactly as it was after the block taken back to, for every split point.
     #[test]
@@ -1012,17 +1115,19 @@ mod tests {
         };
         for round in 0..200 {
             let mut db: BTreeMap<OutKey, Vec<u8>> = BTreeMap::new();
+            let mut da = std::collections::BTreeSet::new();
             let mut live: Vec<(OutKey, Coin)> = Vec::new();
             for n in 0..20 {
                 let c = coin(n as u64, 0);
                 db.insert(key(n), c.encode());
+                da.insert(crate::index::addr_key(&crate::index::akey(&c.script).unwrap(), &key(n)));
                 live.push((key(n), c));
             }
             let mut cache: HashMap<OutKey, Entry> = HashMap::new();
             let mut fresh_key = 1000 + round * 10_000;
             let (blocks, write_at) = (30u32, (next() % 15) as u32);
             let mut states = Vec::new(); // LMDB as it should be after each block
-            let mut blocks_data: Vec<(Vec<OutKey>, Vec<(OutKey, Coin)>)> = Vec::new();
+            let mut blocks_data: Vec<(Vec<(OutKey, Option<crate::index::AKey>)>, Vec<(OutKey, Coin)>)> = Vec::new();
             for h in 1..=blocks {
                 let (mut created, mut undo) = (Vec::new(), Vec::new());
                 for _ in 0..(next() % 4) {
@@ -1032,7 +1137,7 @@ mod tests {
                             break;
                         }
                         let (k, c) = live.swap_remove((next() % live.len() as u64) as usize);
-                        cache_spend(&mut cache, k);
+                        cache_spend(&mut cache, k, crate::index::akey(&c.script));
                         if c.height != h {
                             undo.push((k, c));
                         }
@@ -1041,14 +1146,16 @@ mod tests {
                         fresh_key += 1;
                         let c = coin(next() % 1000, h);
                         cache_create(&mut cache, key(fresh_key), c.clone());
-                        created.push(key(fresh_key));
+                        created.push((key(fresh_key), crate::index::akey(&c.script)));
                         live.push((key(fresh_key), c));
                     }
                 }
                 blocks_data.push((created, undo));
                 states.push(written(&db, &cache));
                 if h == write_at {
+                    da = addr_written(&da, &cache);
                     db = written(&db, &cache);
+                    assert_eq!(da, addr_of(&db), "round {round}: address index after the write at {h}");
                     cache.clear();
                     blocks_data.clear();
                 }
@@ -1061,6 +1168,7 @@ mod tests {
                 h -= 1;
                 let want = if h == 0 { db.clone() } else { states[h as usize - 1].clone() };
                 assert_eq!(written(&db, &cache), want, "round {round}: taken back to {h} (written at {first})");
+                assert_eq!(addr_written(&da, &cache), addr_of(&want), "round {round}: address index taken back to {h}");
             }
         }
     }

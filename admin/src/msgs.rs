@@ -263,6 +263,51 @@ fn step(app: &App, path: &PathBuf, marker: &[u8]) -> Result<bool, String> {
     Ok(m.height < tip)
 }
 
+/// Der eine Durchlauf (pass.rs): Stand laden
+pub fn pass_init(app: &App, path: &PathBuf) {
+    *app.msgs.lock().unwrap() = Msgs::load(path);
+}
+
+pub fn pass_height(app: &App) -> u32 {
+    app.msgs.lock().unwrap().height
+}
+
+/// Der eine Durchlauf (pass.rs): diese Bloecke lesen (die schon gelesenen ueberspringen); true nach einem Reorg
+pub fn pass_feed(app: &App, blocks: &[crate::pass::PBlock], path: &PathBuf, marker: &[u8]) -> Result<bool, String> {
+    let mut m = app.msgs.lock().unwrap();
+    let (mut found, mut read) = (false, false);
+    for b in blocks {
+        if b.h <= m.height {
+            continue;
+        }
+        if b.h != m.height + 1 {
+            return Err(format!("Messenger: Luecke vor Block {}", b.h));
+        }
+        if m.hash == [0; 32] {
+            let h = m.height;
+            m.hash = internal(rpc(&app.cfg, "getblockhash", json!([h]))?.as_str().unwrap_or(""))?;
+        }
+        if b.prev != m.hash {
+            log(&format!("Messenger: Reorg bei Block {}, lese die letzten Bloecke neu", b.h));
+            m.rewind(&app.cfg, b.h.saturating_sub(20).max(ACTIVATION as u32))?;
+            return Ok(true);
+        }
+        for t in &b.txs {
+            if let Some((from, p)) = extract(&t.tx, marker) {
+                m.add(b.h, shown(&t.tx.txid), from, p);
+                found = true;
+            }
+        }
+        m.height = b.h;
+        m.hash = b.hash;
+        read = true;
+    }
+    if read && (found || blocks.last().is_some_and(|b| b.h == m.height) || m.height % 10_000 < 500) {
+        m.save(path);
+    }
+    Ok(false)
+}
+
 pub fn run(app: Arc<App>) {
     let path = app.cfg.state.join("arcm.json");
     let marker = marker_script();
