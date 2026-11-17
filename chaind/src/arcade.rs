@@ -258,7 +258,7 @@ impl Arcade {
                 apps.pending.insert(key, p);
             }
         }
-        apps.inscriptions = st.get_meta_u32("inscriptions").unwrap_or(0) as u64;
+        apps.inscriptions = st.meta.get(&r, b"inscriptions").ok().flatten().and_then(|v| v.try_into().ok()).map(u32::from_le_bytes).unwrap_or(0) as u64;
         let mut names = Index::default();
         for (k, v) in st.tag.iter(&r).unwrap().flatten() {
             if let Some(t) = dec_tag(v) {
@@ -592,7 +592,8 @@ pub fn rpc(sh: &Shared, m: &str, p: &[Value]) -> Option<Result<Value, (i64, Stri
     let e = |x: heed::Error| (-1i64, x.to_string());
     Some((|| -> Result<Value, (i64, String)> {
         Ok(match m {
-            "arcadeinfo" => json!({"height": sh.flushed.load(std::sync::atomic::Ordering::SeqCst), "inscriptions": st.get_meta_u32("inscriptions").unwrap_or(0),
+            "arcadeinfo" => json!({"height": sh.flushed.load(std::sync::atomic::Ordering::SeqCst),
+                "inscriptions": st.meta.get(&r, b"inscriptions").map_err(e)?.and_then(|v| v.try_into().ok()).map(u32::from_le_bytes).unwrap_or(0),
                 "cards": st.card.len(&r).map_err(e)?, "tags": st.tag.len(&r).map_err(e)?, "messages": st.msg.len(&r).map_err(e)?,
                 "keys": st.key.len(&r).map_err(e)?, "pending": st.pend.len(&r).map_err(e)?}),
             "getinscription" => {
@@ -752,7 +753,7 @@ pub fn rpc(sh: &Shared, m: &str, p: &[Value]) -> Option<Result<Value, (i64, Stri
                 json!({"count": n, "rows": rows})
             }
             "getinscriptioncontent" => {
-                let (ctype, body) = content(sh, &arg(0)).map_err(|(c, m)| (-(c as i64), m))?;
+                let (ctype, body) = content(sh, &r, &arg(0)).map_err(|(c, m)| (-(c as i64), m))?;
                 json!({"type": ctype, "hex": hex::encode(body)})
             }
             _ => return Err((-32601, "not an arcade call".to_string())),
@@ -762,12 +763,11 @@ pub fn rpc(sh: &Shared, m: &str, p: &[Value]) -> Option<Result<Value, (i64, Stri
 }
 
 /// The content of an inscription, from the raw blocks of its pieces
-pub fn content(sh: &Shared, txid: &str) -> Result<(String, Vec<u8>), (u16, String)> {
+pub fn content(sh: &Shared, r: &heed::RoTxn, txid: &str) -> Result<(String, Vec<u8>), (u16, String)> {
     let st = sh.store;
     let ins = {
-        let r = st.env.read_txn().map_err(|e| (503, e.to_string()))?;
         let k = hex::decode(txid).map_err(|_| (400, "not an inscription id".to_string()))?;
-        st.insc.get(&r, &k).map_err(|e| (503, e.to_string()))?.and_then(dec_insc).ok_or((404, "no such inscription".to_string()))?
+        st.insc.get(r, &k).map_err(|e| (503, e.to_string()))?.and_then(dec_insc).ok_or((404, "no such inscription".to_string()))?
     };
     let raws = pieces(sh, &ins)?;
     let body = arcrules::apps::assemble(&ins, &raws, &arcrules::msgs::marker())?;

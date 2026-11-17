@@ -353,6 +353,7 @@ pub struct Connector {
     undo_pending: BTreeMap<u32, Vec<u8>>,
     /// staged: when `stored` was last written to the meta table
     stored_at: Instant,
+    stored_written: u32,
     /// Kotia: stake modifier and last blocks of each kind
     pos: Option<crate::kotia::PosState>,
 }
@@ -432,6 +433,7 @@ impl Connector {
             idx_marks: Vec::new(),
             undo_pending: BTreeMap::new(),
             stored_at: Instant::now(),
+            stored_written: 0,
             pos: None,
         }
     }
@@ -655,6 +657,8 @@ impl Connector {
                 .map(|(pos, (tx, sp))| (pos as u32, &tx.raw[..], sp.iter().map(|s| (arcrules::script_address(&s.script), s.value)).collect()))
                 .collect();
             if self.arcade.is_none() {
+                // LMDB: one read transaction per thread; the coin lookups' one goes first
+                self.rtxn = None;
                 self.arcade = Some(crate::arcade::Arcade::load(&self.sh));
             }
             self.arcade.as_mut().unwrap().block(height, &txs);
@@ -836,6 +840,11 @@ impl Connector {
     fn disconnect_to(&mut self, to: u32) {
         self.wait_scripts();
         self.flush();
+        // the arcade's state, before any write transaction is open (LMDB: one read transaction per thread)
+        if crate::index::on() && self.arcade.is_none() {
+            self.rtxn = None;
+            self.arcade = Some(crate::arcade::Arcade::load(&self.sh));
+        }
         let st = self.store();
         let p = self.sh.params;
         let mut h = self.sh.ctip.load(Ordering::SeqCst);
@@ -871,10 +880,7 @@ impl Connector {
                 }
             }
             if index_on {
-                if self.arcade.is_none() {
-                    self.arcade = Some(crate::arcade::Arcade::load(&self.sh));
-                }
-                if let Err(e) = self.arcade.as_mut().unwrap().disconnect(&self.sh, &mut w, h) {
+                if let Err(e) = self.arcade.as_mut().expect("arcade loaded").disconnect(&self.sh, &mut w, h) {
                     self.fatal(h, &e);
                 }
             }
@@ -1080,7 +1086,7 @@ impl Connector {
             self.sh.init_phase.store(0, Ordering::SeqCst);
             self.sh.block_hint.store(true, Ordering::SeqCst);
         }
-        if self.stored_at.elapsed() > Duration::from_secs(10) && st.get_meta_u32("stored") != Some(stored) {
+        if self.stored_at.elapsed() > Duration::from_secs(10) && self.stored_written != stored {
             self.write_stored();
         }
     }
@@ -1089,9 +1095,11 @@ impl Connector {
         let st = self.store();
         st.sync_files();
         let mut w = st.env.write_txn().unwrap();
-        st.meta.put(&mut w, b"stored", &self.sh.stored.load(Ordering::SeqCst).to_le_bytes()).unwrap();
+        let stored = self.sh.stored.load(Ordering::SeqCst);
+        st.meta.put(&mut w, b"stored", &stored.to_le_bytes()).unwrap();
         w.commit().unwrap();
         self.stored_at = Instant::now();
+        self.stored_written = stored;
     }
 
     /// The staged chain (stage.rs): init -> index -> live
