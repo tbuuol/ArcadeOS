@@ -352,12 +352,25 @@ local function collect()
 		if v and v > 0 and v < 150000 then temp = math.max(temp or 0, v / 1000) end
 	end
 
+	-- Fortschritt der Coin-Indizes von arcadeos-admin (/state/arcade/index-progress.json, je Knoten-Prozess: h, tip)
+	local idx = {}
+	do
+		local okj, d = pcall(json.decode, read("/state/arcade/index-progress.json") or "")
+		if okj and type(d) == "table" and tonumber(d.t) and now - tonumber(d.t) < 600 then
+			for k, v in pairs(d) do
+				if type(v) == "table" and tonumber(v.h) and tonumber(v.tip) and tonumber(v.tip) > 0 then
+					idx[k] = { pct = round(math.min(100, 100 * tonumber(v.h) / tonumber(v.tip)), 1), done = tonumber(v.h) >= tonumber(v.tip) }
+				end
+			end
+		end
+	end
+
 	local running = {}
 	for _, c in ipairs(sec.comm or {}) do running[c] = true end
 	local services = {}
 	for _, s in ipairs(SERVICES) do
 		local up = running[s[2]] == true
-		services[#services + 1] = { name = s[1], proc = s[2], up = up, sync = node_sync(s, up, now) }
+		services[#services + 1] = { name = s[1], proc = s[2], up = up, sync = node_sync(s, up, now), index = up and idx[s[2]] or nil }
 	end
 
 	local procs = #(sec.comm or {})

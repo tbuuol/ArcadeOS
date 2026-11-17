@@ -358,6 +358,11 @@ h1 em { font-style:normal; color:var(--pri); }
 .sector.sync.ibd { background:linear-gradient(90deg, rgba(61,255,139,.34) var(--fill, 0%), transparent var(--fill, 0%)), linear-gradient(90deg, rgba(255,214,74,.32) var(--hfill, 0%), rgba(255,214,74,.05) var(--hfill, 0%)); }
 .sector.sync.ibd .dot { background:var(--acc); box-shadow:0 0 8px var(--acc); }
 .sector.sync.ibd .stt { color:var(--acc); }
+/* Coin-Index der Box fuer diese Chain: duenner Strich am unteren Rand in der Farbe der Chevrons, pulsiert solange er aufbaut */
+.sector.ix { position:relative; }
+.sector.ix::after { content:""; position:absolute; left:0; bottom:0; height:2px; width:var(--ix, 0%); background:var(--acc); box-shadow:0 0 6px var(--acc); pointer-events:none; }
+.sector.ix.ixb::after { animation:ixp 1.8s ease-in-out infinite; }
+@keyframes ixp { 50% { opacity:.4; } }
 .foot.lost .live { color:var(--warn); background:rgba(255,80,60,.14); border-right-color:var(--warn); }
 .foot.lost .live i { background:var(--warn); box-shadow:0 0 8px var(--warn); }
 .modes span b { font-weight:inherit; color:var(--text); }
@@ -792,6 +797,13 @@ function buildSectors(d) {
       const hp = clamp(sy.hpct == null ? 100 : +sy.hpct, 0, 100), hk = sy.checked == null ? sy.headers : sy.checked;
       attrs = ` style="--fill:${pct}%;--hfill:${hp}%" title="${esc(sy.chain)} · Netzhöhe ${esc(sy.headers)}&#10;gelb: Blockköpfe geprüft ${esc(hk)} (${hp.toFixed(1)} %)&#10;grün: ganze Blöcke ${esc(sy.blocks)} (${pct.toFixed(1)} %)"`;
       stt = sy.ibd ? `sync ${pct.toFixed(1)} %` : 'synchron';
+    }
+    // Coin-Index der Box (arcadeos-admin): goldener Strich unten, ohne Text
+    const ix = sv.up && sv.index ? sv.index : null;
+    if (ix) {
+      const ip = clamp(+ix.pct || 0, 0, 100);
+      more += ' ix' + (ix.done ? '' : ' ixb');
+      attrs = attrs ? attrs.replace('style="', `style="--ix:${ip}%;`) : ` style="--ix:${ip}%"`;
     }
     return `<div class="sector ${cls}${more}"${attrs}><i class="dot"></i><span class="nm">${esc(sv.name)}</span><span class="stt">${stt}</span></div>`;
   };
