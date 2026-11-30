@@ -258,6 +258,46 @@ fn height_on_chain(c: &Chain, id: &Hash256, top: u32) -> Result<u32, RpcError> {
     }
 }
 
+/// A transaction as Core's decoderawtransaction shows it (the fields the box's services read; as chaind-old's tx_json).
+pub fn tx_json(p: &arcade_chain::params::ChainParams, t: &arcade_chain::Tx) -> Value {
+    let h = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let vin: Vec<Value> = t
+        .inputs
+        .iter()
+        .map(|i| {
+            if t.is_coinbase() {
+                json!({"coinbase": h(&i.script_sig), "sequence": i.sequence})
+            } else {
+                json!({"txid": i.prevout.txid.to_hex(), "vout": i.prevout.vout, "scriptSig": {"hex": h(&i.script_sig)}, "sequence": i.sequence})
+            }
+        })
+        .collect();
+    let vout: Vec<Value> = t
+        .outputs
+        .iter()
+        .enumerate()
+        .map(|(n, o)| {
+            let mut spk = json!({"hex": h(&o.script_pubkey)});
+            if let Some((kind, a)) = crate::addr::address_of(p, &o.script_pubkey) {
+                spk["type"] = json!(kind);
+                spk["addresses"] = json!([a]);
+                spk["reqSigs"] = json!(1);
+            } else if o.script_pubkey.first() == Some(&0x6a) {
+                spk["type"] = json!("nulldata");
+            } else {
+                spk["type"] = json!("nonstandard");
+            }
+            json!({"value": o.value as f64 / 1e8, "n": n, "scriptPubKey": spk})
+        })
+        .collect();
+    let mut j = json!({"txid": t.txid.to_hex(), "hash": t.txid.to_hex(), "version": t.version, "size": t.raw.len(),
+        "locktime": t.lock_time, "vin": vin, "vout": vout, "hex": h(&t.raw)});
+    if let Some(time) = t.time {
+        j["time"] = json!(time);
+    }
+    j
+}
+
 fn core_call(ctx: &RpcCtx, m: &str, p: &[Value]) -> R {
     let c = &ctx.chain;
     let (htip, stored) = (c.htip(), c.stored());
@@ -318,6 +358,12 @@ fn core_call(ctx: &RpcCtx, m: &str, p: &[Value]) -> R {
             let hex = p.first().and_then(|v| v.as_str()).ok_or((-8, "parameter 1 must be the transaction in hex".to_string()))?;
             let raw = unhex(hex).ok_or((-22, "TX decode failed".to_string()))?;
             relay.submit(&raw).map(|id| json!(id.to_hex())).map_err(|e| (-26, e))
+        }
+        "decoderawtransaction" => {
+            let hex = p.first().and_then(|v| v.as_str()).ok_or((-8, "parameter 1 must be the transaction in hex".to_string()))?;
+            let raw = unhex(hex).ok_or((-22, "TX decode failed".to_string()))?;
+            let t = arcade_chain::Tx::parse_with(&raw, &c.params.format).map_err(|_| (-22, "TX decode failed".to_string()))?;
+            Ok(tx_json(c.params, &t))
         }
         "getrawmempool" => {
             let mp = ctx.mempool.lock().unwrap();

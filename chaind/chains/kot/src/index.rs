@@ -31,7 +31,9 @@ use heed::{Database, DatabaseFlags, Env, EnvFlags, EnvOpenOptions, RoTxn, RwTxn}
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-pub const UNDO_KEEP: u32 = 300;
+/// What a block spent is kept this far back: for a reorg, and for the wallet's listtransactions (chaind-old kept it
+/// for every block; Kotia's records are small: a few hundred bytes a block)
+pub const UNDO_KEEP: u32 = crate::wallet::HISTORY_BLOCKS;
 /// Blocks in one write transaction, and the longest one runs.
 const BATCH_BLOCKS: u32 = 2000;
 const BATCH_TIME: Duration = Duration::from_secs(5);
@@ -314,6 +316,16 @@ impl Index {
     pub fn pos_at(&self, height: u32) -> Option<(Hash256, bool)> {
         let r = self.env.read_txn().ok()?;
         self.pos_in(&r, height)
+    }
+
+    /// What block `height` spent: (outpoint, (value, script)), from its undo record (the last UNDO_KEEP blocks).
+    pub fn spent_in(&self, height: u32) -> Option<Vec<(OutPoint, (u64, Vec<u8>))>> {
+        let r = self.env.read_txn().ok()?;
+        let u = Undo::decode(self.undo.get(&r, &height.to_be_bytes()[..]).ok()??)?;
+        u.spent.iter().map(|(op, raw)| {
+            let c = Rec::decode(raw)?.coin()?;
+            Some((*op, (c.value, c.script)))
+        }).collect()
     }
 
     /// Take the block at `height` back (a reorg).

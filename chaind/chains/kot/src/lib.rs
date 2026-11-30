@@ -6,11 +6,13 @@
 //! methods that read that index (`getaddresscoins`). The module never touches the network: it reads the raw blocks the
 //! core has put on disk, and it indexes only from stage Live on.
 //!
-//! Not here yet (plan /state/log/kotia-plan-2026-11-30.md): the wallet calls (C), the staker (D).
+//! The wallet (`wallet.rs`, stage C) answers Kotia Core's wallet calls when the chain's conf names a key file
+//! (`wallet=<file>`). Not here yet (plan /state/log/kotia-plan-2026-11-30.md): the staker (D).
 
 mod index;
 mod kotia;
 mod owner;
+mod wallet;
 
 pub use index::{Index, OutPoint};
 
@@ -35,10 +37,19 @@ impl ChainModule for Kot {
         }
     }
 
-    fn start(&self, _chain: &str, view: ChainView, _conf: &ChainConf) -> Result<ModuleRun, String> {
+    fn start(&self, _chain: &str, view: ChainView, conf: &ChainConf) -> Result<ModuleRun, String> {
         let idx = Arc::new(index::Index::open(&view.dir)?);
         let name = format!("{}-idx", view.chain);
-        let rpc = Arc::new(KotRpc { view: view.clone(), idx: idx.clone() });
+        // the wallet: only with a key file; nothing of it is logged but counts
+        let wallet = match conf.get("wallet") {
+            Some(f) => {
+                let (w, n, labelled) = wallet::Wallet::load(view.params, f)?;
+                chaind_core::log::log(&view.chain, &format!("wallet: {n} keys ({labelled} with a label)"));
+                Some(Arc::new(w))
+            }
+            None => None,
+        };
+        let rpc = Arc::new(KotRpc { view: view.clone(), idx: idx.clone(), wallet });
         let idx_for_coins = idx.clone();
         let h = std::thread::Builder::new().name(name).spawn(move || index::run(view, idx)).map_err(|e| e.to_string())?;
         Ok(ModuleRun { handles: vec![h], rpc: Some(rpc), coins: Some(Arc::new(index::Coins(idx_for_coins))) })
@@ -49,13 +60,14 @@ impl ChainModule for Kot {
 struct KotRpc {
     view: ChainView,
     idx: Arc<index::Index>,
+    wallet: Option<Arc<wallet::Wallet>>,
 }
 
 impl ChainRpc for KotRpc {
     fn call(&self, method: &str, p: &[Value]) -> Option<Result<Value, RpcError>> {
         match method {
             "getaddresscoins" => Some(self.address_coins(p)),
-            _ => None,
+            _ => self.wallet.as_ref().and_then(|w| wallet::call(&self.view, &self.idx, w, method, p)),
         }
     }
 }
