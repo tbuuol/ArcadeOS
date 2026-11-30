@@ -94,6 +94,13 @@ impl Engine {
             blocks_out.set(relay.clone());
             r.relay = Some(relay);
         }
+        // incoming peers (a seed node: block data only), when the conf says listen=<addr[,addr]>
+        if let Some(binds) = conf.get("listen") {
+            match crate::listen::start(chain.clone(), binds) {
+                Ok(hs) => r.handles.extend(hs),
+                Err(why) => return fail(self, r, why),
+            }
+        }
         let ctx = Arc::new(RpcCtx { chain: chain.clone(), module: run.rpc, slot: self.slot.clone(), pool: self.pool.clone(), mempool, relay: r.relay.clone() });
         if let Some(bind) = conf.get("rpc") {
             let path = conf.get("cookie").map(PathBuf::from).unwrap_or_else(|| dir.join(".cookie"));
