@@ -3,11 +3,12 @@
 //!
 //!     chaind --list <chain list file> --data <dir> [--ram-mb <MB>]
 //!     chaind cli --rpc <host:port> [--cookie <file>] <method> [params...]
-//!     chaind adopt --chain <name> --from <old dir> --to <blocks dir>
+//!     chaind adopt --chain <name> --from <old dir> --to <blocks dir> [--live]
 //!
 //! `adopt`    take over the raw blocks of a directory of chaind's first generation (headers.dat, blocks.dat, blkpos.dat;
 //!            the old directory is only read), so a chain need not be downloaded again; run it with chaind stopped
-//!            or the chain not in the list, then start the chain with `--to` as its blocks directory
+//!            or the chain not in the list, then start the chain with `--to` as its blocks directory; `--live`: the
+//!            taken-over height counts as Live at once (for checked data whose peers are gone)
 //!
 //! `--list`   the chain list the core re-reads while it runs (a line per chain: `name = module`)
 //! `--data`   the directory with a directory per chain (`<data>/<name>/chain.conf`, `<data>/<name>/data`)
@@ -35,15 +36,16 @@ fn main() {
     }
     if args.get(1).map(|s| s.as_str()) == Some("adopt") {
         let (Some(chain), Some(from), Some(to)) = (arg(&args, "--chain"), arg(&args, "--from"), arg(&args, "--to")) else {
-            eprintln!("usage: chaind adopt --chain <name> --from <old dir> --to <blocks dir>");
+            eprintln!("usage: chaind adopt --chain <name> --from <old dir> --to <blocks dir> [--live]");
             std::process::exit(2)
         };
         let Some(p) = modules().iter().find_map(|m| m.params(&chain)) else {
             eprintln!("error: no module knows the chain {chain}");
             std::process::exit(2)
         };
-        match chaind_core::store::ChainStore::adopt(std::path::Path::new(&from), std::path::Path::new(&to), &p.genesis_hash()) {
-            Ok(top) => println!("{chain}: blocks 0..={top} taken over into {to} (stage init)"),
+        let live = args.iter().any(|a| a == "--live");
+        match chaind_core::store::ChainStore::adopt(std::path::Path::new(&from), std::path::Path::new(&to), &p.genesis_hash(), live) {
+            Ok(top) => println!("{chain}: blocks 0..={top} taken over into {to} (stage {})", if live { "live" } else { "init" }),
             Err(e) => {
                 eprintln!("error: {e}");
                 std::process::exit(1)

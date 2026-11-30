@@ -60,8 +60,9 @@ impl ChainStore {
     /// blkpos.dat), so a chain need not be downloaded again (Kotia, plan stage B, 2026-11-30). `from` is only read; `to`
     /// must hold no headers yet. The state written is the highest height up to which every header links to the one
     /// below and every block is there, starting at `genesis`; stage Init (not Live): the core goes on from there, and
-    /// the module indexes everything when the chain is Live. Returns that height.
-    pub fn adopt(from: &Path, to: &Path, genesis: &Hash256) -> Result<u32, String> {
+    /// the module indexes everything when the chain is Live. With `live` the state says Live at that height at once.
+    /// Returns that height.
+    pub fn adopt(from: &Path, to: &Path, genesis: &Hash256, live: bool) -> Result<u32, String> {
         std::fs::create_dir_all(to).map_err(|e| format!("{}: {e}", to.display()))?;
         if std::fs::metadata(to.join("headers.dat")).map(|m| m.len()).unwrap_or(0) > 0 {
             return Err(format!("{} already holds headers: nothing taken over", to.display()));
@@ -85,7 +86,9 @@ impl ChainStore {
             below = id;
             top = h;
         }
-        st.write_state(top, top, false, 0)?;
+        // live: the adopted blocks count as checked and current (stage Live at once, live_at = their height; the user's
+        // choice for Kotia 2026-11-30, whose peers were gone: the data was checked in full by chaind-old and by the replay)
+        st.write_state(top, top, live, if live { top } else { 0 })?;
         Ok(top)
     }
 
