@@ -35,7 +35,14 @@ struct Inner {
     dead: std::collections::HashSet<String>,
     /// good only from the file of an earlier run (not up yet in this one): if unreachable, it may leave like any other
     kept: std::collections::HashSet<String>,
+    /// the peers the book was made with (the chain's conf or its parameters): one that left as dead comes back every
+    /// REVIVE, so a small network whose nodes were all down is found again when they are back (Kotia, 2026-11-30)
+    fixed: Vec<String>,
+    revived: Option<Instant>,
 }
+/// how often fixed peers that left the book are taken in again
+pub const REVIVE: Duration = Duration::from_secs(600);
+
 
 pub struct PeerBook {
     inner: Mutex<Inner>,
@@ -136,7 +143,8 @@ impl PeerBook {
     pub fn new(addrs: Vec<String>, per_peer: usize, max: usize, pause: Duration) -> Arc<PeerBook> {
         let mut seen = std::collections::HashSet::new();
         let addrs: Vec<String> = addrs.into_iter().filter(|a| seen.insert(a.clone())).collect();
-        Arc::new(PeerBook { inner: Mutex::new(Inner { addrs, ..Default::default() }), good_file: Mutex::new(None), per_peer: per_peer.max(1), max: max.max(1), pause })
+        let fixed = addrs.clone();
+        Arc::new(PeerBook { inner: Mutex::new(Inner { addrs, fixed, revived: Some(Instant::now()), ..Default::default() }), good_file: Mutex::new(None), per_peer: per_peer.max(1), max: max.max(1), pause })
     }
 
     fn free(&self, g: &Inner, a: &str, now: Instant) -> bool {
@@ -148,11 +156,26 @@ impl PeerBook {
         Lease { book: self.clone(), addr: a, failed: false, up: std::cell::Cell::new(false), bad: false }
     }
 
+    /// Fixed peers that left the book as dead come back, every REVIVE (with a clean slate: no misses, not dead).
+    fn revive(g: &mut Inner, now: Instant, every: Duration) {
+        if g.revived.is_some_and(|t| now.duration_since(t) < every) {
+            return;
+        }
+        g.revived = Some(now);
+        let back: Vec<String> = g.fixed.iter().filter(|a| !g.addrs.contains(a)).cloned().collect();
+        for a in back {
+            g.dead.remove(&a);
+            g.misses.remove(&a);
+            g.addrs.push(a);
+        }
+    }
+
     /// A peer with room, looking from position `start` on (threads start at different places): one that has worked
     /// before first, then one never tried, then the others; None: none free now.
     pub fn take(self: &Arc<Self>, start: usize) -> Option<Lease> {
         let mut g = self.inner.lock().unwrap();
         let now = Instant::now();
+        Self::revive(&mut g, now, REVIVE);
         let n = g.addrs.len();
         let order: Vec<String> = (0..n).map(|i| g.addrs[(start + i) % n].clone()).filter(|a| self.free(&g, a, now)).collect();
         let tier = |a: &String| if g.good.contains(a) { 0 } else if !g.misses.contains_key(a) { 1 } else { 2 };
@@ -425,5 +448,26 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "b:1\n");
         assert_eq!(book.add(vec!["a:1".to_string()]), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_fixed_peer_that_left_as_dead_comes_back_one_from_addr_does_not() {
+        let book = PeerBook::new(vec!["fix:1".into(), "fix:2".into()], 1, 8, Duration::ZERO);
+        book.add(vec!["learned:1".to_string()]);
+        for a in ["fix:1", "learned:1"] {
+            for _ in 0..2 {
+                let mut l = book.take_addr(a).unwrap();
+                l.failed();
+            }
+        }
+        assert_eq!(book.addrs(), vec!["fix:2".to_string()]);
+        // not yet: the round has not come
+        PeerBook::revive(&mut book.inner.lock().unwrap(), Instant::now(), REVIVE);
+        assert!(!book.addrs().contains(&"fix:1".to_string()));
+        // the round: the fixed one is back with a clean slate, the learned one stays out (and addr cannot bring it)
+        PeerBook::revive(&mut book.inner.lock().unwrap(), Instant::now(), Duration::ZERO);
+        assert!(book.addrs().contains(&"fix:1".to_string()));
+        assert!(!book.addrs().contains(&"learned:1".to_string()));
+        assert_eq!(book.add(vec!["learned:1".to_string()]), 0);
     }
 }
