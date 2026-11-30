@@ -214,6 +214,23 @@ impl PeerBook {
         kept.len()
     }
 
+    /// A peer this chain cannot use (e.g. no MWEB for an MWEB chain): out of the book, not taken in again from addr, and
+    /// out of the kept good peers.
+    pub fn forget(&self, a: &str) {
+        let mut g = self.inner.lock().unwrap();
+        g.addrs.retain(|x| x != a);
+        g.misses.remove(a);
+        g.kept.remove(a);
+        g.dead.insert(a.to_string());
+        if g.good.remove(a) {
+            let list: Vec<String> = g.good.iter().cloned().collect();
+            drop(g);
+            if let Some(f) = self.good_file.lock().unwrap().as_ref() {
+                let _ = std::fs::write(f, list.join("\n") + "\n");
+            }
+        }
+    }
+
     pub fn stats(&self) -> PeerStats {
         let g = self.inner.lock().unwrap();
         let now = Instant::now();
@@ -392,6 +409,21 @@ mod tests {
         }
         assert!(!book.addrs().contains(&"d:1".to_string()));
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "b:1\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forgotten_peer_leaves_and_stays_out() {
+        let dir = std::env::temp_dir().join(format!("peers-forget-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("peers.good");
+        std::fs::write(&f, "a:1\nb:1\n").unwrap();
+        let book = PeerBook::new(vec!["c:1".into()], 1, 8, Duration::ZERO);
+        book.remember_in(&f);
+        book.forget("a:1");
+        assert!(!book.addrs().contains(&"a:1".to_string()));
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "b:1\n");
+        assert_eq!(book.add(vec!["a:1".to_string()]), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

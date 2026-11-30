@@ -12,8 +12,20 @@ use crate::module::Progress;
 use crate::peers::{Lease, PeerBook};
 use crate::ram::Pool;
 use crate::slot::InitSlot;
+
+/// Litecoin's service bit for a node that serves blocks and transactions with their MWEB data (protocol.h NODE_MWEB)
+const NODE_MWEB: u64 = 1 << 24;
+
+/// The peer let a request run out: a read timeout (no byte for the read timeout) or the request's deadline
+fn timed_out(e: &P2pError) -> bool {
+    match e {
+        P2pError::Io(io) => matches!(io.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut),
+        P2pError::Protocol(m) => m.ends_with("in time"),
+        _ => false,
+    }
+}
 use crate::store::ChainStore;
-use arcade_chain::p2p::{HeaderEntry, Peer};
+use arcade_chain::p2p::{HeaderEntry, P2pError, Peer};
 use arcade_chain::params::{check_auxpow_rules, check_context, rule_version, too_easy, ChainParams, PowCheck, MEDIAN_TIME_SPAN};
 use arcade_chain::pow::{meets_target, pow_hash, target_from_bits, try_pow_hash, PowAlgo, U256};
 use arcade_chain::{Block, Hash256, Header};
@@ -730,6 +742,16 @@ impl Chain {
                 peer = None;
                 match self.connect(start) {
                     Some((mut p, lease)) => {
+                        // A chain with MWEB: blocks are asked for with their MWEB data, which only a peer with NODE_MWEB
+                        // (1 << 24, Litecoin protocol.h) answers; an older one (0.17.1, 2026-11-30) says nothing and the
+                        // request hangs until its deadline. Such a peer leaves the book: there are enough others.
+                        if self.params.format.mweb && p.version.services & NODE_MWEB == 0 {
+                            self.log(&format!("peer {}: no MWEB (services {:#x}), not asked for blocks, out of the book", p.addr, p.version.services));
+                            self.book.forget(lease.addr());
+                            self.requeue(task);
+                            start += 1;
+                            continue;
+                        }
                         self.discover(&mut p);
                         peer = Some((p, Instant::now(), lease));
                     }
@@ -778,7 +800,10 @@ impl Chain {
                 }
                 Err(e) => {
                     self.log(&format!("blocks from {}: {e} ({} of {} came)", p.addr, task.len() - missed.len(), task.len()));
-                    lease.failed();
+                    // not one block and the peer let the request run out (read timeout or deadline, not a drop): it rests
+                    // (else it is taken again at once and holds the next request too, Lauf ltcmain 2026-11-30); a peer that
+                    // dropped us (Core eviction, Testnet) does not
+                    if missed.len() == task.len() && timed_out(&e) { lease.bad(); } else { lease.failed(); }
                     self.requeue(missed);
                     peer = None;
                     start += 1;
