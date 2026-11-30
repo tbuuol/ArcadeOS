@@ -133,6 +133,16 @@ impl Wallet {
         Ok((w, n, l))
     }
 
+    /// The wallet's scripts (P2PKH and P2PK of every key): what the staker stakes.
+    pub fn scripts(&self) -> impl Iterator<Item = Vec<u8>> + '_ {
+        self.by_script.keys().cloned()
+    }
+
+    /// The key of a wallet script, with its public key as the script has it (for the staker's signatures).
+    pub fn key_for_script(&self, script: &[u8]) -> Option<(&SigningKey, &[u8])> {
+        self.key(script).map(|k| (&k.sk, k.pubkey.as_slice()))
+    }
+
     fn key(&self, script: &[u8]) -> Option<&Key> {
         self.by_script.get(script).map(|&i| &self.keys[i])
     }
@@ -546,7 +556,7 @@ mod tests {
         let progress = Arc::new(Progress::default());
         let pool = Arc::new(Pool::new(1 << 20));
         let mempool = Arc::new(std::sync::Mutex::new(chaind_core::mempool::Mempool::new("kotia", pool.clone(), 1000)));
-        let view = ChainView { chain: "kotia".into(), params: p, dir: d.clone(), store: Arc::new(ChainStore::open(&d).unwrap()), progress: progress.clone(), mem: pool, mempool };
+        let view = ChainView { chain: "kotia".into(), params: p, dir: d.clone(), store: Arc::new(ChainStore::open(&d).unwrap()), progress: progress.clone(), mem: pool, mempool, blocks_out: Default::default() };
         let idx = Index::open(&d).unwrap();
         let cb = coinbase(1_700_000_000, &[(5_000_000_000, mine.clone()), (7, p2pk(&w.keys[0].pubkey))]);
         let mut u = crate::index::Undo::default();

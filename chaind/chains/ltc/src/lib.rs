@@ -139,7 +139,7 @@ mod tests {
         let progress = Arc::new(Progress::default());
         let pool = Arc::new(Pool::new(1 << 20));
         let mempool = Arc::new(std::sync::Mutex::new(chaind_core::mempool::Mempool::new("ltctest", pool.clone(), 1000)));
-        let view = ChainView { chain: "ltctest".into(), params: p, dir: d.clone(), store: Arc::new(ChainStore::open(&d).unwrap()), progress: progress.clone(), mem: pool, mempool };
+        let view = ChainView { chain: "ltctest".into(), params: p, dir: d.clone(), store: Arc::new(ChainStore::open(&d).unwrap()), progress: progress.clone(), mem: pool, mempool, blocks_out: Default::default() };
         let idx = Arc::new(index::Index::open(&d).unwrap());
         let rpc = LtcRpc { view: view.clone(), idx: idx.clone() };
         let mut script = vec![0x76, 0xa9, 20];
@@ -178,7 +178,7 @@ mod tests {
         progress.live.store(true, Ordering::SeqCst);
         let pool = Arc::new(Pool::new(1 << 20));
         let mempool = Arc::new(std::sync::Mutex::new(chaind_core::mempool::Mempool::new("ltctest", pool.clone(), 1000)));
-        let view = ChainView { chain: "ltctest".into(), params: p, dir: d.clone(), store: Arc::new(ChainStore::open(&d).unwrap()), progress, mem: pool, mempool: mempool.clone() };
+        let view = ChainView { chain: "ltctest".into(), params: p, dir: d.clone(), store: Arc::new(ChainStore::open(&d).unwrap()), progress, mem: pool, mempool: mempool.clone(), blocks_out: Default::default() };
         let idx = Arc::new(index::Index::open(&d).unwrap());
         let rpc = LtcRpc { view, idx: idx.clone() };
         // P2SH of the redeem script OP_TRUE: spendable without a key, and the script check still runs for real

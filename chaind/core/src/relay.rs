@@ -98,6 +98,38 @@ impl Relay {
         Ok(id)
     }
 
+    /// A block made here (a staker's), out to the network: checked first (it parses and matches its header: id, merkle
+    /// root, shape), then sent as `block` to the relay's peers and, each over a connection of its own, to up to
+    /// SEND_BLOCK_PEERS more from the peer book (as chaind-old's send_block). Ok(peers it went to).
+    pub fn send_block(&self, raw: &[u8]) -> Result<usize, String> {
+        const SEND_BLOCK_PEERS: usize = 8;
+        let params = self.chain.params;
+        let header = arcade_chain::Header::parse(raw.get(..80).ok_or("too short for a block")?.try_into().unwrap());
+        let id = params.block_id(&header);
+        crate::sync::check_raw(params, id, raw)?;
+        let ws: Vec<Writer> = self.writers.lock().unwrap().clone();
+        let mut n = ws.iter().filter(|w| send(w, params.magic, "block", raw)).count();
+        for i in 0..SEND_BLOCK_PEERS {
+            let Some(mut lease) = self.chain.book().take(2000 + i) else { break };
+            let (raw, name) = (raw.to_vec(), self.chain.name.clone());
+            n += 1;
+            std::thread::spawn(move || match arcade_chain::p2p::Peer::connect_with(params, lease.addr(), Duration::from_secs(8), false) {
+                Ok(mut p) => {
+                    lease.connected();
+                    let _ = p.send("block", &raw);
+                    // give it the time to ask back (getdata, headers) before the connection goes
+                    std::thread::sleep(Duration::from_secs(3));
+                }
+                Err(e) => {
+                    lease.failed();
+                    log(&name, &format!("block {}: sending to {}: {e}", id.to_hex(), lease.addr()));
+                }
+            });
+        }
+        log(&self.chain.name, &format!("block {} sent to {n} peers", id.to_hex()));
+        Ok(n)
+    }
+
     /// The chain stops: every connection is closed now, so the threads end at once.
     pub fn shutdown(&self) {
         for w in self.writers.lock().unwrap().iter() {
@@ -182,10 +214,11 @@ impl Relay {
         self.writers.lock().unwrap().push(w.clone());
         if self.stopping() {
             let _ = s.shutdown(Shutdown::Both);
-        // more peers: ask which nodes it knows (answered on Core's schedule; collected below as addr comes)
+        }
+        // more peers: ask which nodes it knows (answered on Core's schedule; collected below as addr comes). (Until
+        // 2026-11-30 this stood inside the `if` above by mistake and was never sent.)
         if self.chain.book().want_discovery() {
             send(&w, magic, "getaddr", &[]);
-        }
         }
         // what is in its mempool, once, to start with the same unconfirmed transactions: ONLY from a peer that offers
         // bloom filters (NODE_BLOOM). Core disconnects at once anyone who asks without (measured 2026-11-30: 3 of 3 times

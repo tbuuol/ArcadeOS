@@ -65,7 +65,8 @@ impl Engine {
         let progress = Arc::new(Progress::default());
         let chain = Chain::open(&e.name, params, &blocks_dir, &conf, self.pool.clone(), self.slot.clone(), progress.clone())?;
         let mempool = Arc::new(std::sync::Mutex::new(Mempool::new(&e.name, self.pool.clone(), conf.get_u64("min_fee_per_kb", DEFAULT_MIN_FEE_PER_KB))));
-        let view = ChainView { chain: e.name.clone(), params, dir: dir.clone(), store: chain.store.clone(), progress: progress.clone(), mem: self.pool.clone(), mempool: mempool.clone() };
+        let blocks_out = Arc::new(crate::module::BlockOut::default());
+        let view = ChainView { chain: e.name.clone(), params, dir: dir.clone(), store: chain.store.clone(), progress: progress.clone(), mem: self.pool.clone(), mempool: mempool.clone(), blocks_out: blocks_out.clone() };
         let handles = chain.spawn();
         let mut r = Running { entry: e.clone(), chain: chain.clone(), progress: progress.clone(), handles, cookie: None, relay: None };
         // what fails from here on: the threads already running go to `closing` (they must end before the same
@@ -90,6 +91,7 @@ impl Engine {
         if let Some(coins) = run.coins {
             let relay = Relay::new(chain.clone(), mempool.clone(), coins);
             r.handles.extend(relay.spawn(conf.get_u64("relay", 2) as usize));
+            blocks_out.set(relay.clone());
             r.relay = Some(relay);
         }
         let ctx = Arc::new(RpcCtx { chain: chain.clone(), module: run.rpc, slot: self.slot.clone(), pool: self.pool.clone(), mempool, relay: r.relay.clone() });

@@ -7,14 +7,16 @@
 //! core has put on disk, and it indexes only from stage Live on.
 //!
 //! The wallet (`wallet.rs`, stage C) answers Kotia Core's wallet calls when the chain's conf names a key file
-//! (`wallet=<file>`). Not here yet (plan /state/log/kotia-plan-2026-11-30.md): the staker (D).
+//! (`wallet=<file>`). The staker (`stake.rs`, stage D) runs when the conf says `stake=dry|check|live` (default off),
+//! and getstakinginfo reports on it.
 
 mod index;
 mod kotia;
 mod owner;
+pub mod stake;
 mod wallet;
 
-pub use index::{Index, OutPoint};
+pub use index::{outpoint, Index, OutPoint};
 
 use arcade_chain::params::{ChainParams, KOTIA_MAIN};
 use chaind_core::config::ChainConf;
@@ -49,10 +51,26 @@ impl ChainModule for Kot {
             }
             None => None,
         };
-        let rpc = Arc::new(KotRpc { view: view.clone(), idx: idx.clone(), wallet });
+        // the staker (stage D): off unless the conf says stake=dry|check|live
+        let mode = stake::Mode::from_conf(conf.get("stake"))?;
+        let stake_state = Arc::new(std::sync::Mutex::new(stake::StakeState::default()));
+        let mut handles = Vec::new();
+        if let Some(mode) = mode {
+            let s = stake::Staker {
+                view: view.clone(),
+                idx: idx.clone(),
+                wallet: wallet.clone(),
+                mode,
+                watch_file: conf.get("stake_watch").map(String::from),
+                off_file: conf.get("stake_off").map(String::from).unwrap_or_else(|| view.dir.join("stake-off").display().to_string()),
+                state: stake_state.clone(),
+            };
+            handles.push(std::thread::Builder::new().name(format!("{}-stake", view.chain)).spawn(move || s.run()).map_err(|e| e.to_string())?);
+        }
+        let rpc = Arc::new(KotRpc { view: view.clone(), idx: idx.clone(), wallet, stake: stake_state });
         let idx_for_coins = idx.clone();
-        let h = std::thread::Builder::new().name(name).spawn(move || index::run(view, idx)).map_err(|e| e.to_string())?;
-        Ok(ModuleRun { handles: vec![h], rpc: Some(rpc), coins: Some(Arc::new(index::Coins(idx_for_coins))) })
+        handles.push(std::thread::Builder::new().name(name).spawn(move || index::run(view, idx)).map_err(|e| e.to_string())?);
+        Ok(ModuleRun { handles, rpc: Some(rpc), coins: Some(Arc::new(index::Coins(idx_for_coins))) })
     }
 }
 
@@ -61,12 +79,14 @@ struct KotRpc {
     view: ChainView,
     idx: Arc<index::Index>,
     wallet: Option<Arc<wallet::Wallet>>,
+    stake: Arc<std::sync::Mutex<stake::StakeState>>,
 }
 
 impl ChainRpc for KotRpc {
     fn call(&self, method: &str, p: &[Value]) -> Option<Result<Value, RpcError>> {
         match method {
             "getaddresscoins" => Some(self.address_coins(p)),
+            "getstakinginfo" => Some(Ok(stake::stakinginfo(&self.view, &self.idx, Some(&self.stake)))),
             _ => self.wallet.as_ref().and_then(|w| wallet::call(&self.view, &self.idx, w, method, p)),
         }
     }

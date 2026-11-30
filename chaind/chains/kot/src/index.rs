@@ -226,6 +226,19 @@ impl Index {
             .collect()
     }
 
+    /// The UTXOs of an owner with their transactions' times: (outpoint, value, height, tx time). For the staker.
+    pub fn coins_of(&self, owner: &Owner) -> Vec<(OutPoint, u64, u32, u32)> {
+        let Ok(r) = self.env.read_txn() else { return vec![] };
+        let Ok(Some(it)) = self.addr.get_duplicates(&r, &owner[..]) else { return vec![] };
+        it.flatten()
+            .filter_map(|(_, v)| {
+                let op: OutPoint = v.get(..36)?.try_into().ok()?;
+                let rec = Rec::decode(self.out.get(&r, &op[..]).ok()??)?;
+                Some((op, rec.value, rec.height, rec.time))
+            })
+            .collect()
+    }
+
     /// A confirmed coin, with its script.
     pub fn coin(&self, txid: &Hash256, vout: u32) -> Option<Coin> {
         let r = self.env.read_txn().ok()?;
@@ -326,6 +339,17 @@ impl Index {
             let c = Rec::decode(raw)?.coin()?;
             Some((*op, (c.value, c.script)))
         }).collect()
+    }
+
+    /// A coin block `height` spent, as it was: (value, script, height, tx time). From the block's undo record (the
+    /// last UNDO_KEEP blocks).
+    pub fn spent_coin(&self, height: u32, op: &OutPoint) -> Option<(u64, Vec<u8>, u32, u32)> {
+        let r = self.env.read_txn().ok()?;
+        let u = Undo::decode(self.undo.get(&r, &height.to_be_bytes()[..]).ok()??)?;
+        let (_, raw) = u.spent.iter().find(|(o, _)| o == op)?;
+        let rec = Rec::decode(raw)?;
+        let c = rec.coin()?;
+        Some((c.value, c.script, rec.height, rec.time))
     }
 
     /// Take the block at `height` back (a reorg).
