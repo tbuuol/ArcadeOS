@@ -1,0 +1,577 @@
+//! The Litecoin module's index run: the UTXO set, grouped by address, and the full rules from stage Live on.
+//!
+//! One LMDB database per chain (`<chain dir>/index.lmdb`), its own, written only by this module:
+//!
+//!   out   outpoint (36)  -> owner (33) | value u64 BE | height u32 BE | flags (1: coinbase, 2: MWEB peg-out)
+//!                           [| script: ONLY for an owner of kind OTHER, whose script cannot be told from the owner]
+//!   addr  owner (33)     -> outpoint (36) | value u64 BE | height u32 BE        (DUP_SORT: an owner ONCE, its UTXOs
+//!                           together under it; a standard script is never stored, it is made again from the owner)
+//!   ids   height u32 BE  -> block id (32)      the last UNDO_KEEP blocks: tells a reorg
+//!   undo  height u32 BE  -> what the block spent and made, to take it back (the last UNDO_KEEP blocks)
+//!   meta  "indexed"      -> the highest block the index holds
+//!
+//! `out` stays because an input names only an outpoint: it points at the owner, small; the owner's UTXOs are in `addr`.
+//! The index run reads the raw blocks the core has put on disk and never touches the network. Every block is checked
+//! against the coin and block rules (amounts, maturity, lock times, sizes: `chaind_core::consensus`); the scripts are
+//! run for the blocks above the height at which the chain went Live. The history under it is not run (its proof of
+//! work is trusted, as with assume-valid; chaind 0.1's staged index did the same).
+
+use crate::owner::{owner_of, script_of_owner, Owner, OTHER, OWNER_LEN};
+use arcade_chain::{Block, Hash256, Tx};
+use chaind_core::consensus::{self, Spent};
+use chaind_core::mempool::{Coin, CoinSource};
+use chaind_core::ChainView;
+use heed::types::Bytes;
+use heed::{Database, DatabaseFlags, Env, EnvFlags, EnvOpenOptions, RwTxn};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+pub const UNDO_KEEP: u32 = 300;
+/// Blocks in one write transaction, and the longest one runs.
+const BATCH_BLOCKS: u32 = 2000;
+const BATCH_TIME: Duration = Duration::from_secs(5);
+/// What a batch holds from the pool while it works.
+const LEASE: u64 = 32 << 20;
+
+/// the fixed part of an `out` record
+const OUT_LEN: usize = OWNER_LEN + 8 + 4 + 1;
+const ADDR_LEN: usize = 36 + 8 + 4;
+const COINBASE: u8 = 1;
+const PEGOUT: u8 = 2;
+
+pub type OutPoint = [u8; 36];
+
+pub struct Index {
+    pub env: Env,
+    meta: Database<Bytes, Bytes>,
+    out: Database<Bytes, Bytes>,
+    addr: Database<Bytes, Bytes>,
+    ids: Database<Bytes, Bytes>,
+    undo: Database<Bytes, Bytes>,
+}
+
+fn outpoint(txid: &[u8; 32], vout: u32) -> OutPoint {
+    let mut k = [0u8; 36];
+    k[..32].copy_from_slice(txid);
+    k[32..].copy_from_slice(&vout.to_be_bytes());
+    k
+}
+
+/// An `out` record, read.
+struct Rec {
+    owner: Owner,
+    value: u64,
+    height: u32,
+    flags: u8,
+    /// only for an owner of kind OTHER
+    script: Vec<u8>,
+}
+
+impl Rec {
+    fn encode(&self) -> Vec<u8> {
+        let mut r = Vec::with_capacity(OUT_LEN + self.script.len());
+        r.extend_from_slice(&self.owner);
+        r.extend(self.value.to_be_bytes());
+        r.extend(self.height.to_be_bytes());
+        r.push(self.flags);
+        if self.owner[0] == OTHER {
+            r.extend_from_slice(&self.script);
+        }
+        r
+    }
+
+    fn decode(b: &[u8]) -> Option<Rec> {
+        if b.len() < OUT_LEN {
+            return None;
+        }
+        let owner: Owner = b[..OWNER_LEN].try_into().ok()?;
+        Some(Rec {
+            owner,
+            value: u64::from_be_bytes(b[OWNER_LEN..OWNER_LEN + 8].try_into().ok()?),
+            height: u32::from_be_bytes(b[OWNER_LEN + 8..OWNER_LEN + 12].try_into().ok()?),
+            flags: b[OUT_LEN - 1],
+            script: b[OUT_LEN..].to_vec(),
+        })
+    }
+
+    /// The coin it stands for, with its script (made again from the owner, or the one stored for OTHER).
+    fn coin(&self) -> Option<Coin> {
+        let script = if self.owner[0] == OTHER { self.script.clone() } else { script_of_owner(&self.owner)? };
+        Some(Coin { value: self.value, height: self.height, coinbase: self.flags & COINBASE != 0, pegout: self.flags & PEGOUT != 0, script })
+    }
+}
+
+fn addr_val(op: &OutPoint, value: u64, height: u32) -> [u8; ADDR_LEN] {
+    let mut v = [0u8; ADDR_LEN];
+    v[..36].copy_from_slice(op);
+    v[36..44].copy_from_slice(&value.to_be_bytes());
+    v[44..].copy_from_slice(&height.to_be_bytes());
+    v
+}
+
+/// What a block changed, to take it back.
+#[derive(Default)]
+pub struct Undo {
+    /// outpoint, out record (as stored): spent by the block
+    spent: Vec<(OutPoint, Vec<u8>)>,
+    /// outpoint, owner, value: made by the block
+    made: Vec<(OutPoint, Owner, u64)>,
+}
+
+impl Undo {
+    fn encode(&self) -> Vec<u8> {
+        let mut v = Vec::with_capacity(8 + self.spent.len() * (38 + OUT_LEN) + self.made.len() * (36 + OWNER_LEN + 8));
+        v.extend((self.spent.len() as u32).to_be_bytes());
+        v.extend((self.made.len() as u32).to_be_bytes());
+        for (op, r) in &self.spent {
+            v.extend(op);
+            v.extend((r.len() as u32).to_be_bytes());
+            v.extend(r);
+        }
+        for (op, o, val) in &self.made {
+            v.extend(op);
+            v.extend(o);
+            v.extend(val.to_be_bytes());
+        }
+        v
+    }
+
+    fn decode(b: &[u8]) -> Option<Undo> {
+        let ns = u32::from_be_bytes(b.get(..4)?.try_into().ok()?) as usize;
+        let nm = u32::from_be_bytes(b.get(4..8)?.try_into().ok()?) as usize;
+        let mut p = 8;
+        let mut u = Undo::default();
+        for _ in 0..ns {
+            let op: OutPoint = b.get(p..p + 36)?.try_into().ok()?;
+            let n = u32::from_be_bytes(b.get(p + 36..p + 40)?.try_into().ok()?) as usize;
+            u.spent.push((op, b.get(p + 40..p + 40 + n)?.to_vec()));
+            p += 40 + n;
+        }
+        for _ in 0..nm {
+            let op: OutPoint = b.get(p..p + 36)?.try_into().ok()?;
+            let o: Owner = b.get(p + 36..p + 36 + OWNER_LEN)?.try_into().ok()?;
+            let val = u64::from_be_bytes(b.get(p + 36 + OWNER_LEN..p + 36 + OWNER_LEN + 8)?.try_into().ok()?);
+            u.made.push((op, o, val));
+            p += 36 + OWNER_LEN + 8;
+        }
+        Some(u)
+    }
+}
+
+impl Index {
+    pub fn open(dir: &Path) -> Result<Index, String> {
+        let path = dir.join("index.lmdb");
+        std::fs::create_dir_all(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        // address space, not memory; WRITE_MAP: what is dirty is page cache the kernel can take back
+        let env = unsafe { EnvOpenOptions::new().map_size(64 << 30).max_dbs(8).flags(EnvFlags::WRITE_MAP).open(&path) }.map_err(|e| format!("lmdb: {e}"))?;
+        let mut w = env.write_txn().map_err(|e| e.to_string())?;
+        let e = |x: heed::Error| x.to_string();
+        let meta = env.create_database(&mut w, Some("meta")).map_err(e)?;
+        let out = env.create_database(&mut w, Some("out")).map_err(e)?;
+        let addr = env.database_options().types::<Bytes, Bytes>().name("addr").flags(DatabaseFlags::DUP_SORT).create(&mut w).map_err(e)?;
+        let ids = env.create_database(&mut w, Some("ids")).map_err(e)?;
+        let undo = env.create_database(&mut w, Some("undo")).map_err(e)?;
+        w.commit().map_err(|x| x.to_string())?;
+        Ok(Index { env, meta, out, addr, ids, undo })
+    }
+
+    pub fn indexed(&self) -> u32 {
+        let Ok(r) = self.env.read_txn() else { return 0 };
+        self.meta.get(&r, b"indexed").ok().flatten().and_then(|v| v.try_into().ok()).map(u32::from_be_bytes).unwrap_or(0)
+    }
+
+    /// How many UTXOs the index holds (LMDB keeps the count: no scan).
+    pub fn utxo_count(&self) -> u64 {
+        let Ok(r) = self.env.read_txn() else { return 0 };
+        self.out.len(&r).unwrap_or(0)
+    }
+
+    /// How many UTXOs and owners the index holds. Scans the whole `addr` table: for tests, not for a running node.
+    #[cfg(test)]
+    pub fn counts(&self) -> (u64, u64) {
+        let Ok(r) = self.env.read_txn() else { return (0, 0) };
+        let utxos = self.out.len(&r).unwrap_or(0);
+        let mut owners = 0;
+        if let Ok(it) = self.addr.iter(&r) {
+            let mut last: Option<Vec<u8>> = None;
+            for kv in it.flatten() {
+                if last.as_deref() != Some(kv.0) {
+                    owners += 1;
+                    last = Some(kv.0.to_vec());
+                }
+            }
+        }
+        (utxos, owners)
+    }
+
+    /// The UTXOs of an owner: (outpoint, value, height, coinbase), read in one transaction (a consistent picture).
+    pub fn utxos_of(&self, owner: &Owner) -> Vec<(OutPoint, u64, u32, bool)> {
+        let Ok(r) = self.env.read_txn() else { return vec![] };
+        let Ok(Some(it)) = self.addr.get_duplicates(&r, &owner[..]) else { return vec![] };
+        it.flatten()
+            .filter_map(|(_, v)| {
+                let op: OutPoint = v.get(..36)?.try_into().ok()?;
+                let value = u64::from_be_bytes(v.get(36..44)?.try_into().ok()?);
+                let height = u32::from_be_bytes(v.get(44..48)?.try_into().ok()?);
+                let coinbase = self.out.get(&r, &op[..]).ok().flatten().and_then(|rec| rec.get(OUT_LEN - 1).copied()).is_some_and(|f| f & COINBASE != 0);
+                Some((op, value, height, coinbase))
+            })
+            .collect()
+    }
+
+    /// A confirmed coin, with its script.
+    pub fn coin(&self, txid: &Hash256, vout: u32) -> Option<Coin> {
+        let r = self.env.read_txn().ok()?;
+        Rec::decode(self.out.get(&r, &outpoint(&txid.0, vout)[..]).ok()??)?.coin()
+    }
+
+    /// One transaction: its inputs leave the set, its outputs enter it. Returns the coins it spent, in input order
+    /// (empty for a coinbase), for the rules.
+    pub fn apply_tx(&self, w: &mut RwTxn, tx: &Tx, height: u32, undo: &mut Undo) -> Result<Vec<Coin>, String> {
+        let coinbase = tx.is_coinbase();
+        let mut spent = Vec::new();
+        if !coinbase {
+            for i in &tx.inputs {
+                let op = outpoint(&i.prevout.txid.0, i.prevout.vout);
+                let raw = match self.out.get(w, &op[..]).map_err(|e| e.to_string())? {
+                    Some(r) => r.to_vec(),
+                    None => return Err(format!("tx {}: input {}:{} is not in the set (bad-txns-inputs-missingorspent)", tx.txid.to_hex(), i.prevout.txid.to_hex(), i.prevout.vout)),
+                };
+                let rec = Rec::decode(&raw).ok_or("out record unreadable")?;
+                spent.push(rec.coin().ok_or("out record: no script for its owner")?);
+                self.out.delete(w, &op[..]).map_err(|e| e.to_string())?;
+                self.addr.delete_one_duplicate(w, &rec.owner[..], &addr_val(&op, rec.value, rec.height)[..]).map_err(|e| e.to_string())?;
+                undo.spent.push((op, raw));
+            }
+        }
+        for (n, o) in tx.outputs.iter().enumerate() {
+            if let Some(owner) = owner_of(&o.script_pubkey) {
+                let op = outpoint(&tx.txid.0, n as u32);
+                // a HogEx output after the first is an MWEB peg-out: it matures, like a coinbase's, sooner
+                let flags = if coinbase { COINBASE } else { 0 } | if tx.hogex && n > 0 { PEGOUT } else { 0 };
+                let rec = Rec { owner, value: o.value, height, flags, script: o.script_pubkey.clone() };
+                self.out.put(w, &op[..], &rec.encode()).map_err(|e| e.to_string())?;
+                self.addr.put(w, &owner[..], &addr_val(&op, o.value, height)).map_err(|e| e.to_string())?;
+                undo.made.push((op, owner, o.value));
+            }
+        }
+        Ok(spent)
+    }
+
+    /// One block: its transactions in order (an output may be spent later in the same block). Returns the coins each
+    /// transaction spent, for the rules.
+    pub fn apply_block(&self, w: &mut RwTxn, b: &Block, height: u32) -> Result<Vec<Vec<Coin>>, String> {
+        let mut undo = Undo::default();
+        let mut spent = Vec::with_capacity(b.txs.len());
+        for tx in &b.txs {
+            spent.push(self.apply_tx(w, tx, height, &mut undo)?);
+        }
+        self.ids.put(w, &height.to_be_bytes(), &b.id.0).map_err(|e| e.to_string())?;
+        self.undo.put(w, &height.to_be_bytes(), &undo.encode()).map_err(|e| e.to_string())?;
+        if height > UNDO_KEEP {
+            let old = (height - UNDO_KEEP).to_be_bytes();
+            let _ = self.ids.delete(w, &old);
+            let _ = self.undo.delete(w, &old);
+        }
+        Ok(spent)
+    }
+
+    /// Take the block at `height` back (a reorg).
+    pub fn unapply_block(&self, w: &mut RwTxn, height: u32) -> Result<(), String> {
+        let key = height.to_be_bytes();
+        let rec = self.undo.get(w, &key[..]).map_err(|e| e.to_string())?.ok_or_else(|| format!("no undo record for block {height} (a reorg deeper than {UNDO_KEEP}: index again)"))?;
+        let u = Undo::decode(rec).ok_or("undo record unreadable")?;
+        for (op, owner, value) in u.made.iter().rev() {
+            self.out.delete(w, &op[..]).map_err(|e| e.to_string())?;
+            self.addr.delete_one_duplicate(w, &owner[..], &addr_val(op, *value, height)[..]).map_err(|e| e.to_string())?;
+        }
+        for (op, raw) in u.spent.iter().rev() {
+            let r = Rec::decode(raw).ok_or("undo: out record unreadable")?;
+            self.out.put(w, &op[..], &raw[..]).map_err(|e| e.to_string())?;
+            self.addr.put(w, &r.owner[..], &addr_val(op, r.value, r.height)).map_err(|e| e.to_string())?;
+        }
+        self.ids.delete(w, &key[..]).map_err(|e| e.to_string())?;
+        self.undo.delete(w, &key[..]).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub(crate) fn set_indexed(&self, w: &mut RwTxn, h: u32) -> Result<(), String> {
+        self.meta.put(w, b"indexed", &h.to_be_bytes()).map_err(|e| e.to_string())
+    }
+
+    fn id_at(&self, h: u32) -> Option<[u8; 32]> {
+        let r = self.env.read_txn().ok()?;
+        self.ids.get(&r, &h.to_be_bytes()[..]).ok().flatten().and_then(|v| v.try_into().ok())
+    }
+}
+
+/// The index as the core's mempool asks it: the confirmed coins and the height they are at.
+pub struct Coins(pub std::sync::Arc<Index>);
+
+impl CoinSource for Coins {
+    fn coin(&self, txid: &Hash256, vout: u32) -> Option<Coin> {
+        self.0.coin(txid, vout)
+    }
+    fn height(&self) -> u32 {
+        self.0.indexed()
+    }
+}
+
+/// The median time past at a height (its time and the 10 before it), from the headers.
+fn mtp(view: &ChainView, h: u32) -> Option<u32> {
+    let mut t: Vec<u32> = (0..11u32).take_while(|i| *i <= h).map(|i| view.header(h - i).map(|x| x.time)).collect::<Option<_>>()?;
+    t.sort_unstable();
+    t.get(t.len() / 2).copied()
+}
+
+/// The index thread: follows what the core has stored, from stage Live on. Ends when the chain stops.
+pub fn run(view: ChainView, idx: std::sync::Arc<Index>) {
+    let say = |s: &str| chaind_core::log::log(&view.chain, &format!("index: {s}"));
+    // the rules a block is checked against when it is connected (a replay would check the others too)
+    let rules = consensus::enforced_only(view.params);
+    let mut last_say = Instant::now();
+    say(&format!("starts at block {}", idx.indexed()));
+    while !view.stopping() {
+        // a reorg: the blocks we hold above the fork are of the old branch
+        let mut indexed = idx.indexed();
+        let mut fork = indexed;
+        while fork > 0 && idx.id_at(fork).is_some_and(|id| view.id_at(fork).map(|x| x.0) != Some(id)) {
+            fork -= 1;
+        }
+        if fork < indexed {
+            say(&format!("reorg: taking back blocks {}..{indexed}", fork + 1));
+            let r = (|| {
+                let mut w = idx.env.write_txn().map_err(|e| e.to_string())?;
+                for h in (fork + 1..=indexed).rev() {
+                    idx.unapply_block(&mut w, h)?;
+                }
+                idx.set_indexed(&mut w, fork)?;
+                w.commit().map_err(|e| e.to_string())
+            })();
+            if let Err(e) = r {
+                say(&format!("cannot take the blocks back: {e}; waiting a minute"));
+                view.wait_for_blocks(Duration::from_secs(60));
+                continue;
+            }
+            indexed = fork;
+            view.set_indexed(indexed);
+            // what the mempool took was checked against the old branch
+            view.mempool.lock().unwrap().clear();
+        }
+        // Init (headers, then blocks) comes first: the index waits for the flag Live
+        if !view.is_live() {
+            view.set_busy(false);
+            view.wait_for_blocks(Duration::from_secs(5));
+            continue;
+        }
+        let stored = view.stored();
+        if indexed >= stored {
+            view.set_busy(false);
+            view.set_indexed(indexed);
+            view.wait_for_blocks(Duration::from_secs(2));
+            continue;
+        }
+        view.set_busy(true);
+        // a working set from the process' pool: waits if other chains hold it
+        if !view.mem.take(&view.chain, LEASE, Duration::from_secs(10)) {
+            continue;
+        }
+        let live_at = view.live_at();
+        let t0 = Instant::now();
+        let mut confirmed: Vec<Block> = Vec::new();
+        let result = (|| -> Result<u32, String> {
+            let mut w = idx.env.write_txn().map_err(|e| e.to_string())?;
+            let mut h = indexed;
+            let mut n = 0;
+            while h < stored && n < BATCH_BLOCKS && t0.elapsed() < BATCH_TIME && !view.stopping() {
+                let next = h + 1;
+                let Some(raw) = view.block(next) else { break };
+                let b = Block::parse_with(&raw, &view.params.format).map_err(|e| format!("block {next} on disk does not parse: {e}"))?;
+                let coins = idx.apply_block(&mut w, &b, next).map_err(|e| format!("block {next}: {e}"))?;
+                // the rules: coin and block rules always; the scripts above the height at which the chain went Live
+                let spent: Vec<Vec<Spent>> = coins
+                    .iter()
+                    .map(|v| v.iter().map(|c| Spent { value: c.value, script: &c.script, height: c.height, coinbase: c.coinbase, pegout: c.pegout }).collect())
+                    .collect();
+                let flags = if next > live_at { consensus::script_flags(&rules, next, true) } else { None };
+                consensus::check(&rules, &b, next, &spent, flags, &|x| mtp(&view, x))
+                    .map_err(|e| format!("block {next} breaks the rules: tx {}: {}", e.tx.to_hex(), e.why))?;
+                if next > live_at {
+                    confirmed.push(b);
+                }
+                h = next;
+                n += 1;
+            }
+            idx.set_indexed(&mut w, h)?;
+            w.commit().map_err(|e| e.to_string())?;
+            Ok(h)
+        })();
+        view.mem.give_back(&view.chain, LEASE);
+        match result {
+            Ok(h) => {
+                view.set_indexed(h);
+                // what the new blocks confirm leaves the mempool, and what spends the same coins
+                if !confirmed.is_empty() {
+                    let mut mp = view.mempool.lock().unwrap();
+                    for b in &confirmed {
+                        mp.block_connected(&b.txs);
+                    }
+                }
+                if last_say.elapsed() > Duration::from_secs(30) {
+                    let u = idx.utxo_count();
+                    say(&format!("block {h} of {stored} on disk: {u} UTXOs"));
+                    last_say = Instant::now();
+                }
+            }
+            Err(e) => {
+                say(&format!("stopped at block {}: {e}; trying again in a minute", indexed + 1));
+                view.wait_for_blocks(Duration::from_secs(60));
+            }
+        }
+    }
+    say("stopped");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p2pkh(b: u8) -> Vec<u8> {
+        let mut s = vec![0x76, 0xa9, 20];
+        s.extend([b; 20]);
+        s.extend([0x88, 0xac]);
+        s
+    }
+
+    /// A legacy transaction, serialized by hand and parsed back (so its txid is real).
+    fn tx(inputs: &[(Hash256, u32)], outputs: &[(u64, Vec<u8>)]) -> Tx {
+        let mut v = 1i32.to_le_bytes().to_vec();
+        v.push(inputs.len() as u8);
+        for (t, n) in inputs {
+            v.extend(t.0);
+            v.extend(n.to_le_bytes());
+            v.push(0);
+            v.extend(0xffff_ffffu32.to_le_bytes());
+        }
+        v.push(outputs.len() as u8);
+        for (val, s) in outputs {
+            v.extend(val.to_le_bytes());
+            v.push(s.len() as u8);
+            v.extend(s);
+        }
+        v.extend(0u32.to_le_bytes());
+        Tx::parse(&v).unwrap()
+    }
+
+    fn open_tmp(n: &str) -> (Index, std::path::PathBuf) {
+        let d = std::env::temp_dir().join(format!("chaind-ltc-{n}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        (Index::open(&d).unwrap(), d)
+    }
+
+    fn apply(i: &Index, t: &Tx, h: u32) -> Vec<Coin> {
+        let mut u = Undo::default();
+        let mut w = i.env.write_txn().unwrap();
+        let s = i.apply_tx(&mut w, t, h, &mut u).unwrap();
+        w.commit().unwrap();
+        s
+    }
+
+    #[test]
+    fn an_owner_is_kept_once_and_its_utxos_are_grouped() {
+        let (i, d) = open_tmp("group");
+        let a = owner_of(&p2pkh(1)).unwrap();
+        let cb = tx(&[(Hash256::ZERO, 0xffff_ffff)], &[(50, p2pkh(1)), (7, p2pkh(1))]);
+        assert!(cb.is_coinbase());
+        apply(&i, &cb, 1);
+        let u = i.utxos_of(&a);
+        assert_eq!(u.len(), 2);
+        assert_eq!(i.counts(), (2, 1)); // two UTXOs, ONE owner
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn spending_moves_value_between_owners_and_returns_the_spent_coins() {
+        let (i, d) = open_tmp("spend");
+        let (a, b) = (owner_of(&p2pkh(1)).unwrap(), owner_of(&p2pkh(2)).unwrap());
+        let cb = tx(&[(Hash256::ZERO, 0xffff_ffff)], &[(50, p2pkh(1))]);
+        assert!(apply(&i, &cb, 1).is_empty());
+        let pay = tx(&[(cb.txid, 0)], &[(30, p2pkh(2)), (20, p2pkh(1))]);
+        let spent = apply(&i, &pay, 2);
+        // the spent coin as the rules need it: value, height, coinbase, and its script made again from the owner
+        assert_eq!(spent, vec![Coin { value: 50, height: 1, coinbase: true, pegout: false, script: p2pkh(1) }]);
+        assert_eq!(i.utxos_of(&b).iter().map(|x| x.1).collect::<Vec<_>>(), vec![30]);
+        assert_eq!(i.utxos_of(&a).iter().map(|x| x.1).collect::<Vec<_>>(), vec![20]);
+        assert_eq!(i.counts(), (2, 2));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_nonstandard_script_is_kept_whole_a_standard_one_is_not() {
+        let (i, d) = open_tmp("script");
+        // bare 1-of-1 multisig (as Omni's Class B): its owner is a hash, the script must be kept
+        let mut bare = vec![0x51, 33, 2];
+        bare.extend([7u8; 32]);
+        bare.extend([0x51, 0xae]);
+        let cb = tx(&[(Hash256::ZERO, 0xffff_ffff)], &[(5, bare.clone()), (6, p2pkh(1))]);
+        apply(&i, &cb, 1);
+        assert_eq!(i.coin(&cb.txid, 0).unwrap().script, bare);
+        assert_eq!(i.coin(&cb.txid, 1).unwrap().script, p2pkh(1));
+        // what is stored: the standard one has the fixed record only
+        let r = i.env.read_txn().unwrap();
+        assert_eq!(i.out.get(&r, &outpoint(&cb.txid.0, 1)[..]).unwrap().unwrap().len(), OUT_LEN);
+        assert_eq!(i.out.get(&r, &outpoint(&cb.txid.0, 0)[..]).unwrap().unwrap().len(), OUT_LEN + bare.len());
+        drop(r);
+        // and spending it gives the rules the whole script
+        let pay = tx(&[(cb.txid, 0)], &[(4, p2pkh(2))]);
+        assert_eq!(apply(&i, &pay, 2)[0].script, bare);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn missing_input_is_refused() {
+        let (i, d) = open_tmp("missing");
+        let t = tx(&[(Hash256([5; 32]), 0)], &[(1, p2pkh(1))]);
+        let mut u = Undo::default();
+        let mut w = i.env.write_txn().unwrap();
+        assert!(i.apply_tx(&mut w, &t, 1, &mut u).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn undo_takes_a_block_back_exactly_also_a_nonstandard_coin() {
+        let (i, d) = open_tmp("undo");
+        let a = owner_of(&p2pkh(1)).unwrap();
+        let mut bare = vec![0x51, 33, 3];
+        bare.extend([9u8; 32]);
+        bare.extend([0x51, 0xae]);
+        let cb = tx(&[(Hash256::ZERO, 0xffff_ffff)], &[(50, p2pkh(1)), (5, bare.clone())]);
+        apply(&i, &cb, 1);
+        let before = i.counts();
+        // block 2: spends both coins, pays someone else
+        let pay = tx(&[(cb.txid, 0), (cb.txid, 1)], &[(55, p2pkh(2))]);
+        let mut u = Undo::default();
+        let mut w = i.env.write_txn().unwrap();
+        i.apply_tx(&mut w, &pay, 2, &mut u).unwrap();
+        i.undo.put(&mut w, &2u32.to_be_bytes()[..], &u.encode()).unwrap();
+        w.commit().unwrap();
+        assert!(i.utxos_of(&a).is_empty());
+        let mut w = i.env.write_txn().unwrap();
+        i.unapply_block(&mut w, 2).unwrap();
+        w.commit().unwrap();
+        assert_eq!(i.counts(), before);
+        assert_eq!(i.utxos_of(&a).len(), 1);
+        assert_eq!(i.coin(&cb.txid, 1).unwrap().script, bare);
+        assert!(i.utxos_of(&owner_of(&p2pkh(2)).unwrap()).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn op_return_is_not_a_coin() {
+        let (i, d) = open_tmp("opret");
+        let t = tx(&[(Hash256::ZERO, 0xffff_ffff)], &[(0, vec![0x6a, 1, 2]), (5, p2pkh(1))]);
+        apply(&i, &t, 1);
+        assert_eq!(i.counts(), (1, 1));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

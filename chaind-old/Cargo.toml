@@ -1,0 +1,29 @@
+[package]
+name = "chaind"
+version = "0.1.0"
+edition = "2021"
+description = "ArcadeOS: a lean, fully validating chain node (one chain per process), Core-compatible RPC subset"
+license = "MIT"
+publish = false
+
+[dependencies]
+arcade-chain = { path = "vendor/arcade-chain" }
+# the arcade's rules (@names, arcm, inscriptions/apps/swaps), the same code arcadeos-admin uses
+arcrules = { path = "../arcrules" }
+bitcoinconsensus = { path = "vendor/bitcoinconsensus" }
+heed = "0.20"
+rayon = "1"
+crossbeam-channel = "0.5"
+serde_json = "1"
+hex = "0.4"
+sha2 = "0.10"
+signal-hook = "0.3"
+k256 = { version = "0.13", features = ["ecdsa"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+# unwind: a panic in one chain stops that chain only (stage.rs / main.rs run_chain), not the others
+panic = "unwind"
+debug = false

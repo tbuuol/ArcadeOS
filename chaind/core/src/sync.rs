@@ -1,0 +1,1113 @@
+//! What every chain does the same: find peers, follow the best chain's headers (proof of work on all cores, then the
+//! rules that need the chain under them), and put the raw blocks on disk, checked only against their headers
+//! (parses, merkle root, shape). Nothing here knows a coin: the parameters come in as data (`ChainParams`).
+//!
+//! Threads per chain: one for the headers, a few downloaders, one writer that puts blocks to disk in order. The
+//! memory they hold (blocks in flight) is counted in the process' one pool; the init slot says whether this chain
+//! may do its first big download now.
+
+use crate::config::ChainConf;
+use crate::log::log;
+use crate::module::Progress;
+use crate::peers::{Lease, PeerBook};
+use crate::ram::Pool;
+use crate::slot::InitSlot;
+use crate::store::ChainStore;
+use arcade_chain::p2p::{HeaderEntry, Peer};
+use arcade_chain::params::{check_auxpow_rules, check_context, rule_version, too_easy, ChainParams, PowCheck, MEDIAN_TIME_SPAN};
+use arcade_chain::pow::{meets_target, pow_hash, target_from_bits, try_pow_hash, PowAlgo, U256};
+use arcade_chain::{Block, Hash256, Header};
+use rayon::prelude::*;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// Blocks the downloaders may run ahead of what is on disk.
+const WINDOW: u32 = 4000;
+/// Free pool memory a downloader wants before it asks for the next batch.
+const MIN_ROOM: u64 = 8 << 20;
+
+struct Sched {
+    next: u32,
+    requeue: VecDeque<Vec<(u32, Hash256)>>,
+}
+
+enum Msg {
+    Block { height: u32, id: Hash256, ok: Result<(), String>, raw: Vec<u8> },
+}
+
+pub struct Chain {
+    pub name: String,
+    pub params: &'static ChainParams,
+    pub store: Arc<ChainStore>,
+    pub progress: Arc<Progress>,
+    mem: Arc<Pool>,
+    slot: Arc<InitSlot>,
+    /// the peers and who may connect to which (peers.rs)
+    book: Arc<PeerBook>,
+    downloaders: usize,
+    batch: u32,
+    /// Init: the next height whose header gets its proof of work checked (samples), and the range of the gap
+    next_sample: std::sync::atomic::AtomicU32,
+    sample_gap: (u32, u32),
+    /// when the state was last written (headers stream: at most every 10 s)
+    last_persist: Mutex<Instant>,
+    /// one change of the header chain at a time
+    hdr: Mutex<()>,
+    sched: Mutex<Sched>,
+    cv: Condvar,
+    block_hint: AtomicBool,
+    peer_heights: Mutex<VecDeque<u32>>,
+}
+
+/// The proof of work of a header (its own hash, or its AuxPoW parent's): the expensive part, done in parallel.
+pub fn pow_ok(params: &ChainParams, id: &Hash256, e: &HeaderEntry) -> Result<(), String> {
+    let h = &e.header;
+    if params.format.has_auxpow(h) {
+        let a = e.auxpow.as_ref().ok_or("AuxPoW flag without data")?;
+        let chain_id = params.auxpow_chain_id.unwrap_or(h.chain_id());
+        a.check(*id, chain_id, params.auxpow_strict_chain_id).map_err(|x| x.to_string())?;
+        if !meets_target(&pow_hash(PowAlgo::Scrypt, &a.parent.encode()), h.bits) {
+            return Err("AuxPoW parent misses its target".into());
+        }
+        return Ok(());
+    }
+    let algo = params.pow.algo(h.version, u32::MAX).ok_or("unknown mining algorithm")?;
+    let Some(algo) = algo else { return Ok(()) };
+    match try_pow_hash(algo, &h.encode()) {
+        Some(ph) if meets_target(&ph, h.bits) => Ok(()),
+        Some(_) if matches!(params.pow, arcade_chain::pow::PowRule::PowThenStake { .. }) => Ok(()),
+        Some(_) => Err("proof of work misses its target".into()),
+        None => Ok(()),
+    }
+}
+
+/// The rules that need the chain under a header: link, checkpoint, bits, version, difficulty, time.
+pub fn header_rules(p: &ChainParams, h: &Header, parent: &Header, height: u32, below: &[Header]) -> Result<(), String> {
+    if h.prev != p.block_id(parent) {
+        return Err("does not build on its parent".into());
+    }
+    if let Some(cp) = p.checkpoint_at(height) {
+        if p.block_id(h) != cp {
+            return Err("not the checkpoint's block".into());
+        }
+    }
+    match target_from_bits(h.bits) {
+        Some(t) if t != U256::ZERO => {}
+        _ => return Err("bad bits".into()),
+    }
+    check_auxpow_rules(p, h, height).map_err(|e| e.to_string())?;
+    if let Some(br) = p.block_rules.filter(|b| b.enforced) {
+        let (got, want) = (rule_version(p, h.version), (br.min_version)(height));
+        if got < want {
+            return Err(format!("block version {got} too old (bad-version, at least {want})"));
+        }
+        if let Some(Err(why)) = br.version_rule.map(|f| f(height, h.version)) {
+            return Err(why);
+        }
+    }
+    p.pow.algo(h.version, height).ok_or("unknown mining algorithm")?;
+    if p.max_easier && too_easy(p, h.bits, parent.bits) {
+        return Err("difficulty drops too far".into());
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    check_context(p, h, height, below, now).map_err(|e| e.to_string())
+}
+
+/// What can be checked of a block alone: it parses, its id, merkle root and shape, its AuxPoW.
+pub fn check_raw(params: &ChainParams, id: Hash256, raw: &[u8]) -> Result<(), String> {
+    let b = Block::parse_with(raw, &params.format).map_err(|e| format!("does not parse: {e}"))?;
+    if b.id != id {
+        return Err("id differs".into());
+    }
+    arcade_chain::params::check_block_body(params, &b).map_err(|e| e.to_string())?;
+    if let Some(a) = &b.auxpow {
+        let chain_id = params.auxpow_chain_id.unwrap_or(b.header.chain_id());
+        a.check(id, chain_id, params.auxpow_strict_chain_id).map_err(|x| x.to_string())?;
+        if !meets_target(&pow_hash(PowAlgo::Scrypt, &a.parent.encode()), b.header.bits) {
+            return Err("AuxPoW parent misses its target".into());
+        }
+    }
+    Ok(())
+}
+
+impl Chain {
+    pub fn open(
+        name: &str, params: &'static ChainParams, dir: &std::path::Path, conf: &ChainConf, mem: Arc<Pool>, slot: Arc<InitSlot>, progress: Arc<Progress>,
+    ) -> Result<Arc<Chain>, String> {
+        let store = Arc::new(ChainStore::open(dir)?);
+        let (mut htip, mut stored, mut live, mut live_at) = store.read_state();
+        // genesis is height 0; it is not downloaded
+        match store.id_at(0) {
+            Some(id) if id == params.genesis_hash() => {}
+            _ => {
+                let g = params.genesis_header().ok_or("this chain's genesis header is not in its parameters")?;
+                store.put_header(0, &params.genesis_hash(), &g)?;
+                htip = 0;
+                live = false;
+                live_at = 0;
+                stored = 0;
+            }
+        }
+        // what the state claims must be on disk; else go back to what is
+        while htip > 0 && store.id_at(htip).is_none() {
+            htip -= 1;
+        }
+        stored = stored.min(htip);
+        while stored > 0 && store.block(stored).is_none() {
+            stored -= 1;
+        }
+        store.load_ids(htip);
+        progress.htip.store(htip, Ordering::SeqCst);
+        progress.stored.store(stored, Ordering::SeqCst);
+        progress.live.store(live, Ordering::SeqCst);
+        progress.live_at.store(live_at, Ordering::SeqCst);
+        let peers = match conf.get("peers") {
+            Some(p) => p.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+            None => default_peers(params),
+        };
+        // at most per_peer connections to one peer (3), an unreachable or bad peer rests peer_pause_s (10), more peers from
+        // addr up to max_peers (64)
+        let book = PeerBook::new(peers, conf.get_u64("per_peer", 3) as usize, conf.get_u64("max_peers", 64) as usize,
+            Duration::from_secs(conf.get_u64("peer_pause_s", 10)));
+        // peers that worked are kept next to the core's files: after a restart the threads go to them first
+        let kept = book.remember_in(&dir.join("peers.good"));
+        if kept > 0 {
+            log(name, &format!("{kept} good peers from the last run"));
+        }
+        Ok(Arc::new(Chain {
+            name: name.to_string(),
+            params,
+            store,
+            progress,
+            mem,
+            slot,
+            book,
+            downloaders: conf.get_u64("downloaders", 6) as usize,
+            batch: conf.get_u64("batch", 64) as u32,
+            next_sample: std::sync::atomic::AtomicU32::new(0),
+            sample_gap: (conf.get_u64("pow_sample_min", 420_000) as u32, conf.get_u64("pow_sample_max", 500_000).max(conf.get_u64("pow_sample_min", 420_000)) as u32),
+            last_persist: Mutex::new(Instant::now()),
+            hdr: Mutex::new(()),
+            sched: Mutex::new(Sched { next: stored + 1, requeue: VecDeque::new() }),
+            cv: Condvar::new(),
+            block_hint: AtomicBool::new(false),
+            peer_heights: Mutex::new(VecDeque::new()),
+        }))
+    }
+
+    fn log(&self, s: &str) {
+        log(&self.name, s);
+    }
+
+    fn stopping(&self) -> bool {
+        self.progress.stop.load(Ordering::Relaxed)
+    }
+
+    pub fn htip(&self) -> u32 {
+        self.progress.htip.load(Ordering::SeqCst)
+    }
+
+    pub fn stored(&self) -> u32 {
+        self.progress.stored.load(Ordering::SeqCst)
+    }
+
+    pub fn persist(&self) {
+        if let Err(e) = self.store.write_state(self.htip(), self.stored(), self.progress.live.load(Ordering::SeqCst), self.progress.live_at.load(Ordering::SeqCst)) {
+            self.log(&format!("state not written: {e}"));
+        }
+    }
+
+    /// `persist`, but at most every 10 s.
+    fn persist_now_and_then(&self) {
+        let mut t = self.last_persist.lock().unwrap();
+        if t.elapsed() >= Duration::from_secs(10) {
+            *t = Instant::now();
+            drop(t);
+            self.persist();
+        }
+    }
+
+    /// The network's height: the median of what the last peers told (three at least).
+    pub fn network_height(&self) -> Option<u32> {
+        let mut v: Vec<u32> = self.peer_heights.lock().unwrap().iter().copied().collect();
+        if v.len() < 3 {
+            return None;
+        }
+        v.sort_unstable();
+        Some(v[v.len() / 2].max(self.htip()))
+    }
+
+    // ---- stages: Init (headers, then blocks, one after the other) -> Live -> Synchron ----
+
+    pub fn is_live(&self) -> bool {
+        self.progress.live.load(Ordering::SeqCst)
+    }
+
+    pub fn stage(&self) -> crate::module::Stage {
+        self.progress.stage()
+    }
+
+    /// In Init: which phase ("headers", "blocks"); None once Live.
+    pub fn init_phase_name(&self) -> Option<&'static str> {
+        if self.is_live() {
+            None
+        } else if self.in_blocks_phase() {
+            Some("blocks")
+        } else {
+            Some("headers")
+        }
+    }
+
+    fn in_headers_phase(&self) -> bool {
+        !self.is_live() && self.progress.init_phase.load(Ordering::SeqCst) == 0
+    }
+
+    fn in_blocks_phase(&self) -> bool {
+        !self.is_live() && self.progress.init_phase.load(Ordering::SeqCst) == 1
+    }
+
+    /// The header thread got no more headers. Init, headers phase: if the blocks are on disk up to the headers
+    /// already, the chain goes Live; else the blocks phase up to these headers begins. Live: nothing to decide.
+    fn headers_caught_up(&self) {
+        if !self.in_headers_phase() {
+            return;
+        }
+        let (htip, stored) = (self.htip(), self.stored());
+        if htip > 0 && stored >= htip {
+            self.progress.live_at.store(htip, Ordering::SeqCst);
+            self.progress.live.store(true, Ordering::SeqCst);
+            self.slot.release(&self.name);
+            self.log(&format!("init done: headers and blocks are at height {htip}; Live, the module may index now"));
+            self.persist();
+            self.wake();
+            return;
+        }
+        if htip == 0 {
+            return;
+        }
+        self.log(&format!("init: headers phase done at {htip} (the peers have no more); blocks phase {}..{htip}", stored + 1));
+        self.progress.phase_target.store(htip, Ordering::SeqCst);
+        self.progress.init_phase.store(1, Ordering::SeqCst);
+        self.wake();
+    }
+
+    /// Init, blocks phase: the blocks are on disk up to the target -> headers again (the peers may have found more).
+    fn blocks_phase_done(&self) {
+        if !self.in_blocks_phase() || self.stored() < self.progress.phase_target.load(Ordering::SeqCst) {
+            return;
+        }
+        self.log(&format!("init: blocks phase done, {} blocks on disk; headers phase again", self.stored()));
+        self.progress.init_phase.store(0, Ordering::SeqCst);
+        self.block_hint.store(true, Ordering::SeqCst);
+        self.wake();
+    }
+
+    /// Init, headers phase: ask up to 5 peers (this one counted) whether they have headers past our tip; true when more
+    /// than half of those that answered, at least 2, have none.
+    fn peers_agree(&self, loc: &[Hash256], this: &str) -> bool {
+        let (mut answered, mut none) = (1u32, 1u32); // the header peer itself had nothing new
+        for a in self.book.addrs().iter().filter(|a| a.as_str() != this).take(8) {
+            if answered >= 5 || self.stopping() {
+                break;
+            }
+            // only a peer with room (per_peer), and not one that is resting
+            let Some(mut lease) = self.book.take_addr(a) else { continue };
+            let Ok(mut p) = Peer::connect_with(self.params, a, Duration::from_secs(5), false) else {
+                lease.failed();
+                continue;
+            };
+            lease.connected();
+            let _ = p.set_read_timeout(Duration::from_secs(20));
+            match p.get_headers(loc) {
+                Ok(e) => {
+                    answered += 1;
+                    if e.is_empty() {
+                        none += 1;
+                    }
+                }
+                Err(_) => continue,
+            }
+        }
+        self.log(&format!("init: {none} of {answered} peers asked have no newer headers"));
+        none >= 2 && none * 2 > answered
+    }
+
+    fn note_peer_height(&self, h: i32) {
+        if h <= 0 {
+            return;
+        }
+        let mut q = self.peer_heights.lock().unwrap();
+        q.push_back(h as u32);
+        while q.len() > 15 {
+            q.pop_front();
+        }
+    }
+
+    /// The peers this chain knows.
+    pub fn peers(&self) -> Vec<String> {
+        self.book.addrs()
+    }
+
+    /// Who may connect to which peer (relay.rs takes its connections here too).
+    pub fn book(&self) -> &Arc<PeerBook> {
+        &self.book
+    }
+
+    /// Something told of a new block (the relay heard an inv): the header thread asks again now.
+    pub fn hint_block(&self) {
+        self.block_hint.store(true, Ordering::SeqCst);
+    }
+
+    /// Init: is the header at `height` one of the samples whose proof of work is checked? The first header asked is one,
+    /// then one at a random distance of sample_gap (420,000-500,000) after each sample.
+    fn sample_due(&self, height: u32) -> bool {
+        let next = self.next_sample.load(Ordering::SeqCst);
+        if height < next {
+            return false;
+        }
+        let (lo, hi) = self.sample_gap;
+        self.next_sample.store(height + gap_between(lo, hi, height), Ordering::SeqCst);
+        true
+    }
+
+    pub fn wake(&self) {
+        self.cv.notify_all();
+        self.progress.wake();
+    }
+
+    /// Block locator from the best header: the last ten, then doubling steps, then genesis.
+    fn locator(&self) -> Vec<Hash256> {
+        let mut h = self.htip() as i64;
+        let (mut v, mut step) = (Vec::new(), 1i64);
+        while h > 0 {
+            if let Some(id) = self.store.id_at(h as u32) {
+                v.push(id);
+            }
+            if v.len() >= 10 {
+                step *= 2;
+            }
+            h -= step;
+        }
+        v.push(self.params.genesis_hash());
+        v
+    }
+
+    // ---- scheduling the downloads ----
+
+    /// The next blocks to download: within the headers, at most WINDOW ahead of what is on disk, while the pool has
+    /// room for this chain, and only if the init slot lets this chain download now. None when stopping; an empty list
+    /// when `wait` passed without work (the caller lets go of its connection meanwhile).
+    fn next_task(&self, n: u32, wait: Duration) -> Option<Vec<(u32, Hash256)>> {
+        let until = Instant::now() + wait;
+        let mut s = self.sched.lock().unwrap();
+        loop {
+            if self.stopping() {
+                return None;
+            }
+            if let Some(t) = s.requeue.pop_front() {
+                return Some(t);
+            }
+            let (stored, htip) = (self.stored(), self.htip());
+            s.next = s.next.max(stored + 1);
+            let mut limit = htip.min(stored + WINDOW);
+            // Init: blocks only in the blocks phase, up to the headers of that moment, and only for the chain that
+            // holds the init slot. Live: follow the headers, no slot.
+            let may = if self.is_live() {
+                true
+            } else if self.in_blocks_phase() {
+                limit = limit.min(self.progress.phase_target.load(Ordering::SeqCst));
+                self.slot.try_take(&self.name)
+            } else {
+                false
+            };
+            if may && s.next <= limit && self.mem.room(&self.name) >= MIN_ROOM {
+                let end = (s.next + n - 1).min(limit);
+                let t: Vec<(u32, Hash256)> = (s.next..=end).filter_map(|h| self.store.id_at(h).map(|id| (h, id))).collect();
+                s.next = end + 1;
+                if !t.is_empty() {
+                    return Some(t);
+                }
+            }
+            if Instant::now() >= until {
+                return Some(Vec::new());
+            }
+            s = self.cv.wait_timeout(s, Duration::from_millis(500)).unwrap().0;
+        }
+    }
+
+    fn requeue(&self, t: Vec<(u32, Hash256)>) {
+        let stored = self.stored();
+        let t: Vec<_> = t.into_iter().filter(|x| x.0 > stored).collect();
+        if !t.is_empty() {
+            self.sched.lock().unwrap().requeue.push_back(t);
+        }
+        self.cv.notify_all();
+    }
+
+    /// The best chain changed from `from` up: what was scheduled there belonged to the old chain.
+    fn reset_from(&self, from: u32) {
+        let mut s = self.sched.lock().unwrap();
+        s.next = s.next.min(from);
+        for t in s.requeue.iter_mut() {
+            t.retain(|x| x.0 < from);
+        }
+        s.requeue.retain(|t| !t.is_empty());
+        self.cv.notify_all();
+    }
+
+    // ---- headers ----
+
+    fn below(&self, height: u32) -> Vec<Header> {
+        (0..MEDIAN_TIME_SPAN as u32).take_while(|i| *i < height).filter_map(|i| self.store.header(height - 1 - i).map(|x| x.1)).collect()
+    }
+
+    fn work_of(&self, bits: u32) -> U256 {
+        self.params.header_work(bits, PowCheck::Verified)
+    }
+
+    /// Put checked headers on the best chain (link, rules, more work wins a reorg). Returns the new tip.
+    pub(crate) fn apply_headers(&self, batch: Vec<(Hash256, HeaderEntry)>) -> Result<u32, String> {
+        let _g = self.hdr.lock().unwrap();
+        let st = &self.store;
+        let htip = self.htip();
+        let first = &batch[0].1.header;
+        let fork = if st.id_at(htip) == Some(first.prev) { htip } else { st.height_of(&first.prev).ok_or("the headers do not connect to our chain")? };
+        // skip what we already have on the best chain
+        let mut skip = 0;
+        while skip < batch.len() && st.id_at(fork + 1 + skip as u32) == Some(batch[skip].0) {
+            skip += 1;
+        }
+        let batch = &batch[skip..];
+        if batch.is_empty() {
+            return Ok(htip);
+        }
+        let fork = fork + skip as u32;
+        // check the new headers against the chain under them FIRST, before anything changes: a branch that breaks a
+        // rule half-way must not have taken our chain apart already
+        let mut below = self.below(fork + 1);
+        let mut parent = st.header(fork).ok_or("parent header missing")?.1;
+        let mut good: Vec<(Hash256, Header)> = Vec::with_capacity(batch.len());
+        let mut broken = None;
+        for (id, e) in batch {
+            let h = fork + 1 + good.len() as u32;
+            if let Err(why) = header_rules(self.params, &e.header, &parent, h, &below) {
+                broken = Some(format!("header {h} {}: {why}", id.to_hex()));
+                break;
+            }
+            below.insert(0, e.header);
+            below.truncate(MEDIAN_TIME_SPAN);
+            parent = e.header;
+            good.push((*id, e.header));
+        }
+        if good.is_empty() {
+            return Err(broken.unwrap_or_else(|| "no usable header".into()));
+        }
+        if fork < htip {
+            // a competing branch: only its checked part counts, and only with more work than ours above the fork
+            let ours = (fork + 1..=htip).filter_map(|h| st.header(h)).fold(U256::ZERO, |a, (_, h)| a.checked_add(self.work_of(h.bits)).unwrap_or(U256::MAX));
+            let theirs = good.iter().fold(U256::ZERO, |a, (_, h)| a.checked_add(self.work_of(h.bits)).unwrap_or(U256::MAX));
+            if theirs <= ours {
+                return broken.map_or(Ok(htip), Err);
+            }
+            if let Some(cp) = self.params.last_checkpoint(htip).filter(|cp| fork < *cp) {
+                return Err(format!("forks below the checkpoint at {cp}"));
+            }
+            self.log(&format!("reorg: a branch from height {fork} with more work replaces {} headers", htip - fork));
+            // the raw blocks above the fork are of the old branch; they come again (the writer takes `hdr` too, so it
+            // never counts an old block in between)
+            if fork < self.stored() {
+                self.progress.stored.store(fork, Ordering::SeqCst);
+            }
+            self.reset_from(fork + 1);
+            for h in fork + 1..=htip {
+                if let Some(id) = st.id_at(h) {
+                    st.unindex_id(&id);
+                }
+            }
+        }
+        let mut height = fork;
+        for (id, h) in &good {
+            height += 1;
+            st.put_header(height, id, h)?;
+            st.index_id(id, height);
+        }
+        self.progress.htip.store(height, Ordering::SeqCst);
+        // the state (and with it the fsync of the files) at most every 10 s while headers stream in, not after every batch:
+        // on the HDD each fsync costs more than a whole batch over the network. A crash loses at most those 10 s of
+        // headers (they come again); what the state says is always on disk.
+        self.persist_now_and_then();
+        self.wake();
+        broken.map_or(Ok(height), Err)
+    }
+
+    // ---- peers ----
+
+    /// A connection to a peer with room (at most per_peer each, resting peers skipped), from position `start` on, with
+    /// its lease. None: no peer free now (the caller waits) or stopping.
+    fn connect(&self, start: usize) -> Option<(Peer, Lease)> {
+        for i in 0..self.book.addrs().len() {
+            if self.stopping() {
+                return None;
+            }
+            let mut lease = self.book.take(start + i)?;
+            // 5 s: many addresses from addr are dead, and a thread waiting 20 s on each stalls the sync (Lauf 4)
+            match Peer::connect_with(self.params, lease.addr(), Duration::from_secs(5), false) {
+                Ok(p) => {
+                    lease.connected();
+                    let _ = p.set_read_timeout(Duration::from_secs(60));
+                    self.note_peer_height(p.version.start_height);
+                    return Some((p, lease));
+                }
+                Err(e) => {
+                    self.log(&format!("peer {}: {e}", lease.addr()));
+                    lease.failed();
+                }
+            }
+        }
+        None
+    }
+
+    /// More peers: ask this one which nodes it knows (now and then, while we know fewer than max_peers).
+    /// More peers: ask a fresh connection which nodes it knows, while we know fewer than max_peers. No waiting: Core
+    /// answers getaddr once per connection and on its own schedule (addr goes out in batches, on average every 30 s), and
+    /// a newcomer is often evicted before that; whatever comes is collected on the way (`harvest`).
+    fn discover(&self, peer: &mut Peer) {
+        if self.book.want_discovery() {
+            let _ = peer.ask_addrs();
+        }
+    }
+
+    /// The addresses a peer told on the way (on any connection): the usable ones go into the book.
+    fn harvest(&self, peer: &mut Peer) {
+        let v = peer.take_addrs();
+        if v.is_empty() {
+            return;
+        }
+        let added = self.book.add(crate::peers::usable(&v, self.params.p2p_port));
+        if added > 0 {
+            self.log(&format!("peers: {added} new from {} ({} known)", peer.addr, self.book.stats().known));
+        }
+    }
+
+    fn header_thread(self: Arc<Self>) {
+        static POW: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+        let pool = POW.get_or_init(|| rayon::ThreadPoolBuilder::new().stack_size(16 << 20).thread_name(|i| format!("pow{i}")).build().unwrap());
+        if !self.is_live() {
+            self.log(&format!("init: proof of work by random samples, one every {}-{} headers; from Live on every header", self.sample_gap.0, self.sample_gap.1));
+        }
+        let mut start = 0;
+        while !self.stopping() {
+            // Init, blocks phase: no headers now (strictly one after the other), and no idle connection held meanwhile
+            if self.in_blocks_phase() {
+                std::thread::sleep(Duration::from_millis(500));
+                continue;
+            }
+            let Some((mut peer, mut lease)) = self.connect(start) else {
+                self.sleep(Duration::from_secs(10));
+                continue;
+            };
+            self.log(&format!("headers from {} ({}, height {})", peer.addr, peer.version.user_agent, peer.version.start_height));
+            self.discover(&mut peer);
+            // a getheaders already sent (pipelined) whose answer has not been read yet
+            let mut ahead = false;
+            loop {
+                if self.stopping() {
+                    return;
+                }
+                if self.in_blocks_phase() {
+                    break;
+                }
+                let loc = self.locator();
+                let got = if ahead {
+                    ahead = false;
+                    peer.recv_headers()
+                } else {
+                    peer.get_headers(&loc)
+                };
+                self.harvest(&mut peer);
+                let entries = match got {
+                    Ok(e) => e,
+                    Err(e) => {
+                        self.log(&format!("headers from {}: {e}", peer.addr));
+                        lease.failed();
+                        break;
+                    }
+                };
+                if entries.is_empty() {
+                    // Init: the headers are complete only when more than half of the peers asked (at least 2) have
+                    // nothing newer than our tip; a peer with more becomes the header peer
+                    if self.in_headers_phase() && !self.peers_agree(&loc, &peer.addr.to_string()) {
+                        self.log("init: another peer has newer headers, going on with it");
+                        break;
+                    }
+                    self.headers_caught_up();
+                    // caught up: look again in a while, or as soon as something tells of a new block
+                    for _ in 0..20 {
+                        if self.block_hint.swap(false, Ordering::SeqCst) || self.stopping() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                    continue;
+                }
+                let params = self.params;
+                // Pipeline: a full answer (2,000) means more are coming; ask for the next ones from its last header NOW, so
+                // the peer prepares them while we check and write these (one round trip less per batch). If this batch
+                // turns out bad, we leave the connection anyway.
+                if entries.len() == 2000 {
+                    let last = params.block_id(&entries[entries.len() - 1].header);
+                    ahead = peer.send_getheaders(&[last, params.genesis_hash()]).is_ok();
+                }
+                // Proof of work (decided 2026-11-30): from stage Live on EVERY header; in Init only random samples, one
+                // every pow_sample_min..pow_sample_max headers (420,000-500,000), all the way to the tip. The ids (a cheap
+                // hash) and the links between the headers are checked for all of them either way (apply_headers).
+                let live = self.is_live();
+                let first = self.htip() + 1;
+                let sampled: Vec<bool> = (0..entries.len() as u32).map(|i| live || self.sample_due(first + i)).collect();
+                let checked: Result<Vec<(Hash256, HeaderEntry)>, String> = pool.install(|| {
+                    entries
+                        .into_par_iter()
+                        .zip(sampled.into_par_iter())
+                        .map(|(e, check)| {
+                            let id = params.block_id(&e.header);
+                            if !check {
+                                return Ok((id, e));
+                            }
+                            pow_ok(params, &id, &e).map(|_| (id, e)).map_err(|w| format!("header {}: {w}", id.to_hex()))
+                        })
+                        .collect()
+                });
+                let batch = match checked {
+                    Ok(b) => b,
+                    Err(e) => {
+                        self.log(&format!("peer {} sent a bad header, leaving it: {e}", peer.addr));
+                        lease.bad();
+                        break;
+                    }
+                };
+                let n = batch.len();
+                if let Err(e) = self.apply_headers(batch) {
+                    self.log(&format!("headers from {} refused: {e}", peer.addr));
+                    lease.bad();
+                    break;
+                }
+                if n < 2000 {
+                    self.sleep(Duration::from_secs(2));
+                }
+            }
+            start += 1;
+        }
+    }
+
+    fn sleep(&self, d: Duration) {
+        let end = Instant::now() + d;
+        while Instant::now() < end && !self.stopping() {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    // ---- blocks ----
+
+    /// Downloads blocks the scheduler hands out. The task comes FIRST, the connection after it: a downloader that waits
+    /// for work (headers phase, window full, pool full) holds no connection the peer would drop meanwhile, and one idle
+    /// for longer than IDLE is opened anew before it is used.
+    fn download_thread(self: Arc<Self>, no: usize, to_writer: Sender<Msg>) {
+        const IDLE: Duration = Duration::from_secs(20);
+        let mut start = no;
+        let mut peer: Option<(Peer, Instant, Lease)> = None;
+        loop {
+            let Some(task) = self.next_task(self.batch, IDLE) else { return };
+            if task.is_empty() {
+                // no work for a while: the connection (and its place at the peer) goes back
+                peer = None;
+                continue;
+            }
+            if peer.as_ref().is_none_or(|(_, used, _)| used.elapsed() > IDLE) {
+                peer = None;
+                match self.connect(start) {
+                    Some((mut p, lease)) => {
+                        self.discover(&mut p);
+                        peer = Some((p, Instant::now(), lease));
+                    }
+                    None => {
+                        self.requeue(task);
+                        start += 1;
+                        self.sleep(Duration::from_secs(10));
+                        continue;
+                    }
+                }
+            }
+            let (p, used, lease) = peer.as_mut().unwrap();
+            let ids: Vec<Hash256> = task.iter().map(|t| t.1).collect();
+            let mut raws = Vec::with_capacity(ids.len());
+            let got = p.get_blocks_into(&ids, &mut raws);
+            self.harvest(p);
+            // what arrived is used, also when the connection broke half-way (a peer evicting us): only the rest is asked again
+            let mut have = vec![false; task.len()];
+            for raw in raws {
+                if raw.len() < 80 {
+                    continue;
+                }
+                let id = self.params.block_id(&Header::parse(raw[..80].try_into().unwrap()));
+                let Some(i) = task.iter().position(|t| t.1 == id) else { continue };
+                if have[i] {
+                    continue;
+                }
+                have[i] = true;
+                self.mem.charge(&self.name, raw.len() as u64);
+                let (height, tx, params) = (task[i].0, to_writer.clone(), self.params);
+                rayon::spawn(move || {
+                    let ok = check_raw(params, id, &raw);
+                    let _ = tx.send(Msg::Block { height, id, ok, raw });
+                });
+            }
+            let missed: Vec<(u32, Hash256)> = task.iter().zip(&have).filter(|(_, g)| !**g).map(|(t, _)| *t).collect();
+            match got {
+                Ok(()) => {
+                    *used = Instant::now();
+                    if !missed.is_empty() {
+                        // this peer does not have them all: the next one gets them
+                        self.requeue(missed);
+                        peer = None;
+                        start += 1;
+                    }
+                }
+                Err(e) => {
+                    self.log(&format!("blocks from {}: {e} ({} of {} came)", p.addr, task.len() - missed.len(), task.len()));
+                    lease.failed();
+                    self.requeue(missed);
+                    peer = None;
+                    start += 1;
+                }
+            }
+        }
+    }
+
+    /// Puts the blocks that came in order on disk; the count the module and the state follow.
+    fn writer_thread(self: Arc<Self>, rx: Receiver<Msg>) {
+        let mut pending: BTreeMap<u32, (Hash256, Vec<u8>)> = BTreeMap::new();
+        let mut retries: HashMap<u32, u32> = HashMap::new();
+        let mut written = (self.stored(), Instant::now());
+        let mut prev = self.stored();
+        loop {
+            match rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(Msg::Block { height, id, ok, raw }) => {
+                    let len = raw.len() as u64;
+                    match ok {
+                        Ok(()) if height > self.stored() && !pending.contains_key(&height) => {
+                            pending.insert(height, (id, raw));
+                        }
+                        Ok(()) => self.mem.give_back(&self.name, len), // late or double
+                        Err(why) => {
+                            self.mem.give_back(&self.name, len);
+                            let n = retries.entry(height).or_insert(0);
+                            *n += 1;
+                            // said once, then every tenth time: a block no peer can give us is loud but not a flood
+                            if *n == 1 || *n % 10 == 0 {
+                                self.log(&format!("block {height} from a peer is unusable ({why}), asking again ({n} times so far)"));
+                            }
+                            self.requeue(vec![(height, id)]);
+                        }
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            let stored = {
+                // under the header lock: a reorg (header thread) lowers `stored` and rewrites the headers in one go,
+                // so nothing written here can be counted for the wrong branch
+                let _g = self.hdr.lock().unwrap();
+                let before = self.stored();
+                let mut stored = before;
+                while let Some((id, raw)) = pending.remove(&(stored + 1)) {
+                    let len = raw.len() as u64;
+                    // a reorg may have changed the id at this height since it was asked for
+                    if self.store.id_at(stored + 1) == Some(id) {
+                        if let Err(e) = self.store.put_block(stored + 1, &raw) {
+                            self.log(&format!("{e}"));
+                            self.mem.give_back(&self.name, len);
+                            self.progress.stop.store(true, Ordering::SeqCst);
+                            return;
+                        }
+                        retries.remove(&(stored + 1));
+                        stored += 1;
+                        self.mem.give_back(&self.name, len);
+                    } else {
+                        if let Some(now) = self.store.id_at(stored + 1) {
+                            self.requeue(vec![(stored + 1, now)]);
+                        }
+                        self.mem.give_back(&self.name, len);
+                        break;
+                    }
+                }
+                if stored != before {
+                    self.progress.stored.store(stored, Ordering::SeqCst);
+                }
+                stored
+            };
+            // what lies at or below `stored` now is of no use (a reorg and the same heights again)
+            while let Some(e) = pending.first_entry() {
+                if *e.key() > stored {
+                    break;
+                }
+                let (_, raw) = e.remove();
+                self.mem.give_back(&self.name, raw.len() as u64);
+            }
+            if stored != prev {
+                prev = stored;
+                self.progress.wake();
+                self.cv.notify_all();
+            }
+            self.blocks_phase_done();
+            self.mem.set_active(&self.name, "core", !self.is_live() || self.stored() < self.htip() || !pending.is_empty());
+            if written.1.elapsed() > Duration::from_secs(10) && written.0 != stored {
+                self.persist();
+                written = (stored, Instant::now());
+            }
+            if self.stopping() {
+                break;
+            }
+        }
+        for (_, (_, raw)) in std::mem::take(&mut pending) {
+            self.mem.give_back(&self.name, raw.len() as u64);
+        }
+        self.persist();
+    }
+
+    /// Start the chain's threads. They end when `progress.stop` is set; join the handles to wait for it.
+    pub fn spawn(self: &Arc<Self>) -> Vec<JoinHandle<()>> {
+        let (tx, rx) = channel();
+        let mut hs = Vec::new();
+        let c = self.clone();
+        hs.push(std::thread::Builder::new().name(format!("{}-hdr", self.name)).spawn(move || c.header_thread()).expect("thread"));
+        let c = self.clone();
+        hs.push(std::thread::Builder::new().name(format!("{}-wr", self.name)).spawn(move || c.writer_thread(rx)).expect("thread"));
+        for i in 0..self.downloaders {
+            let (c, tx) = (self.clone(), tx.clone());
+            hs.push(std::thread::Builder::new().name(format!("{}-dl{i}", self.name)).spawn(move || c.download_thread(i, tx)).expect("thread"));
+        }
+        hs
+    }
+}
+
+
+/// A random distance in lo..=hi (xorshift over the time and the height: no secret is needed, only that a peer cannot
+/// know in advance which headers are checked).
+pub fn gap_between(lo: u32, hi: u32, height: u32) -> u32 {
+    if hi <= lo {
+        return lo.max(1);
+    }
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+    let mut x = t ^ ((height as u64) << 32) ^ 0x9e37_79b9_7f4a_7c15;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    lo + (x % (hi - lo + 1) as u64) as u32
+}
+/// Peers a chain starts with when its conf names none: the parameters' fixed ones and what the DNS seeds say.
+pub fn default_peers(params: &ChainParams) -> Vec<String> {
+    let mut v: Vec<String> = params.fixed_peers.iter().map(|s| s.to_string()).collect();
+    for seed in params.dns_seeds {
+        use std::net::ToSocketAddrs;
+        if let Ok(a) = (*seed, params.p2p_port).to_socket_addrs() {
+            v.extend(a.filter(|x| x.is_ipv4()).take(12).map(|x| x.to_string()));
+        }
+    }
+    v.dedup();
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::module::Stage;
+
+    fn chain(dir: &std::path::Path, slot: Arc<InitSlot>) -> Arc<Chain> {
+        // any chain's parameters will do: this is about the core's own rules
+        let p = &arcade_chain::params::LITECOIN_REGTEST; // test data only: no DNS seeds, easy proof of work
+        Chain::open("t", p, dir, &ChainConf::default(), Arc::new(Pool::new(64 << 20)), slot, Arc::new(Progress::default())).unwrap()
+    }
+
+    fn tmp(n: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("chaind-sync-{n}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    /// Mine a header on `parent` (regtest: about every second nonce meets the target).
+    fn mine(c: &Chain, parent: &Header, time: u32, salt: u8) -> (Hash256, HeaderEntry) {
+        let mut h = Header { version: 0x2000_0000, prev: c.params.block_id(parent), merkle_root: Hash256([salt; 32]), time, bits: 0x207f_ffff, nonce: 0 };
+        loop {
+            let e = HeaderEntry { header: h, auxpow: None };
+            let id = c.params.block_id(&h);
+            if pow_ok(c.params, &id, &e).is_ok() {
+                return (id, e);
+            }
+            h.nonce += 1;
+        }
+    }
+
+    /// `n` headers on top of `from` (height), one minute apart, `salt` tells branches apart.
+    fn branch(c: &Chain, from: u32, n: u32, salt: u8) -> Vec<(Hash256, HeaderEntry)> {
+        let mut parent = c.store.header(from).unwrap().1;
+        let mut v = Vec::new();
+        for i in 0..n {
+            let (id, e) = mine(c, &parent, parent.time + 60 + i % 2, salt);
+            parent = e.header;
+            v.push((id, e));
+        }
+        v
+    }
+
+    fn clone_batch(b: &[(Hash256, HeaderEntry)]) -> Vec<(Hash256, HeaderEntry)> {
+        b.iter().map(|(id, e)| (*id, HeaderEntry { header: e.header, auxpow: None })).collect()
+    }
+
+    #[test]
+    fn headers_extend_and_a_branch_with_more_work_replaces() {
+        let d = tmp("reorg");
+        let c = chain(&d, Arc::new(InitSlot::new()));
+        let a = branch(&c, 0, 5, 1);
+        assert_eq!(c.apply_headers(clone_batch(&a)).unwrap(), 5);
+        let old3 = c.store.id_at(3).unwrap();
+        c.progress.stored.store(5, Ordering::SeqCst);
+        // the same headers again change nothing
+        assert_eq!(c.apply_headers(clone_batch(&a)).unwrap(), 5);
+        // a branch from height 2 with 4 headers (more work than our 3 above it) replaces them
+        let b = branch(&c, 2, 4, 2);
+        assert_eq!(c.apply_headers(b.clone()).unwrap(), 6);
+        assert_ne!(c.store.id_at(3).unwrap(), old3);
+        assert_eq!(c.store.id_at(6).unwrap(), b[3].0);
+        assert_eq!(c.stored(), 2); // the raw blocks above the fork were of the old branch
+        assert_eq!(c.store.height_of(&old3), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_branch_with_equal_or_less_work_is_ignored() {
+        let d = tmp("equal");
+        let c = chain(&d, Arc::new(InitSlot::new()));
+        let a = branch(&c, 0, 5, 1);
+        c.apply_headers(clone_batch(&a)).unwrap();
+        c.progress.stored.store(5, Ordering::SeqCst);
+        let b = branch(&c, 2, 3, 2); // as much work as ours above the fork
+        assert_eq!(c.apply_headers(b).unwrap(), 5);
+        assert_eq!(c.store.id_at(5).unwrap(), a[4].0);
+        assert_eq!(c.stored(), 5);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_branch_that_breaks_a_rule_half_way_leaves_our_chain_whole() {
+        let d = tmp("broken");
+        let c = chain(&d, Arc::new(InitSlot::new()));
+        let a = branch(&c, 0, 5, 1);
+        c.apply_headers(clone_batch(&a)).unwrap();
+        c.progress.stored.store(5, Ordering::SeqCst);
+        // 4 headers from height 2 (would be more work), but the second one is older than the median time: refused
+        let mut b = branch(&c, 2, 1, 2);
+        let (_, bad) = mine(&c, &b[0].1.header, c.store.header(1).unwrap().1.time - 1, 2);
+        b.push((c.params.block_id(&bad.header), bad));
+        let rest_parent = b[1].1.header;
+        let (id3, e3) = mine(&c, &rest_parent, rest_parent.time + 600, 2);
+        b.push((id3, e3));
+        assert!(c.apply_headers(b).is_err());
+        // its good part (1 header) has less work than ours (3): nothing changed
+        assert_eq!(c.htip(), 5);
+        assert_eq!(c.store.id_at(3).unwrap(), a[2].0);
+        assert_eq!(c.store.id_at(5).unwrap(), a[4].0);
+        assert_eq!(c.stored(), 5);
+        assert_eq!(c.store.height_of(&a[2].0), Some(3));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn init_is_headers_then_blocks_then_live_at_the_exact_height() {
+        let d = tmp("stages");
+        let slot = Arc::new(InitSlot::new());
+        let c = chain(&d, slot.clone());
+        assert_eq!(c.stage(), Stage::Init);
+        assert!(c.in_headers_phase());
+        // headers phase, nothing known yet: stays in the headers phase
+        c.headers_caught_up();
+        assert!(c.in_headers_phase());
+        // the peers have no more headers, we have 100 and no blocks: now the blocks phase, up to 100
+        c.progress.htip.store(100, Ordering::SeqCst);
+        c.headers_caught_up();
+        assert!(c.in_blocks_phase());
+        assert_eq!(c.progress.phase_target.load(Ordering::SeqCst), 100);
+        // blocks phase is not over before the blocks are there
+        c.progress.stored.store(99, Ordering::SeqCst);
+        c.blocks_phase_done();
+        assert!(c.in_blocks_phase());
+        // all blocks there: headers phase again; the peers still have nothing new -> Live, and only at height 100
+        c.progress.stored.store(100, Ordering::SeqCst);
+        c.blocks_phase_done();
+        assert!(c.in_headers_phase());
+        assert_eq!(c.stage(), Stage::Init);
+        c.headers_caught_up();
+        assert!(c.is_live());
+        assert_eq!(c.stage(), Stage::Live); // the module has not indexed yet
+        c.progress.indexed.store(99, Ordering::SeqCst);
+        assert_eq!(c.stage(), Stage::Live);
+        c.progress.indexed.store(100, Ordering::SeqCst);
+        assert_eq!(c.stage(), Stage::Synchron);
+        // a new block arrives: Synchron falls back to Live until the module is there again
+        c.progress.htip.store(101, Ordering::SeqCst);
+        assert_eq!(c.stage(), Stage::Live);
+        // a restart keeps Live (Synchron is worked out again)
+        c.persist();
+        drop(c);
+        let c2 = chain(&d, slot);
+        assert!(c2.is_live());
+        assert_ne!(c2.stage(), Stage::Init); // (no real headers in this test: the tip falls back to 0, so it is Synchron)
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn new_blocks_in_init_are_not_fetched_before_the_headers_are_done() {
+        let d = tmp("order");
+        let c = chain(&d, Arc::new(InitSlot::new()));
+        c.progress.htip.store(10, Ordering::SeqCst);
+        // headers phase: no download task, even though headers exist
+        c.progress.stop.store(false, Ordering::SeqCst);
+        assert!(!c.in_blocks_phase());
+        c.progress.init_phase.store(1, Ordering::SeqCst);
+        c.progress.phase_target.store(10, Ordering::SeqCst);
+        assert!(c.in_blocks_phase());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod sample_tests {
+    use super::*;
+
+    #[test]
+    fn gaps_stay_in_their_range() {
+        for h in 0..2000 {
+            let g = gap_between(30_000, 50_000, h);
+            assert!((30_000..=50_000).contains(&g), "{g}");
+        }
+        assert_eq!(gap_between(7, 7, 1), 7);
+    }
+
+    #[test]
+    fn samples_come_one_per_gap_starting_with_the_first() {
+        let d = std::env::temp_dir().join(format!("chaind-sample-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let conf = ChainConf::parse("pow_sample_min=3\npow_sample_max=5\n");
+        let c = Chain::open("t", &arcade_chain::params::LITECOIN_REGTEST, &d, &conf, Arc::new(Pool::new(1 << 20)), Arc::new(InitSlot::new()), Arc::new(Progress::default())).unwrap();
+        let picked: Vec<u32> = (1..=100).filter(|h| c.sample_due(*h)).collect();
+        assert_eq!(picked[0], 1);
+        for w in picked.windows(2) {
+            assert!((3..=5).contains(&(w[1] - w[0])), "{picked:?}");
+        }
+        assert!(picked.len() >= 100 / 5 && picked.len() <= 100 / 3 + 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

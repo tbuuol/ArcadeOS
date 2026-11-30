@@ -1,0 +1,190 @@
+//! The line between the core and a chain module.
+//!
+//! A module is everything one chain has of its own: its parameters, and what it does with the blocks the core has
+//! put on disk (its index run, staking, its own database, its own RPC methods). The core offers it a `ChainView`:
+//! read access to the headers and raw blocks, a stop flag, the memory pool and a place to say how far it has got.
+//! The module never touches the network and the core never looks inside a module.
+
+use crate::config::ChainConf;
+use crate::ram::Pool;
+use crate::store::ChainStore;
+use arcade_chain::params::ChainParams;
+use arcade_chain::{Hash256, Header};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+/// What a chain module offers the core.
+pub trait ChainModule: Send + Sync {
+    /// The module's name, as the chain list names it ("ltc").
+    fn name(&self) -> &'static str;
+
+    /// The parameters of the chain `chain` (the list's name, e.g. "ltctest"): None if this module has no such chain.
+    fn params(&self, chain: &str) -> Option<&'static ChainParams>;
+
+    /// Start the module's work for this chain. Returns at once with its threads (they end when `view.stopping()`; the
+    /// core waits for them) and, if the module answers RPC methods of its own, the object that answers them.
+    /// `view.dir` is the chain's directory (the module keeps its database below it).
+    fn start(&self, chain: &str, view: ChainView, conf: &ChainConf) -> Result<ModuleRun, String>;
+}
+
+/// A module's running work for one chain.
+pub struct ModuleRun {
+    pub handles: Vec<std::thread::JoinHandle<()>>,
+    pub rpc: Option<Arc<dyn ChainRpc>>,
+    /// the confirmed coins, for the mempool's checks (None: the chain takes no unconfirmed transactions)
+    pub coins: Option<Arc<dyn crate::mempool::CoinSource>>,
+}
+
+/// An RPC error as Core reports it: code, message.
+pub type RpcError = (i64, String);
+
+/// RPC methods a module answers itself (its index: e.g. the coins of an address). The core asks the module first; a
+/// method the module does not know (None) the core answers, or reports as unknown.
+pub trait ChainRpc: Send + Sync {
+    fn call(&self, method: &str, params: &[serde_json::Value]) -> Option<Result<serde_json::Value, RpcError>>;
+
+    /// The methods of the module that the share port may answer too (reads only).
+    fn shared(&self) -> &'static [&'static str] {
+        &[]
+    }
+}
+
+/// The three stages of a chain.
+///
+/// - `Init`: the first big sync. Strictly one after the other: first the headers up to where the peers have no more,
+///   then the raw blocks up to them, and again until nothing new comes. A module does not index yet.
+/// - `Live`: headers and raw blocks are on the current height. The core follows the tip; the module's index run is
+///   allowed now and catches up on what is on disk.
+/// - `Synchron`: Live, and the module has indexed everything that is on disk (index = blocks = headers).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Init,
+    Live,
+    Synchron,
+}
+
+impl Stage {
+    pub fn name(self) -> &'static str {
+        match self {
+            Stage::Init => "init",
+            Stage::Live => "live",
+            Stage::Synchron => "synchron",
+        }
+    }
+}
+
+/// Progress both sides report and the module waits on.
+#[derive(Default)]
+pub struct Progress {
+    pub htip: AtomicU32,
+    pub stored: AtomicU32,
+    /// set by the module: the highest block it has processed
+    pub indexed: AtomicU32,
+    /// The raw stage the core persists: false = Init, true = Live (Synchron is not stored: it is worked out, see `stage`).
+    pub live: AtomicBool,
+    /// Init only: 0 = headers (until the peers have no more), 1 = blocks up to `phase_target`. They run one after the other.
+    pub init_phase: std::sync::atomic::AtomicU8,
+    pub phase_target: AtomicU32,
+    /// the height at which the chain went Live: blocks up to it are history (their scripts are not run, the proof of
+    /// work is trusted, as with assume-valid); every block above it is checked in full
+    pub live_at: AtomicU32,
+    pub stop: AtomicBool,
+    wake: (Mutex<()>, Condvar),
+}
+
+impl Progress {
+    /// The stage now: Init until the core says Live; Live becomes Synchron while the module's index has caught up
+    /// with every block on disk and the blocks with every header.
+    pub fn stage(&self) -> Stage {
+        if !self.live.load(Ordering::SeqCst) {
+            return Stage::Init;
+        }
+        let (h, s, i) = (self.htip.load(Ordering::SeqCst), self.stored.load(Ordering::SeqCst), self.indexed.load(Ordering::SeqCst));
+        if s >= h && i >= s {
+            Stage::Synchron
+        } else {
+            Stage::Live
+        }
+    }
+
+    pub fn wake(&self) {
+        let _g = self.wake.0.lock().unwrap();
+        self.wake.1.notify_all();
+    }
+
+    fn wait(&self, d: Duration) {
+        let g = self.wake.0.lock().unwrap();
+        let _ = self.wake.1.wait_timeout(g, d).unwrap();
+    }
+}
+
+/// What the core offers a module for one chain.
+#[derive(Clone)]
+pub struct ChainView {
+    pub chain: String,
+    pub params: &'static ChainParams,
+    pub dir: PathBuf,
+    pub store: Arc<ChainStore>,
+    pub progress: Arc<Progress>,
+    pub mem: Arc<Pool>,
+    /// the chain's unconfirmed transactions (the core relays them; the module confirms them away and reads them)
+    pub mempool: Arc<Mutex<crate::mempool::Mempool>>,
+}
+
+impl ChainView {
+    pub fn stopping(&self) -> bool {
+        self.progress.stop.load(Ordering::Relaxed)
+    }
+    pub fn htip(&self) -> u32 {
+        self.progress.htip.load(Ordering::SeqCst)
+    }
+    /// The highest height whose raw block is on disk, in order from the start.
+    pub fn stored(&self) -> u32 {
+        self.progress.stored.load(Ordering::SeqCst)
+    }
+    pub fn stage(&self) -> Stage {
+        self.progress.stage()
+    }
+    /// The module may index only from stage Live on (Live or Synchron); in Init it waits and holds no memory.
+    pub fn is_live(&self) -> bool {
+        self.progress.stage() != Stage::Init
+    }
+    /// The height at which the chain went Live: blocks up to it are history, blocks above it are checked in full.
+    pub fn live_at(&self) -> u32 {
+        self.progress.live_at.load(Ordering::SeqCst)
+    }
+    /// A raw block of the best chain, up to `stored` only (what lies above in the files is not on the best chain).
+    pub fn block(&self, height: u32) -> Option<Vec<u8>> {
+        if height > self.stored() {
+            return None;
+        }
+        self.store.block(height)
+    }
+    /// A block id of the best chain, up to the best header only: after a reorg to a shorter branch with more work, the
+    /// file still holds old headers above the tip, and a module must not take them for the chain.
+    pub fn id_at(&self, height: u32) -> Option<Hash256> {
+        if height > self.htip() {
+            return None;
+        }
+        self.store.id_at(height)
+    }
+    pub fn header(&self, height: u32) -> Option<Header> {
+        if height > self.htip() {
+            return None;
+        }
+        self.store.header(height).map(|x| x.1)
+    }
+    pub fn set_indexed(&self, height: u32) {
+        self.progress.indexed.store(height, Ordering::SeqCst);
+    }
+    /// Sleep until the core has stored more blocks, the chain is stopped, or `d` has passed.
+    pub fn wait_for_blocks(&self, d: Duration) {
+        self.progress.wait(d);
+    }
+    /// The module has work (or has not): the pool counts the chain for its floor only while someone has.
+    pub fn set_busy(&self, busy: bool) {
+        self.mem.set_active(&self.chain, "module", busy);
+    }
+}

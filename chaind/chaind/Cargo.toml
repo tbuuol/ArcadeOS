@@ -1,0 +1,13 @@
+[package]
+name = "chaind"
+version = "0.2.0"
+edition = "2021"
+description = "chaind: the one process. Wires the core to the chain modules compiled in (the only place that lists them)."
+license = "MIT"
+publish = false
+
+[dependencies]
+chaind-core = { path = "../core" }
+chaind-ltc = { path = "../chains/ltc" }
+signal-hook = "0.3"
+serde_json = "1"

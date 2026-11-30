@@ -210,6 +210,8 @@ pub struct Peer {
     pub version: PeerVersion,
     protocol_version: i32,
     pub format: Format,
+    /// addresses the peer told on the way (addr messages read while waiting for something else): collected, not lost
+    addrs_seen: Vec<(SocketAddr, u32)>,
 }
 
 impl Peer {
@@ -245,7 +247,7 @@ impl Peer {
         }
         let version = version.unwrap();
         let protocol_version = version.version.min(params.protocol_version);
-        Ok(Peer { stream, magic, addr: sa, version, protocol_version, format: params.format })
+        Ok(Peer { stream, magic, addr: sa, version, protocol_version, format: params.format, addrs_seen: Vec::new() })
     }
 
     pub fn send(&mut self, command: &str, payload: &[u8]) -> Result<()> {
@@ -263,6 +265,9 @@ impl Peer {
             if std::env::var_os("ARCADE_P2P_DEBUG").is_some() {
                 eprintln!("<- {} ({} bytes) {}", m.command, m.payload.len(),
                     if m.command == "reject" { String::from_utf8_lossy(&m.payload).into_owned() } else { String::new() });
+            }
+            if m.command == "addr" && self.addrs_seen.len() < 1000 {
+                self.addrs_seen.extend(parse_addr(&m.payload));
             }
             if m.command == "ping" {
                 self.send("pong", &m.payload)?;
@@ -287,6 +292,18 @@ impl Peer {
         }
     }
 
+    /// Ask for headers without waiting for them (a node pipelines: the next request goes out while it works on the last
+    /// answer); `recv_headers` reads the answer.
+    pub fn send_getheaders(&mut self, locator: &[Hash256]) -> Result<()> {
+        self.send("getheaders", &getheaders_payload(self.protocol_version, locator, Hash256::ZERO))
+    }
+
+    /// The answer to a getheaders sent before.
+    pub fn recv_headers(&mut self) -> Result<Vec<HeaderEntry>> {
+        let m = self.recv_cmd("headers")?;
+        parse_headers(&m.payload, &self.format)
+    }
+
     pub fn get_headers(&mut self, locator: &[Hash256]) -> Result<Vec<HeaderEntry>> {
         self.send("getheaders", &getheaders_payload(self.protocol_version, locator, Hash256::ZERO))?;
         let m = self.recv_cmd("headers")?;
@@ -295,14 +312,22 @@ impl Peer {
 
     /// Request blocks; returns raw block bytes in the order received.
     pub fn get_blocks(&mut self, hashes: &[Hash256]) -> Result<Vec<Vec<u8>>> {
-        self.send("getdata", &getdata_payload(self.format.block_inv(), hashes))?;
         let mut out = Vec::with_capacity(hashes.len());
+        self.get_blocks_into(hashes, &mut out)?;
+        Ok(out)
+    }
+
+    /// As `get_blocks`, but every block that arrives goes into `out` at once: when the connection breaks half-way (a peer
+    /// evicting us), what came before is not lost and only the rest has to be asked for again.
+    pub fn get_blocks_into(&mut self, hashes: &[Hash256], out: &mut Vec<Vec<u8>>) -> Result<()> {
+        self.send("getdata", &getdata_payload(self.format.block_inv(), hashes))?;
+        let want = out.len() + hashes.len();
         // A whole-request limit: a peer that keeps talking (pings, inv, addr) but never sends
         // the blocks would otherwise keep this waiting forever (the read timeout never fires).
         let deadline = std::time::Instant::now() + Duration::from_secs(60 + 2 * hashes.len() as u64);
-        while out.len() < hashes.len() {
+        while out.len() < want {
             if std::time::Instant::now() > deadline {
-                return Err(P2pError::Protocol(format!("peer sent {} of {} blocks in time", out.len(), hashes.len())));
+                return Err(P2pError::Protocol(format!("peer sent {} of {} blocks in time", out.len() + hashes.len() - want, hashes.len())));
             }
             let m = self.recv()?;
             match m.command.as_str() {
@@ -311,8 +336,19 @@ impl Peer {
                 _ => {}
             }
         }
-        Ok(out)
+        Ok(())
     }
+    /// Ask for the nodes the peer knows, without waiting: Core answers once per connection and on its own schedule (addr
+    /// is sent in batches, on average every 30 s); whatever comes is collected by recv, see `take_addrs`.
+    pub fn ask_addrs(&mut self) -> Result<()> {
+        self.send("getaddr", &[])
+    }
+
+    /// The addresses the peer has told so far (and forget them here).
+    pub fn take_addrs(&mut self) -> Vec<(SocketAddr, u32)> {
+        std::mem::take(&mut self.addrs_seen)
+    }
+
 
     /// Ask the peer which other nodes it knows (getaddr) and collect the addresses it sends
     /// within `wait` (Core answers with up to 1,000, in one or more addr messages).
