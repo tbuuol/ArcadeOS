@@ -9,5 +9,6 @@ publish = false
 [dependencies]
 chaind-core = { path = "../core" }
 chaind-ltc = { path = "../chains/ltc" }
+chaind-kot = { path = "../chains/kot" }
 signal-hook = "0.3"
 serde_json = "1"

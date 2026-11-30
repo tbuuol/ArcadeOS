@@ -56,6 +56,48 @@ impl ChainStore {
         &self.dir
     }
 
+    /// Take over the raw blocks of a directory of chaind's first generation (same files: headers.dat, blocks.dat,
+    /// blkpos.dat), so a chain need not be downloaded again (Kotia, plan stage B, 2026-11-30). `from` is only read; `to`
+    /// must hold no headers yet. The state written is the highest height up to which every header links to the one
+    /// below and every block is there, starting at `genesis`; stage Init (not Live): the core goes on from there, and
+    /// the module indexes everything when the chain is Live. Returns that height.
+    pub fn adopt(from: &Path, to: &Path, genesis: &Hash256) -> Result<u32, String> {
+        std::fs::create_dir_all(to).map_err(|e| format!("{}: {e}", to.display()))?;
+        if std::fs::metadata(to.join("headers.dat")).map(|m| m.len()).unwrap_or(0) > 0 {
+            return Err(format!("{} already holds headers: nothing taken over", to.display()));
+        }
+        for n in ["headers.dat", "blocks.dat", "blkpos.dat"] {
+            std::fs::copy(from.join(n), to.join(n)).map_err(|e| format!("{} -> {}: {e}", from.join(n).display(), to.join(n).display()))?;
+        }
+        let st = ChainStore::open(to)?;
+        match st.header(0) {
+            Some((id, _)) if id == *genesis => {}
+            _ => return Err("block 0 is not this chain's genesis: nothing taken over".into()),
+        }
+        let n = (std::fs::metadata(to.join("headers.dat")).map_err(|e| e.to_string())?.len() / HREC) as u32;
+        let mut top = 0;
+        let mut below = *genesis;
+        for h in 1..n {
+            let Some((id, hd)) = st.header(h) else { break };
+            if hd.prev != below || st.block_len(h) == 0 {
+                break;
+            }
+            below = id;
+            top = h;
+        }
+        st.write_state(top, top, false, 0)?;
+        Ok(top)
+    }
+
+    /// The stored length of block `height` (0: not stored), without reading it.
+    pub fn block_len(&self, height: u32) -> u32 {
+        let mut p = [0u8; 12];
+        if self.blkpos.read_exact_at(&mut p, height as u64 * 12).is_err() {
+            return 0;
+        }
+        u32::from_le_bytes(p[8..].try_into().unwrap())
+    }
+
     // ---- headers.dat ----
     pub fn put_header(&self, height: u32, id: &Hash256, h: &Header) -> Result<(), String> {
         let mut rec = [0u8; HREC as usize];
