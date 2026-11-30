@@ -129,7 +129,23 @@ pub fn coinbase(height: u32, time: u32) -> Vec<u8> {
     o
 }
 
-fn coinstake(txid: &Hash256, vout: u32, script_sig: &[u8], out_script: &[u8], out_value: u64, time: u32) -> Vec<u8> {
+/// Kotia Core's split (wallet.cpp CreateCoinStake, GetStakeSplitThreshold = 2 x 500 KOT): when what comes back (the
+/// coin + the reward) is 1,000 KOT or more, it goes back in two outputs to the same script, the first half rounded down
+/// to a CENT, the second the rest, so a big coin does not stake as one forever. User 2026-11-30: split as Kotia Core.
+pub const STAKE_SPLIT_THRESHOLD: u64 = 1000 * 100_000_000;
+const CENT: u64 = 1_000_000;
+
+/// The values a coinstake pays back (after its empty first output) for `credit` = coin + reward.
+pub fn stake_outputs(credit: u64) -> Vec<u64> {
+    if credit >= STAKE_SPLIT_THRESHOLD {
+        let first = credit / 2 / CENT * CENT;
+        vec![first, credit - first]
+    } else {
+        vec![credit]
+    }
+}
+
+fn coinstake(txid: &Hash256, vout: u32, script_sig: &[u8], out_script: &[u8], out_values: &[u64], time: u32) -> Vec<u8> {
     let mut o = Vec::new();
     o.extend(1i32.to_le_bytes());
     o.extend(time.to_le_bytes());
@@ -138,11 +154,13 @@ fn coinstake(txid: &Hash256, vout: u32, script_sig: &[u8], out_script: &[u8], ou
     o.extend(vout.to_le_bytes());
     push(&mut o, script_sig);
     o.extend(u32::MAX.to_le_bytes());
-    o.push(2);
+    o.push(1 + out_values.len() as u8);
     o.extend(0u64.to_le_bytes());
     o.push(0);
-    o.extend(out_value.to_le_bytes());
-    push(&mut o, out_script);
+    for v in out_values {
+        o.extend(v.to_le_bytes());
+        push(&mut o, out_script);
+    }
     o.extend(0u32.to_le_bytes());
     o
 }
@@ -161,13 +179,13 @@ pub fn build(p: &ChainParams, version: i32, prev: Hash256, height: u32, time: u3
         return Err("the key does not belong to the coin".into());
     }
     let out_script = p2pk(&pubkey);
-    let out_value = value + STAKE_SUBSIDY;
+    let out_values = stake_outputs(value + STAKE_SUBSIDY);
     let cb = coinbase(height, time);
-    let blank = coinstake(txid, vout, &[], &out_script, out_value, time);
+    let blank = coinstake(txid, vout, &[], &out_script, &out_values, time);
     let mut script_sig = Vec::new();
     if let Some((sk, pk)) = key {
         // legacy signature hash (the tx time is part of the tx): the spent script in the input, SIGHASH_ALL
-        let mut pre = coinstake(txid, vout, coin_script, &out_script, out_value, time);
+        let mut pre = coinstake(txid, vout, coin_script, &out_script, &out_values, time);
         pre.extend(1u32.to_le_bytes());
         let d = sha256d(&pre);
         let sig: Signature = sk.sign_prehash(&d.0).map_err(|e| e.to_string())?;
@@ -181,7 +199,7 @@ pub fn build(p: &ChainParams, version: i32, prev: Hash256, height: u32, time: u3
             script_sig.extend_from_slice(pk);
         }
     }
-    let cs = coinstake(txid, vout, &script_sig, &out_script, out_value, time);
+    let cs = coinstake(txid, vout, &script_sig, &out_script, &out_values, time);
     let header = Header { version, prev, merkle_root: merkle_root(&[sha256d(&cb), sha256d(&cs)]), time, bits, nonce: 0 };
     let mut raw = header.encode().to_vec();
     raw.push(2);
@@ -203,10 +221,12 @@ pub fn build(p: &ChainParams, version: i32, prev: Hash256, height: u32, time: u3
 pub fn blank_script_sig(cs: &arcade_chain::Tx) -> Option<Vec<u8>> {
     let i = cs.inputs.first()?;
     let outs: Vec<(u64, Vec<u8>)> = cs.outputs.iter().map(|o| (o.value, o.script_pubkey.clone())).collect();
-    if outs.len() != 2 || cs.inputs.len() != 1 {
-        return Some(Vec::new()); // a shape we do not build (split, several inputs): never equal
+    // what we build: one input, the empty output and one or two (split) outputs to one script
+    if !(2..=3).contains(&outs.len()) || cs.inputs.len() != 1 || outs[1..].iter().any(|o| o.1 != outs[1].1) {
+        return Some(Vec::new()); // a shape we do not build (several inputs, other scripts): never equal
     }
-    let mut o = coinstake(&i.prevout.txid, i.prevout.vout, &[], &outs[1].1, outs[1].0, cs.time.unwrap_or(0));
+    let values: Vec<u64> = outs[1..].iter().map(|o| o.0).collect();
+    let mut o = coinstake(&i.prevout.txid, i.prevout.vout, &[], &outs[1].1, &values, cs.time.unwrap_or(0));
     // keep the real first output and lock time in view too
     if outs[0].0 != 0 || !outs[0].1.is_empty() || cs.lock_time != 0 || cs.version != 1 || i.sequence != u32::MAX {
         o.push(0xff);
@@ -216,7 +236,8 @@ pub fn blank_script_sig(cs: &arcade_chain::Tx) -> Option<Vec<u8>> {
 
 /// Everything a node will check of our staked block, checked here before it leaves: it parses as a staked block of
 /// two transactions on `prev` at `time` with `bits`; the coinstake spends exactly the kernel coin, pays coin + 20 KOT
-/// (no more, no less) to the P2PK of the coin's own key and nothing else; its script verifies with Kotia's flags; the
+/// (no more, no less; split in two from 1,000 KOT as Kotia Core) to the P2PK of the coin's own key and nothing else; its
+/// script verifies with Kotia's flags; the
 /// kernel hits; the block signature verifies with the key in the coinstake.
 #[allow(clippy::too_many_arguments)]
 pub fn verify(p: &'static ChainParams, raw: &[u8], prev: Hash256, height: u32, time: u32, bits: u32, modifier: Option<&Hash256>,
@@ -239,9 +260,12 @@ pub fn verify(p: &'static ChainParams, raw: &[u8], prev: Hash256, height: u32, t
     if cs.inputs.len() != 1 || cs.inputs[0].prevout.txid != *txid || cs.inputs[0].prevout.vout != vout || cs.time != Some(time) {
         return Err("coinstake does not spend exactly the kernel coin".into());
     }
-    if cs.outputs.len() != 2 || cs.outputs[0].value != 0 || !cs.outputs[0].script_pubkey.is_empty()
-        || cs.outputs[1].value != value + STAKE_SUBSIDY || cs.outputs[1].script_pubkey != p2pk(pubkey) {
-        return Err("coinstake does not pay coin + 20 KOT back to the coin's own key".into());
+    // the empty output, then coin + 20 KOT to the P2PK of the coin's key: in one output, or split as Kotia Core splits
+    let want = stake_outputs(value + STAKE_SUBSIDY);
+    let back: Vec<u64> = cs.outputs.iter().skip(1).map(|o| o.value).collect();
+    if cs.outputs.first().is_none_or(|o| o.value != 0 || !o.script_pubkey.is_empty()) || back != want
+        || cs.outputs.iter().skip(1).any(|o| o.script_pubkey != p2pk(pubkey)) {
+        return Err("coinstake does not pay coin + 20 KOT back to the coin's own key (split as Kotia Core from 1,000 KOT)".into());
     }
     if coin_script != p2pk(pubkey).as_slice() && coin_script != p2pkh(pubkey).as_slice() {
         return Err("the coin is not this key's".into());
@@ -268,14 +292,15 @@ pub fn self_test(p: &'static ChainParams) -> Result<(), String> {
     let pk = sk.verifying_key().to_encoded_point(true).as_bytes().to_vec();
     let other = SigningKey::from_slice(&sha256d(&b).0).map_err(|e| e.to_string())?.verifying_key().to_encoded_point(true).as_bytes().to_vec();
     let time = 1_800_000_000 & !STAKE_TIMESTAMP_MASK;
-    for script in [p2pk(&pk), p2pkh(&pk)] {
+    // a small coin (one output back) and a big one (987.67 KOT: coin + 20 KOT is over 1,000, split in two)
+    for (script, v) in [p2pk(&pk), p2pkh(&pk)].into_iter().flat_map(|s| [(s.clone(), 123_456_789u64), (s, 98_767_000_000)]) {
         let txid = sha256d(&script);
-        let built = build(p, 0x2000_0000, Hash256::ZERO, 2_000_000, time, 0x1d00ffff, &txid, 3, 123_456_789, &script, Some((&sk, &pk)))?;
-        verify(p, &built.raw, Hash256::ZERO, 2_000_000, time, 0x1d00ffff, None, &txid, 3, 123_456_789, &script, 0, &pk)?;
-        if verify(p, &built.raw, Hash256::ZERO, 2_000_000, time, 0x1d00ffff, None, &txid, 3, 123_456_788, &script, 0, &pk).is_ok() {
+        let built = build(p, 0x2000_0000, Hash256::ZERO, 2_000_000, time, 0x1d00ffff, &txid, 3, v, &script, Some((&sk, &pk)))?;
+        verify(p, &built.raw, Hash256::ZERO, 2_000_000, time, 0x1d00ffff, None, &txid, 3, v, &script, 0, &pk)?;
+        if verify(p, &built.raw, Hash256::ZERO, 2_000_000, time, 0x1d00ffff, None, &txid, 3, v - 1, &script, 0, &pk).is_ok() {
             return Err("check before sending passed a block paying 1 satoshi too much".into());
         }
-        if verify(p, &built.raw, Hash256::ZERO, 2_000_000, time, 0x1d00ffff, None, &txid, 3, 123_456_789, &script, 0, &other).is_ok() {
+        if verify(p, &built.raw, Hash256::ZERO, 2_000_000, time, 0x1d00ffff, None, &txid, 3, v, &script, 0, &other).is_ok() {
             return Err("check before sending passed a block for another key".into());
         }
     }
@@ -578,6 +603,15 @@ mod tests {
     #[test]
     fn self_test_passes() {
         self_test(&KOTIA_MAIN).unwrap();
+    }
+
+    #[test]
+    fn split_as_kotia_core_did_in_real_blocks() {
+        // blocks 1,550,163 and 1,550,371: coin + 20 KOT back in two outputs
+        assert_eq!(stake_outputs(98_767_000_000 + STAKE_SUBSIDY), vec![50_383_000_000, 50_384_000_000]);
+        assert_eq!(stake_outputs(99_636_000_000 + STAKE_SUBSIDY), vec![50_818_000_000, 50_818_000_000]);
+        assert_eq!(stake_outputs(STAKE_SPLIT_THRESHOLD - 1), vec![STAKE_SPLIT_THRESHOLD - 1]);
+        assert_eq!(stake_outputs(STAKE_SPLIT_THRESHOLD).len(), 2);
     }
 
     #[test]

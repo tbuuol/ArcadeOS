@@ -7,8 +7,9 @@
 //! the modifier and bits our index gives for the block before, and the block our staker builds for that coin and
 //! slot, unsigned, must be the real one apart from the signatures (coinbase byte for byte, header fields, coinstake
 //! with its scriptSig taken out). No key is used: only coins paying to a P2PK script (whose key the script shows)
-//! can be built unsigned; the others are counted, and so are stakes Kotia Core's wallet split in two outputs (a coin over
-//! 1,000 KOT): our staker, as chaind-old's, always pays coin + 20 KOT back in ONE output.
+//! can be built unsigned; the others are counted. Stakes of 1,000 KOT and more are split in two outputs, as Kotia Core's
+//! wallet does (since 2026-11-30 ours too); a real block whose staker did not split such a stake (older software,
+//! chaind-old) is counted apart: valid, but not the form ours builds.
 
 use arcade_chain::Block;
 use chaind_core::store::ChainStore;
@@ -23,7 +24,7 @@ fn our_staker_builds_the_real_stake_blocks() {
     let store = ChainStore::open(&PathBuf::from(new)).unwrap();
     let idx = chaind_kot::Index::open(&PathBuf::from(idx_dir)).unwrap();
     let tip = idx.indexed();
-    let (mut staked, mut kernel_ok, mut same, mut p2pkh, mut differ, mut split) = (0, 0, 0, 0, 0, 0);
+    let (mut staked, mut kernel_ok, mut same, mut p2pkh, mut differ, mut unsplit) = (0, 0, 0, 0, 0, 0);
     for h in tip - 299..=tip {
         let raw = store.block(h).unwrap();
         let b = Block::parse_with(&raw, &p.format).unwrap();
@@ -45,10 +46,10 @@ fn our_staker_builds_the_real_stake_blocks() {
                     && (bl.header.version, bl.header.prev, bl.header.time, bl.header.bits) == (b.header.version, b.header.prev, b.header.time, b.header.bits)
                 {
                     same += 1;
-                } else if b.txs[1].outputs.len() == 3 && b.txs[1].inputs.len() == 1 {
-                    // Kotia Core's wallet splits a stake over 1,000 KOT in two outputs; ours (as chaind-old's) never splits:
-                    // both are valid, this one is simply not the form we build
-                    split += 1;
+                } else if b.txs[1].outputs.len() == 2 && value + arcade_chain::kotia_pos::STAKE_SUBSIDY >= chaind_kot::stake::STAKE_SPLIT_THRESHOLD {
+                    // 1,000 KOT or more back in ONE output: its staker does not split (older software, chaind-old); valid,
+                    // but not what ours builds since 2026-11-30
+                    unsplit += 1;
                 } else {
                     differ += 1;
                     let cs = &b.txs[1];
@@ -58,7 +59,7 @@ fn our_staker_builds_the_real_stake_blocks() {
             Err(_) => p2pkh += 1,
         }
     }
-    eprintln!("blocks {}..={tip}: {staked} staked, kernel hits {kernel_ok}, rebuilt the same {same}, differ {differ}, split by Kotia Core (a form we do not build) {split}, P2PKH coins (need a key) {p2pkh}", tip - 299);
+    eprintln!("blocks {}..={tip}: {staked} staked, kernel hits {kernel_ok}, rebuilt the same {same}, differ {differ}, not split by their staker (over 1,000 KOT in one output) {unsplit}, P2PKH coins (need a key) {p2pkh}", tip - 299);
     assert!(staked > 0);
     assert_eq!(kernel_ok, staked, "every kernel must hit");
     assert_eq!(differ, 0);
