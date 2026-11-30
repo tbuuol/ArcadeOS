@@ -39,7 +39,12 @@ struct Inner {
     /// REVIVE, so a small network whose nodes were all down is found again when they are back (Kotia, 2026-11-30)
     fixed: Vec<String>,
     revived: Option<Instant>,
+    /// block requests in a row a peer answered with nothing at all (it closed the connection or let the request run
+    /// out): it rests longer each time (pause, 2x, 4x .. EMPTY_MAX); one block that comes clears it
+    empty: HashMap<String, u32>,
 }
+/// the longest rest of a peer that keeps answering block requests with nothing
+pub const EMPTY_MAX: Duration = Duration::from_secs(600);
 /// how often fixed peers that left the book are taken in again
 pub const REVIVE: Duration = Duration::from_secs(600);
 
@@ -71,6 +76,10 @@ pub struct Lease {
     up: std::cell::Cell<bool>,
     /// the peer sent something wrong (bad headers, refused data): it rests whatever happened before
     bad: bool,
+    /// a block request on this connection got nothing at all (see Inner.empty)
+    empty: bool,
+    /// this connection gave at least one block: a run of empty answers is over
+    delivered: bool,
 }
 
 impl Lease {
@@ -93,6 +102,18 @@ impl Lease {
         self.failed = true;
         self.bad = true;
     }
+    /// A block request got nothing at all, also when the peer only closed the connection: a node over its upload limit
+    /// for old blocks (Core -maxuploadtarget) does that to every request (Litecoin main 46.246.92.40, 2026-11-30: 72 times
+    /// in 25 min, taken again at once each time). It rests, longer with each such answer in a row (unless this connection
+    /// gave blocks before: then it is an ordinary drop).
+    pub fn empty(&mut self) {
+        self.failed = true;
+        self.empty = true;
+    }
+    /// The peer gave at least one block on this connection.
+    pub fn delivered(&mut self) {
+        self.delivered = true;
+    }
 }
 
 impl Drop for Lease {
@@ -102,7 +123,9 @@ impl Drop for Lease {
         if let Some(n) = g.conns.get_mut(&self.addr) {
             *n = n.saturating_sub(1);
         }
-        if self.up.get() {
+        if self.up.get() && g.dead.contains(&self.addr) {
+            // forgotten while this connection was up (no MWEB): it stays out of the good peers and their file
+        } else if self.up.get() {
             let was_kept = g.kept.remove(&self.addr);
             if g.good.insert(self.addr.clone()) && !was_kept {
                 // a new good peer: kept over a restart
@@ -122,10 +145,19 @@ impl Drop for Lease {
                 g.dead.insert(a);
             }
         }
+        if self.delivered {
+            g.empty.remove(&self.addr);
+        }
         if self.failed {
             g.drops += 1;
-            // a peer that never answered, or sent something wrong, rests; one that dropped a working connection does not
-            if self.bad || !self.up.get() {
+            // a peer that never answered, or sent something wrong, rests; one that dropped a working connection does not,
+            // unless it gave nothing at all: then pause, 2x, 4x .. EMPTY_MAX with every such answer in a row
+            if self.empty && !self.delivered {
+                let n = g.empty.entry(self.addr.clone()).or_insert(0);
+                *n += 1;
+                let rest = (self.book.pause * (1u32 << (*n - 1).min(16))).min(EMPTY_MAX.max(self.book.pause));
+                g.paused.insert(self.addr.clone(), Instant::now() + rest);
+            } else if self.bad || !self.up.get() {
                 g.paused.insert(self.addr.clone(), Instant::now() + self.book.pause);
             }
         }
@@ -153,7 +185,7 @@ impl PeerBook {
 
     fn lease(self: &Arc<Self>, g: &mut Inner, a: String) -> Lease {
         *g.conns.entry(a.clone()).or_insert(0) += 1;
-        Lease { book: self.clone(), addr: a, failed: false, up: std::cell::Cell::new(false), bad: false }
+        Lease { book: self.clone(), addr: a, failed: false, up: std::cell::Cell::new(false), bad: false, empty: false, delivered: false }
     }
 
     /// Fixed peers that left the book as dead come back, every REVIVE (with a clean slate: no misses, not dead).
@@ -244,6 +276,7 @@ impl PeerBook {
         g.addrs.retain(|x| x != a);
         g.misses.remove(a);
         g.kept.remove(a);
+        g.empty.remove(a);
         g.dead.insert(a.to_string());
         if g.good.remove(a) {
             let list: Vec<String> = g.good.iter().cloned().collect();
@@ -469,5 +502,60 @@ mod tests {
         assert!(book.addrs().contains(&"fix:1".to_string()));
         assert!(!book.addrs().contains(&"learned:1".to_string()));
         assert_eq!(book.add(vec!["learned:1".to_string()]), 0);
+    }
+
+    #[test]
+    fn a_peer_that_gives_nothing_rests_longer_each_time() {
+        // 46.246.92.40 on Litecoin main (2026-11-30): connection up, request, closed at once with no block
+        let b = book(1, 1);
+        let empty = |b: &Arc<PeerBook>| {
+            let mut l = b.take(0).unwrap();
+            l.connected();
+            l.empty();
+        };
+        empty(&b);
+        assert!(b.take(0).is_none()); // rests (pause 200 ms) although the connection was up
+        std::thread::sleep(Duration::from_millis(250));
+        empty(&b); // second in a row: 400 ms
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(b.take(0).is_none());
+        std::thread::sleep(Duration::from_millis(200));
+        let mut l = b.take(0).unwrap();
+        l.connected();
+        l.delivered(); // one block came: the run is over
+        l.empty(); // and a later drop on this connection is an ordinary one
+        drop(l);
+        assert!(b.take(0).is_some());
+        assert!(b.inner.lock().unwrap().empty.is_empty());
+    }
+
+    #[test]
+    fn the_rest_for_empty_answers_has_a_ceiling() {
+        let b = PeerBook::new(vec!["a:1".to_string()], 1, 10, Duration::from_secs(10));
+        b.inner.lock().unwrap().empty.insert("a:1".to_string(), 40);
+        let mut l = b.take(0).unwrap();
+        l.connected();
+        l.empty();
+        drop(l);
+        let until = *b.inner.lock().unwrap().paused.get("a:1").unwrap();
+        assert!(until <= Instant::now() + EMPTY_MAX);
+        assert!(until > Instant::now() + EMPTY_MAX - Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_peer_forgotten_while_connected_does_not_come_back_as_good() {
+        let dir = std::env::temp_dir().join(format!("peers-forget-up-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("peers.good");
+        let b = PeerBook::new(vec!["a:1".to_string(), "b:1".to_string()], 1, 10, Duration::from_millis(200));
+        b.remember_in(&f);
+        let l = b.take_addr("a:1").unwrap();
+        l.connected();
+        b.forget("a:1"); // no MWEB: found out on this very connection
+        drop(l);
+        assert!(!b.inner.lock().unwrap().good.contains("a:1"));
+        assert!(!std::fs::read_to_string(&f).unwrap_or_default().contains("a:1"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

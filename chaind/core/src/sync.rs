@@ -16,16 +16,8 @@ use crate::slot::InitSlot;
 /// Litecoin's service bit for a node that serves blocks and transactions with their MWEB data (protocol.h NODE_MWEB)
 const NODE_MWEB: u64 = 1 << 24;
 
-/// The peer let a request run out: a read timeout (no byte for the read timeout) or the request's deadline
-fn timed_out(e: &P2pError) -> bool {
-    match e {
-        P2pError::Io(io) => matches!(io.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut),
-        P2pError::Protocol(m) => m.ends_with("in time"),
-        _ => false,
-    }
-}
 use crate::store::ChainStore;
-use arcade_chain::p2p::{HeaderEntry, P2pError, Peer};
+use arcade_chain::p2p::{HeaderEntry, Peer};
 use arcade_chain::params::{check_auxpow_rules, check_context, rule_version, too_easy, ChainParams, PowCheck, MEDIAN_TIME_SPAN};
 use arcade_chain::pow::{meets_target, pow_hash, target_from_bits, try_pow_hash, PowAlgo, U256};
 use arcade_chain::{Block, Hash256, Header};
@@ -788,6 +780,9 @@ impl Chain {
                 });
             }
             let missed: Vec<(u32, Hash256)> = task.iter().zip(&have).filter(|(_, g)| !**g).map(|(t, _)| *t).collect();
+            if missed.len() < task.len() {
+                lease.delivered();
+            }
             match got {
                 Ok(()) => {
                     *used = Instant::now();
@@ -800,10 +795,10 @@ impl Chain {
                 }
                 Err(e) => {
                     self.log(&format!("blocks from {}: {e} ({} of {} came)", p.addr, task.len() - missed.len(), task.len()));
-                    // not one block and the peer let the request run out (read timeout or deadline, not a drop): it rests
-                    // (else it is taken again at once and holds the next request too, Lauf ltcmain 2026-11-30); a peer that
-                    // dropped us (Core eviction, Testnet) does not
-                    if missed.len() == task.len() && timed_out(&e) { lease.bad(); } else { lease.failed(); }
+                    // not one block, whether the peer let the request run out or closed at once (over its upload limit):
+                    // it rests, longer each time in a row (else it is taken again at once and holds the next request too,
+                    // Lauf ltcmain 2026-11-30); a peer that dropped us half-way (Core eviction, Testnet) does not
+                    if missed.len() == task.len() { lease.empty(); } else { lease.failed(); }
                     self.requeue(missed);
                     peer = None;
                     start += 1;
