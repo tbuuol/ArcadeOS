@@ -519,23 +519,61 @@ pub fn tips_loop() {
     }
 }
 
-/// Fuer die Admin-Oberflaeche
+/// Anzeigename einer angebotenen Chain, deren Regeln wir nicht haben (sonst der Schluessel, wie er im Angebot steht)
+fn offered_name(net: &str) -> String {
+    match net {
+        "arc" => "ARCADE",
+        "arctest" => "ARCADE Testnet",
+        "btc" => "Bitcoin",
+        "dgbtest" => "DigiByte Testnet",
+        "shic" => "Shibacoin",
+        "jkc" => "Junkcoin",
+        _ => net,
+    }
+    .to_string()
+}
+
+/// Fuer die Admin-Oberflaeche. Die Liste entsteht aus den Angeboten der verbundenen Arcades (Wunsch Nutzer 2026-11-30):
+/// eine Chain, deren Regeln wir haben (lendable), steht drin, wenn sie jemand anbietet oder wir sie leihen ("checkable":
+/// true, mit Schalter); eine angebotene Chain ohne Regeln hier steht nur zur Ansicht drin ("checkable": false, leihen geht
+/// nicht, weil wir ihre Bloecke nicht pruefen koennten). Bekannte zuerst in fester Reihenfolge, dann die anderen nach Name.
 pub fn status() -> Value {
-    let order: Vec<(&str, Vec<String>)> = lendable().iter().map(|l| (l.net, sharers(l.net))).collect();
-    let payees: Vec<Option<(String, String)>> = lendable().iter().map(|l| payee(l.net)).collect();
+    let known: Vec<(&Lendable, Vec<String>, Option<(String, String)>)> =
+        lendable().iter().map(|l| (l, sharers(l.net), payee(l.net))).collect();
+    let others: Vec<(String, Vec<String>)> = {
+        let g = st().lock().unwrap();
+        let nets: std::collections::BTreeSet<String> = g.offers.values().flat_map(|m| m.keys().cloned()).collect();
+        drop(g);
+        nets.into_iter().filter(|n| !lendable().iter().any(|l| l.net == n)).map(|n| {
+            let s = sharers(&n);
+            (n, s)
+        }).collect()
+    };
     let g = st().lock().unwrap();
-    let chains: Vec<Value> = lendable()
+    let list = |net: &str, peers: &[String]| -> Vec<Value> {
+        peers.iter().take(8).map(|p| json!({"peer": &p[..16.min(p.len())], "height": g.offers.get(p).and_then(|o| o.get(net)).map(|o| o["h"].clone()),
+            "rtt_ms": g.rtt.get(p), "failures": g.failures.get(p).copied().unwrap_or(0)})).collect()
+    };
+    let mut chains: Vec<Value> = known
         .iter()
-        .zip(order)
-        .zip(payees)
-        .map(|((l, (_, peers)), pay)| {
-            let list: Vec<Value> = peers.iter().take(8).map(|p| json!({"peer": &p[..16], "height": g.offers[p][l.net]["h"],
-                "rtt_ms": g.rtt.get(p), "failures": g.failures.get(p).copied().unwrap_or(0)})).collect();
-            json!({"net": l.net, "name": l.name, "borrow": g.borrow.get(l.net).copied().unwrap_or(false), "sharers": list,
-                   "mempool": g.pool.get(l.net).map_or(0, |p| p.txs.len()), "sharers_agree": g.tips.get(l.net),
-                   "sharer_paid_at": pay.map(|(p, a)| json!({"peer": &p[..16], "address": a}))})
+        .filter(|(l, peers, _)| !peers.is_empty() || g.borrow.get(l.net) == Some(&true))
+        .map(|(l, peers, pay)| {
+            json!({"net": l.net, "name": l.name, "checkable": true, "borrow": g.borrow.get(l.net).copied().unwrap_or(false),
+                   "sharers": list(l.net, peers), "mempool": g.pool.get(l.net).map_or(0, |p| p.txs.len()), "sharers_agree": g.tips.get(l.net),
+                   "sharer_paid_at": pay.as_ref().map(|(p, a)| json!({"peer": &p[..16.min(p.len())], "address": a}))})
         })
         .collect();
+    let mut rest: Vec<Value> = others
+        .iter()
+        .filter(|(_, peers)| !peers.is_empty())
+        .map(|(n, peers)| {
+            // ARCADE nennt im Angebot seinen Block 0 ("g"): eine lokale Test-Chain hat einen anderen
+            let genesis = peers.iter().find_map(|p| g.offers.get(p)?.get(n)?["g"].as_str().map(str::to_string));
+            json!({"net": n, "name": offered_name(n), "checkable": false, "borrow": false, "sharers": list(n, peers), "mempool": 0, "genesis": genesis})
+        })
+        .collect();
+    rest.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    chains.extend(rest);
     json!({"chains": chains, "asked": g.asked, "wrong_answers": g.refused, "pushed_unreadable": g.pushed_bad})
 }
 
