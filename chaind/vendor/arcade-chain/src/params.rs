@@ -627,6 +627,23 @@ pub const BITCOIN_BLOCK_RULES: BlockRules = BlockRules {
     enforced: false,
 };
 
+/// Bitcoin testnet4 (BIP94, Bitcoin Core 28 chainparams.cpp CTestNet4Params): BIP34, DERSIG, CHECKLOCKTIMEVERIFY, CSV,
+/// SegWit and Taproot all from block 1, so every block from 1 on is version 4 or more. Value rules as on mainnet
+/// (50 coins, halving every 210,000, maturity 100). Not checked here: BIP94's timewarp rule and its retarget from the
+/// period's first block (the core checks no 2016-block retarget on Bitcoin-family chains, only work and the 4x step).
+pub const BITCOIN_TEST4_BLOCK_RULES: BlockRules = BlockRules {
+    script_flags: |h| {
+        if h >= 1 {
+            SCRIPT_P2SH | SCRIPT_DERSIG | SCRIPT_CHECKLOCKTIMEVERIFY | SCRIPT_CHECKSEQUENCEVERIFY | SCRIPT_WITNESS | SCRIPT_NULLDUMMY | SCRIPT_TAPROOT
+        } else {
+            0
+        }
+    },
+    bip34_height: 1,
+    min_version: |h| if h >= 1 { 4 } else { 0 },
+    ..BITCOIN_BLOCK_RULES
+};
+
 /// Wojakcoin 1.21.3.0 (github.com/WojakCoinProj/wojakcore, Bitcoin Core 0.21): 100 WJK halving
 /// every 210,000, maturity 20, MAX_MONEY 21 million (per value; the supply is larger), a
 /// development fund in blocks 180,001 to 1,500,000. P2SH at every height and nothing else: no
@@ -1261,6 +1278,44 @@ pub static BITCOIN_MAIN: ChainParams = ChainParams {
     index_start: 970_000,
 };
 
+/// Bitcoin testnet4 (BIP94; Bitcoin Core 28 CTestNet4Params, 2026-12-01 for chaind's tBTC): sha256d, 2016-block
+/// retarget with the 20-minute minimum-difficulty rule, SegWit and Taproot from block 1. Genesis 3 May 2024 (header
+/// recomputed here: its double SHA-256 is the hash below). Not in [`ALL_CHAINS`]: the arcades' mesh does not know it
+/// yet; chaind's `btc` module names it itself.
+pub static BITCOIN_TEST4: ChainParams = ChainParams {
+    key: "btctest",
+    net: "btctest",
+    chain_no: 16,
+    name: "Bitcoin testnet4",
+    magic: [0x1c, 0x16, 0x3f, 0x28],
+    p2p_port: 48333,
+    genesis: "00000000da84f2bafbbc53dee25a72ae507ff4914b867c565be350b0da8bf043",
+    genesis_header: "0100000000000000000000000000000000000000000000000000000000000000000000004e7b2b9128fe0291db0693af2ae418b767e657cd407e80cb1434221eaea7a07a046f3566ffff001dbb0c7817",
+    format: Format::BITCOIN,
+    pow: PowRule::Single(PowAlgo::Sha256d),
+    max_easier: true,
+    pow_limit_bits: 0x1d00ffff,
+    min_difficulty_blocks: true,
+    digishield_from: None,
+    auxpow_chain_id: None,
+    auxpow_strict_chain_id: false,
+    auxpow_rules: None,
+    value_rules: Some(BITCOIN_VALUE_RULES),
+    block_rules: Some(BITCOIN_TEST4_BLOCK_RULES),
+    bech32_hrp: Some("tb"),
+    p2pkh_version: 111,
+    p2sh_version: 196,
+    wif_version: 239,
+    bip44_coin_type: 1,
+    protocol_version: 70016,
+    dns_seeds: &["seed.testnet4.bitcoin.sprovoost.nl", "seed.testnet4.wiz.biz"],
+    fixed_peers: &[],
+    checkpoints: &[],
+    coinbase_maturity: 100,
+    coinbase_script_max: 100,
+    index_start: 0,
+};
+
 /// Wojakcoin: a Bitcoin Core 0.21 fork with sha256d, 120 s blocks, no AuxPoW and no active
 /// SegWit. Difficulty: 3-block retarget below 1,000, then a 24-block averaging window
 /// (pow.cpp GetNextWorkRequiredV2) that can ease far more than 4x per block, so the easier-than-
@@ -1727,11 +1782,21 @@ mod tests {
 
     #[test]
     fn genesis_headers_hash_to_genesis() {
-        for p in ALL_CHAINS {
+        for p in ALL_CHAINS.iter().chain([&&BITCOIN_TEST4]) {
             if let Some(g) = p.genesis_header() {
                 assert_eq!(p.block_id(&g), p.genesis_hash(), "{}", p.name);
             }
         }
+    }
+
+    #[test]
+    fn bitcoin_testnet4_is_its_own_chain() {
+        // number, key and magic not used by any other chain; rules from block 1
+        assert!(ALL_CHAINS.iter().all(|p| p.chain_no != BITCOIN_TEST4.chain_no && p.key != BITCOIN_TEST4.key && p.magic != BITCOIN_TEST4.magic));
+        let br = BITCOIN_TEST4.block_rules.unwrap();
+        assert_eq!((br.script_flags)(0), 0);
+        assert_eq!((br.script_flags)(1) & (SCRIPT_WITNESS | SCRIPT_TAPROOT), SCRIPT_WITNESS | SCRIPT_TAPROOT);
+        assert_eq!((br.min_version)(1), 4);
     }
 
     #[test]

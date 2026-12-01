@@ -14,7 +14,8 @@
 //! - live:  as check, and a hit that passes every check is sent to the peers (the core's BlockOut). At most one block
 //!          per height. While the file `stake_off=` (default <chain dir>/stake-off) exists nothing is sent.
 //!
-//! A block is only ever built on a synced tip (stage Synchron, the index at the stored tip), pays exactly coin + 20 KOT
+//! A block is only ever sent on a synced tip (stage Synchron, the index at the stored tip) that a peer has confirmed
+//! lately (nothing newer, within FRESH, 42 s; else a hit is built and checked, but not sent). It pays exactly coin + 20 KOT
 //! back to the coin's own key, and must pass `verify` (shape, script, kernel, signature) before it can leave. Before
 //! the staker starts, `self_test` stakes a throwaway key's coins and checks the result; if it fails nothing is sent.
 
@@ -34,6 +35,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// a coin stakes from this depth on
 const MATURITY: u32 = crate::kotia::STAKE_MIN_DEPTH;
+
+/// A block is sent only on a tip a peer has confirmed (nothing newer) within this time. Against a stale tip: hearing
+/// nobody (a peer gone, us cut off) we would otherwise stake on and on, alone, on our own branch (Kotia 2026-12-01:
+/// the blocks stood 11 hours while the network went on). The header thread asks every 10 s at most while it is caught
+/// up, and at once when a block is announced.
+// 42 s: User 2026-12-01 (Header-Abfrage alle <=10 s, also Puffer fuer einen Reconnect; schlimmster Fall ~2-3 Slots blind)
+const FRESH: Duration = Duration::from_secs(42);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -394,6 +402,8 @@ impl Staker {
         let (mut last_slot, mut seen_tip) = (0u32, 0u32);
         let mut sent_for: HashSet<u32> = HashSet::new();
         let mut off_said = false;
+        // the last answer of tip_fresh, to say only its changes
+        let mut fresh_said: Option<bool> = None;
         let mut hits: HashMap<u32, Vec<Hit>> = HashMap::new();
         let (mut n_hits, mut n_taken, mut n_missed, mut n_lost, mut tried) = (0u64, 0u64, 0u64, 0u64, 0u64);
         let (mut n_same, mut n_identical, mut n_differ, mut n_sent, mut n_refused) = (0u64, 0u64, 0u64, 0u64, 0u64);
@@ -495,6 +505,19 @@ impl Staker {
                 continue;
             }
             last_slot = slot;
+            // a peer has confirmed this tip lately? Else nothing goes out (a hit is still built and checked)
+            let fresh = self.view.tip_fresh(FRESH);
+            if fresh_said != Some(fresh.is_ok()) {
+                match &fresh {
+                    Ok(()) => self.say(&format!("tip {tip} confirmed by a peer: blocks may go out")),
+                    Err(why) => self.say(&format!("tip {tip} not confirmed by a peer ({why}): no block is sent until one is")),
+                }
+                fresh_said = Some(fresh.is_ok());
+            }
+            {
+                let mut s = self.state.lock().unwrap();
+                s.staking = live && self_ok && s.weight > 0 && fresh.is_ok() && !std::path::Path::new(&self.off_file).exists();
+            }
             // what a stake on the tip needs: the modifier after it, the next PoS bits, the tip's time
             let Some(state) = self.idx.pos_state(tip, |h| self.view.header(h)) else { continue };
             let Some(tiph) = self.view.header(tip) else { continue };
@@ -535,7 +558,7 @@ impl Staker {
                     (Ok(_), false) => "built unsigned to compare".to_string(),
                 };
                 self.say(&format!("HIT for block {height} at slot {slot}: coin {}:{vout} ({} KOT) - {what}", txid.to_hex(), c.value as f64 / 1e8));
-                if live && checked && self_ok && !sent_for.contains(&height) {
+                if live && checked && self_ok && fresh.is_ok() && !sent_for.contains(&height) {
                     let still = self.idx.indexed() == tip && self.view.stored() == tip;
                     if std::path::Path::new(&self.off_file).exists() {
                         if !off_said {

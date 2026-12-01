@@ -92,6 +92,9 @@ pub struct Progress {
     pub live_at: AtomicU32,
     pub stop: AtomicBool,
     wake: (Mutex<()>, Condvar),
+    /// The last time a peer answered our getheaders with nothing newer, and the tip it was asked about. A tip no peer
+    /// has confirmed lately may be stale (we hear nobody): the staker sends nothing on it (Kotia, 2026-12-01).
+    confirmed: Mutex<Option<(std::time::Instant, Hash256)>>,
 }
 
 impl Progress {
@@ -106,6 +109,21 @@ impl Progress {
             Stage::Synchron
         } else {
             Stage::Live
+        }
+    }
+
+    /// A peer has nothing newer than this tip (the header thread, on an empty answer).
+    pub fn confirm(&self, tip: Hash256) {
+        *self.confirmed.lock().unwrap() = Some((std::time::Instant::now(), tip));
+    }
+
+    /// Has a peer confirmed this very tip within `max`? Err says why not.
+    pub fn tip_confirmed(&self, tip: Hash256, max: Duration) -> Result<(), String> {
+        match *self.confirmed.lock().unwrap() {
+            None => Err("no peer has confirmed a tip yet".into()),
+            Some((_, t)) if t != tip => Err("no peer has confirmed this tip yet".into()),
+            Some((at, _)) if at.elapsed() > max => Err(format!("last confirmed by a peer {} s ago", at.elapsed().as_secs())),
+            Some(_) => Ok(()),
         }
     }
 
@@ -207,5 +225,30 @@ impl ChainView {
     /// The module has work (or has not): the pool counts the chain for its floor only while someone has.
     pub fn set_busy(&self, busy: bool) {
         self.mem.set_active(&self.chain, "module", busy);
+    }
+    /// Is our tip the network's, as far as we can tell: a peer confirmed it (nothing newer) within `max`.
+    pub fn tip_fresh(&self, max: Duration) -> Result<(), String> {
+        let tip = self.store.id_at(self.htip()).ok_or("no tip")?;
+        self.progress.tip_confirmed(tip, max)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tip_counts_as_fresh_only_when_a_peer_confirmed_it_lately() {
+        let p = Progress::default();
+        let (a, b) = (Hash256([1; 32]), Hash256([2; 32]));
+        assert!(p.tip_confirmed(a, Duration::from_secs(120)).is_err()); // nobody yet
+        p.confirm(a);
+        assert!(p.tip_confirmed(a, Duration::from_secs(120)).is_ok());
+        assert!(p.tip_confirmed(b, Duration::from_secs(120)).is_err()); // a newer tip of ours: not confirmed yet
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(p.tip_confirmed(a, Duration::from_millis(1)).is_err()); // too long ago
+        p.confirm(b);
+        assert!(p.tip_confirmed(b, Duration::from_secs(120)).is_ok());
+        assert!(p.tip_confirmed(a, Duration::from_secs(120)).is_err());
     }
 }

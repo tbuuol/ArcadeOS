@@ -90,6 +90,12 @@ impl ChainRpc for KotRpc {
             _ => self.wallet.as_ref().and_then(|w| wallet::call(&self.view, &self.idx, w, method, p)),
         }
     }
+
+    /// For the box's other services on the share port (no cookie, reads only): the coins of an address, nothing else.
+    /// The arcade page shows the balance on this chain with it (2026-12-01).
+    fn shared(&self) -> &'static [&'static str] {
+        &["getaddresscoins"]
+    }
 }
 
 impl KotRpc {

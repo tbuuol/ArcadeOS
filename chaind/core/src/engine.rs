@@ -94,9 +94,14 @@ impl Engine {
             blocks_out.set(relay.clone());
             r.relay = Some(relay);
         }
-        // incoming peers (a seed node: block data only), when the conf says listen=<addr[,addr]>
+        // incoming peers (a seed node: block data out; checked transactions in when a relay runs), when the conf says
+        // listen=<addr[,addr]>
         if let Some(binds) = conf.get("listen") {
-            match crate::listen::start(chain.clone(), binds) {
+            // the port of the first listen address goes out as our own address (relay), once peers agree where we are
+            if let (Some(relay), Some(port)) = (&r.relay, binds.split(',').next().and_then(|b| b.trim().rsplit(':').next()).and_then(|p| p.parse::<u16>().ok())) {
+                relay.advertise_port(port);
+            }
+            match crate::listen::start(chain.clone(), r.relay.clone(), binds) {
                 Ok(hs) => r.handles.extend(hs),
                 Err(why) => return fail(self, r, why),
             }

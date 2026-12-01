@@ -65,6 +65,12 @@ pub struct Chain {
     cv: Condvar,
     block_hint: AtomicBool,
     peer_heights: Mutex<VecDeque<u32>>,
+    /// A downloader had blocks to fetch and found no free peer (all at per_peer or resting). The relay gives its
+    /// connections up while this holds and blocks are missing (Kotia 2026-12-01: one live peer, per_peer 3, header 1 +
+    /// relay 2 = 3; the downloaders never got a place, silently, for 11 hours).
+    starved: AtomicBool,
+    /// when "no free peer" was last logged (once, then every 5 minutes)
+    starved_logged: Mutex<Option<Instant>>,
 }
 
 /// The proof of work of a header (its own hash, or its AuxPoW parent's): the expensive part, done in parallel.
@@ -90,7 +96,9 @@ pub fn pow_ok(params: &ChainParams, id: &Hash256, e: &HeaderEntry) -> Result<(),
 }
 
 /// The rules that need the chain under a header: link, checkpoint, bits, version, difficulty, time.
-pub fn header_rules(p: &ChainParams, h: &Header, parent: &Header, height: u32, below: &[Header]) -> Result<(), String> {
+/// `at(h)`: (bits, time) of the block at height h on the branch the header builds on (for the exact difficulty,
+/// arcade_chain::retarget: Bitcoin and Litecoin chains, testnet minimum-difficulty rule, BIP94).
+pub fn header_rules(p: &ChainParams, h: &Header, parent: &Header, height: u32, below: &[Header], at: &dyn Fn(u32) -> Option<(u32, u32)>) -> Result<(), String> {
     if h.prev != p.block_id(parent) {
         return Err("does not build on its parent".into());
     }
@@ -117,6 +125,7 @@ pub fn header_rules(p: &ChainParams, h: &Header, parent: &Header, height: u32, b
     if p.max_easier && too_easy(p, h.bits, parent.bits) {
         return Err("difficulty drops too far".into());
     }
+    arcade_chain::retarget::check(p, height, h.bits, h.time, at)?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     check_context(p, h, height, below, now).map_err(|e| e.to_string())
 }
@@ -200,6 +209,8 @@ impl Chain {
             cv: Condvar::new(),
             block_hint: AtomicBool::new(false),
             peer_heights: Mutex::new(VecDeque::new()),
+            starved: AtomicBool::new(false),
+            starved_logged: Mutex::new(None),
         }))
     }
 
@@ -366,6 +377,26 @@ impl Chain {
         self.block_hint.store(true, Ordering::SeqCst);
     }
 
+    /// Blocks are missing and a downloader found no free peer for them: the relay makes room (relay.rs).
+    pub fn blocks_starved(&self) -> bool {
+        self.starved.load(Ordering::SeqCst) && self.stored() < self.htip()
+    }
+
+    /// A downloader with work found no free peer: noted for the relay, and logged once, then every 5 minutes.
+    fn note_starved(&self, task: &[(u32, Hash256)]) {
+        self.starved.store(true, Ordering::SeqCst);
+        let mut last = self.starved_logged.lock().unwrap();
+        if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(300)) {
+            *last = Some(Instant::now());
+            let st = self.book.stats();
+            let from = task.first().map(|t| t.0).unwrap_or(0);
+            self.log(&format!(
+                "blocks: no free peer for blocks from {from} on ({} known, {} connections in use, {} resting, at most {} per peer); the relay makes room",
+                st.known, st.connected, st.paused, self.book.per_peer
+            ));
+        }
+    }
+
     /// Init: is the header at `height` one of the samples whose proof of work is checked? The first header asked is one,
     /// then one at a random distance of sample_gap (420,000-500,000) after each sample.
     fn sample_due(&self, height: u32) -> bool {
@@ -443,9 +474,12 @@ impl Chain {
         }
     }
 
+    /// Ask again for heights that did not come. Always with the id the best chain has at that height NOW: a task asked
+    /// before a reorg carries ids of the old branch, which peers ignore (Core sends no notfound for an unknown block),
+    /// so requeueing those ids would ask for them forever (tBTC 2026-12-01: stuck at 164264 after a reorg).
     fn requeue(&self, t: Vec<(u32, Hash256)>) {
         let stored = self.stored();
-        let t: Vec<_> = t.into_iter().filter(|x| x.0 > stored).collect();
+        let t: Vec<_> = t.into_iter().filter(|x| x.0 > stored).filter_map(|(h, _)| self.store.id_at(h).map(|id| (h, id))).collect();
         if !t.is_empty() {
             self.sched.lock().unwrap().requeue.push_back(t);
         }
@@ -498,7 +532,9 @@ impl Chain {
         let mut broken = None;
         for (id, e) in batch {
             let h = fork + 1 + good.len() as u32;
-            if let Err(why) = header_rules(self.params, &e.header, &parent, h, &below) {
+            // below the fork: our chain (the store); above it: the headers of this batch checked so far
+            let at = |x: u32| if x > fork { good.get((x - fork - 1) as usize).map(|(_, g): &(Hash256, Header)| (g.bits, g.time)) } else { st.header(x).map(|(_, g)| (g.bits, g.time)) };
+            if let Err(why) = header_rules(self.params, &e.header, &parent, h, &below, &at) {
                 broken = Some(format!("header {h} {}: {why}", id.to_hex()));
                 break;
             }
@@ -649,6 +685,10 @@ impl Chain {
                         break;
                     }
                     self.headers_caught_up();
+                    // this peer has nothing newer than our tip (the locator's top): the tip is confirmed for now
+                    if let Some(id) = loc.first() {
+                        self.progress.confirm(*id);
+                    }
                     // caught up: look again in a while, or as soon as something tells of a new block
                     for _ in 0..20 {
                         if self.block_hint.swap(false, Ordering::SeqCst) || self.stopping() {
@@ -694,9 +734,20 @@ impl Chain {
                     }
                 };
                 let n = batch.len();
+                let before = self.htip();
+                let before_id = self.store.id_at(before);
                 if let Err(e) = self.apply_headers(batch) {
                     self.log(&format!("headers from {} refused: {e}", peer.addr));
                     lease.bad();
+                    break;
+                }
+                // A peer behind us (2026-12-01, Bitcoin testnet4: a node at 155,965 while we had 164,243) answers our
+                // locator with the headers after the last block it knows: all of them ours already, so nothing changes.
+                // That is no "nothing newer" (an empty answer), and asking it again only brings the same; the header
+                // thread asked it every 2 s for good and Init never got to ask the other peers. Such a peer is left (no
+                // blame: it is just behind), and the next one is asked.
+                if n < 2000 && self.htip() == before && self.store.id_at(before) == before_id {
+                    self.log(&format!("headers from {}: only headers we have (the peer is behind us), asking another peer", peer.addr));
                     break;
                 }
                 if n < 2000 {
@@ -745,9 +796,11 @@ impl Chain {
                             continue;
                         }
                         self.discover(&mut p);
+                        self.starved.store(false, Ordering::SeqCst);
                         peer = Some((p, Instant::now(), lease));
                     }
                     None => {
+                        self.note_starved(&task);
                         self.requeue(task);
                         start += 1;
                         self.sleep(Duration::from_secs(10));
@@ -818,8 +871,13 @@ impl Chain {
                 Ok(Msg::Block { height, id, ok, raw }) => {
                     let len = raw.len() as u64;
                     match ok {
-                        Ok(()) if height > self.stored() && !pending.contains_key(&height) => {
-                            pending.insert(height, (id, raw));
+                        // only a block of the best chain as it is now; one of an old branch waiting here gives way
+                        Ok(()) if height > self.stored() && self.store.id_at(height) == Some(id)
+                            && pending.get(&height).map_or(true, |(old, _)| self.store.id_at(height) != Some(*old)) =>
+                        {
+                            if let Some((_, old)) = pending.insert(height, (id, raw)) {
+                                self.mem.give_back(&self.name, old.len() as u64);
+                            }
                         }
                         Ok(()) => self.mem.give_back(&self.name, len), // late or double
                         Err(why) => {
@@ -1004,6 +1062,24 @@ mod tests {
         assert_eq!(c.store.id_at(6).unwrap(), b[3].0);
         assert_eq!(c.stored(), 2); // the raw blocks above the fork were of the old branch
         assert_eq!(c.store.height_of(&old3), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_task_asked_before_a_reorg_comes_back_with_the_new_ids() {
+        let d = tmp("staleids");
+        let c = chain(&d, Arc::new(InitSlot::new()));
+        let a = branch(&c, 0, 5, 1);
+        c.apply_headers(clone_batch(&a)).unwrap();
+        c.progress.stored.store(2, Ordering::SeqCst);
+        // asked for 3..5 of branch a; meanwhile branch b (more work, from 2) wins
+        let asked: Vec<(u32, Hash256)> = vec![(3, a[2].0), (4, a[3].0), (5, a[4].0)];
+        let b = branch(&c, 2, 4, 2);
+        assert_eq!(c.apply_headers(b.clone()).unwrap(), 6);
+        // the peer did not answer (it does not know a's blocks): asked again, but with b's ids
+        c.requeue(asked);
+        let t = c.next_task(16, Duration::from_millis(10)).unwrap();
+        assert_eq!(t, vec![(3, b[0].0), (4, b[1].0), (5, b[2].0)]);
         let _ = std::fs::remove_dir_all(&d);
     }
 

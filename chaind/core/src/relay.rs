@@ -12,7 +12,8 @@ use crate::sync::Chain;
 use arcade_chain::p2p::{encode_message, parse_addr, parse_version, read_message, version_payload, MSG_BLOCK, MSG_TX};
 use arcade_chain::Hash256;
 use std::io::Write;
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::collections::HashMap;
+use std::net::{Ipv4Addr, Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -29,6 +30,40 @@ pub struct Relay {
     pub mempool: Arc<Mutex<Mempool>>,
     coins: Arc<dyn CoinSource>,
     writers: Mutex<Vec<Writer>>,
+    /// connections closed to make room for the block download (blocks_starved): their session ends without blame
+    yielded: Mutex<Vec<Writer>>,
+    /// Our own address for others (2026-12-01, user: "Lass chaind seine eigene Adresse mitteilen"): the port we listen
+    /// on (None: no listen=, nothing is announced) and, per public IPv4 address, how many peers saw us there (their
+    /// version message names the address our connection came from, as Core's own discovery uses it).
+    advertise: Mutex<Option<u16>>,
+    seen_as: Mutex<HashMap<Ipv4Addr, u32>>,
+    /// the address last announced (for the log: said once per change)
+    said: Mutex<Option<(Ipv4Addr, u16)>>,
+}
+
+/// Peers that must have seen us at the same address before we announce it (one alone could be wrong or lie).
+const SEEN_MIN: u32 = 2;
+
+/// The address the peer saw our connection come from: addr_recv of its version (version 4, services 8, time 8, then
+/// services 8, an IPv6 or IPv4-mapped address 16, port 2). Only a public IPv4 address counts: the Fritzbox forwards the
+/// listen ports on IPv4; a private, local or IPv6 one is never announced.
+fn seen_ipv4(version: &[u8]) -> Option<Ipv4Addr> {
+    let b: [u8; 16] = version.get(28..44)?.try_into().ok()?;
+    let v4 = std::net::Ipv6Addr::from(b).to_ipv4_mapped()?;
+    let public = !(v4.is_private() || v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast()
+        || v4.is_documentation() || v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1]) || v4.octets()[0] >= 224);
+    public.then_some(v4)
+}
+
+/// An `addr` message with one entry: now, the services we offer to incoming peers, the address and port.
+fn addr_payload(ip: Ipv4Addr, port: u16, services: u64) -> Vec<u8> {
+    let mut p = vec![1u8];
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) as u32;
+    p.extend_from_slice(&now.to_le_bytes());
+    p.extend_from_slice(&services.to_le_bytes());
+    p.extend_from_slice(&ip.to_ipv6_mapped().octets());
+    p.extend_from_slice(&port.to_be_bytes());
+    p
 }
 
 fn send(w: &Writer, magic: [u8; 4], cmd: &str, payload: &[u8]) -> bool {
@@ -70,7 +105,30 @@ fn may_ask_mempool(services: u64) -> bool {
 
 impl Relay {
     pub fn new(chain: Arc<Chain>, mempool: Arc<Mutex<Mempool>>, coins: Arc<dyn CoinSource>) -> Arc<Relay> {
-        Arc::new(Relay { chain, mempool, coins, writers: Mutex::new(Vec::new()) })
+        Arc::new(Relay { chain, mempool, coins, writers: Mutex::new(Vec::new()), yielded: Mutex::new(Vec::new()), advertise: Mutex::new(None),
+            seen_as: Mutex::new(HashMap::new()), said: Mutex::new(None) })
+    }
+
+    /// The chain listens on `port` (listen=): from now on our address goes to every relay peer after the handshake.
+    pub fn advertise_port(&self, port: u16) {
+        *self.advertise.lock().unwrap() = Some(port);
+    }
+
+    /// Note where a peer saw us; Some(address) once at least SEEN_MIN peers saw us at the most seen one.
+    fn our_address(&self, version: &[u8]) -> Option<(Ipv4Addr, u16)> {
+        let port = (*self.advertise.lock().unwrap())?;
+        let mut seen = self.seen_as.lock().unwrap();
+        if let Some(ip) = seen_ipv4(version) {
+            let n = seen.entry(ip).or_insert(0);
+            *n = n.saturating_add(1);
+            if seen.len() > 16 {
+                // a new address (the provider changed it): the old ones fade
+                let low = seen.values().copied().min().unwrap_or(0);
+                seen.retain(|_, n| *n > low);
+            }
+        }
+        let (ip, n) = seen.iter().max_by_key(|(_, n)| **n).map(|(ip, n)| (*ip, *n))?;
+        (n >= SEEN_MIN).then_some((ip, port))
     }
 
     /// Whether unconfirmed transactions can be checked now: the chain is Live and its index (the coins) at most a few
@@ -86,16 +144,65 @@ impl Relay {
         Ok(())
     }
 
-    /// A transaction from us (RPC): checked, taken, announced to the relay peers. Ok(txid) or why not.
+    /// A transaction from us (RPC): checked, taken, announced to the relay peers AND sent as `tx` to up to
+    /// SEND_TX_PEERS more from the peer book, each over a connection of its own (as send_block does). Without the direct
+    /// sends a transaction stayed here whenever no relay connection was up (Litecoin testnet 2026-12-01: full nodes evict
+    /// newcomers within seconds, "announced to 0 peers", never mined). One already waiting here goes out again (a second
+    /// try after the first reached nobody). Ok(txid) or why not.
     pub fn submit(&self, raw: &[u8]) -> Result<Hash256, String> {
         self.ready()?;
-        let id = self.mempool.lock().unwrap().accept(self.chain.params, raw, &*self.coins)?;
+        let params = self.chain.params;
+        let id = match self.mempool.lock().unwrap().accept(params, raw, &*self.coins) {
+            Ok(id) => id,
+            Err(e) if e == "txn-already-in-mempool" => arcade_chain::Tx::parse_with(raw, &params.format).map_err(|_| "TX decode failed".to_string())?.txid,
+            Err(e) => return Err(e),
+        };
         let ws: Vec<Writer> = self.writers.lock().unwrap().clone();
-        for w in ws {
-            send(&w, self.chain.params.magic, "inv", &inv_payload(MSG_TX, &[id]));
+        for w in &ws {
+            send(w, params.magic, "inv", &inv_payload(MSG_TX, &[id]));
         }
-        log(&self.chain.name, &format!("tx {} taken and announced to {} peers", id.to_hex(), self.writers.lock().unwrap().len()));
+        let direct = self.push_tx(raw, id);
+        log(&self.chain.name, &format!("tx {} taken, announced to {} relay peers, sent directly to {direct}", id.to_hex(), ws.len()));
         Ok(id)
+    }
+
+    /// For an incoming peer (listen.rs): do we want this announced transaction? Only while transactions can be checked
+    /// (ready) and only one not waiting here already.
+    pub fn wants_tx(&self, id: &Hash256) -> bool {
+        self.ready().is_ok() && !self.mempool.lock().unwrap().txs.contains_key(id)
+    }
+
+    /// A transaction an incoming peer sent on our getdata: the same check as one from a relay peer (coins there and
+    /// unspent, signatures, fee, size), nothing else. Ok(txid) or why not.
+    pub fn take_tx(&self, raw: &[u8]) -> Result<Hash256, String> {
+        self.ready()?;
+        self.mempool.lock().unwrap().accept(self.chain.params, raw, &*self.coins)
+    }
+
+    /// The transaction as `tx` to up to SEND_TX_PEERS peers of the book, each over a short connection of its own (Core
+    /// takes an unasked `tx`); the number of peers it went to.
+    fn push_tx(&self, raw: &[u8], id: Hash256) -> usize {
+        const SEND_TX_PEERS: usize = 8;
+        let params = self.chain.params;
+        let mut n = 0;
+        for i in 0..SEND_TX_PEERS {
+            let Some(mut lease) = self.chain.book().take(3000 + i) else { break };
+            let (raw, name) = (raw.to_vec(), self.chain.name.clone());
+            n += 1;
+            std::thread::spawn(move || match arcade_chain::p2p::Peer::connect_with(params, lease.addr(), Duration::from_secs(8), false) {
+                Ok(mut p) => {
+                    lease.connected();
+                    let _ = p.send("tx", &raw);
+                    // give it the time to take it (and ask back) before the connection goes
+                    std::thread::sleep(Duration::from_secs(3));
+                }
+                Err(e) => {
+                    lease.failed();
+                    log(&name, &format!("tx {}: sending to {}: {e}", id.to_hex(), lease.addr()));
+                }
+            });
+        }
+        n
     }
 
     /// A block made here (a staker's), out to the network: checked first (it parses and matches its header: id, merkle
@@ -147,7 +254,37 @@ impl Relay {
                 let r = self.clone();
                 std::thread::Builder::new().name(format!("{}-relay{no}", self.chain.name)).spawn(move || r.thread(no)).expect("thread")
             })
+            .chain(std::iter::once({
+                let r = self.clone();
+                std::thread::Builder::new().name(format!("{}-relayyield", self.chain.name)).spawn(move || r.yield_thread()).expect("thread")
+            }))
             .collect()
+    }
+
+    /// The block download comes first: while blocks are missing and a downloader finds no free peer, one relay
+    /// connection after another is closed (one every 5 s), and none is opened again meanwhile (thread()). Unconfirmed
+    /// transactions only count once the blocks are there anyway (ready()).
+    fn yield_thread(&self) {
+        while !self.stopping() {
+            self.pause(Duration::from_secs(5));
+            if !self.chain.blocks_starved() {
+                continue;
+            }
+            // chosen and marked under the writers lock: a session that ends meanwhile either is not chosen or finds its mark
+            let w = {
+                let ws = self.writers.lock().unwrap();
+                let mut y = self.yielded.lock().unwrap();
+                let w = ws.iter().find(|w| !y.iter().any(|x| Arc::ptr_eq(x, w))).cloned();
+                if let Some(w) = &w {
+                    y.push(w.clone());
+                }
+                w
+            };
+            if let Some(w) = w {
+                let _ = w.lock().unwrap().shutdown(Shutdown::Both);
+                log(&self.chain.name, "relay: connection given up for the block download (no free peer for blocks)");
+            }
+        }
     }
 
     fn stopping(&self) -> bool {
@@ -161,6 +298,11 @@ impl Relay {
             // the relay is for unconfirmed transactions, which count only from stage Live on: in Init it holds no
             // connection at all (the header thread follows the blocks)
             if self.chain.stage() == Stage::Init {
+                self.pause(Duration::from_secs(5));
+                continue;
+            }
+            // the block download first: no new relay connection while it finds no free peer (yield_thread)
+            if self.chain.blocks_starved() {
                 self.pause(Duration::from_secs(5));
                 continue;
             }
@@ -197,11 +339,13 @@ impl Relay {
         s.set_read_timeout(Some(Duration::from_secs(600))).ok();
         s.write_all(&encode_message(magic, "version", &version_payload(params, Some(sa), self.chain.stored() as i32, true))).map_err(|e| e.to_string())?;
         let (mut got_v, mut got_ack, mut services) = (false, false, 0u64);
+        let mut us = None;
         while !got_v || !got_ack {
             let m = read_message(&mut s, magic).map_err(|e| e.to_string())?;
             match m.command.as_str() {
                 "version" => {
                     services = parse_version(&m.payload).map_err(|e| e.to_string())?.services;
+                    us = self.our_address(&m.payload);
                     got_v = true;
                     s.write_all(&encode_message(magic, "verack", &[])).map_err(|e| e.to_string())?;
                 }
@@ -214,6 +358,15 @@ impl Relay {
         self.writers.lock().unwrap().push(w.clone());
         if self.stopping() {
             let _ = s.shutdown(Shutdown::Both);
+        }
+        // our own address, so that nodes can connect to us (only with listen=, and once peers agree on it)
+        if let Some((ip, port)) = us {
+            send(&w, magic, "addr", &addr_payload(ip, port, crate::listen::services(params)));
+            let mut said = self.said.lock().unwrap();
+            if *said != Some((ip, port)) {
+                *said = Some((ip, port));
+                log(&self.chain.name, &format!("own address {ip}:{port} (seen so by the peers) goes to every relay peer from now on"));
+            }
         }
         // more peers: ask which nodes it knows (answered on Core's schedule; collected below as addr comes). (Until
         // 2026-11-30 this stood inside the `if` above by mistake and was never sent.)
@@ -276,6 +429,12 @@ impl Relay {
             }
         })();
         self.writers.lock().unwrap().retain(|x| !Arc::ptr_eq(x, &w));
+        // closed by yield_thread: the peer did nothing wrong (no pause for it, the downloader takes the place)
+        let mut y = self.yielded.lock().unwrap();
+        if let Some(i) = y.iter().position(|x| Arc::ptr_eq(x, &w)) {
+            y.remove(i);
+            return Ok(());
+        }
         r
     }
 }
@@ -290,6 +449,24 @@ mod tests {
         assert!(!may_ask_mempool(0x1800449));
         assert!(may_ask_mempool(0x1800449 | NODE_BLOOM));
         assert!(!may_ask_mempool(0));
+    }
+
+    #[test]
+    fn our_address_needs_two_peers_and_a_public_ipv4() {
+        let ver = |ip: [u8; 4]| {
+            let mut v = vec![0u8; 28];
+            v.extend(Ipv4Addr::from(ip).to_ipv6_mapped().octets());
+            v.extend(19335u16.to_be_bytes());
+            v
+        };
+        assert_eq!(seen_ipv4(&ver([203, 0, 114, 9])), Some(Ipv4Addr::new(203, 0, 114, 9)));
+        assert_eq!(seen_ipv4(&ver([192, 168, 178, 24])), None);
+        assert_eq!(seen_ipv4(&ver([100, 64, 1, 1])), None); // carrier-grade NAT
+        assert_eq!(seen_ipv4(&[0u8; 30]), None);
+        let p = addr_payload(Ipv4Addr::new(203, 0, 114, 9), 19335, 9);
+        assert_eq!(p.len(), 1 + 4 + 8 + 16 + 2);
+        assert_eq!(&p[5..13], &9u64.to_le_bytes());
+        assert_eq!(&p[29..31], &19335u16.to_be_bytes());
     }
 
     #[test]

@@ -171,7 +171,10 @@ impl Mempool {
             return Err("bad-txns-in-belowout".into());
         }
         let fee = (vin - vout) as u64;
-        let need = self.min_fee_per_kb * raw.len() as u64 / 1000;
+        // per 1000 vbytes, as Core counts them: a SegWit transaction's witness weighs a quarter (BIP141); until 2026-12-01
+        // the raw size was taken, so a SegWit payment at the coin's minimum rate was refused
+        let vsize = (tx.encode_legacy().len() * 3 + raw.len()).div_ceil(4) as u64;
+        let need = self.min_fee_per_kb * vsize / 1000;
         if fee < need {
             return Err(format!("min relay fee not met: {fee} < {need} (66: insufficient priority)"));
         }

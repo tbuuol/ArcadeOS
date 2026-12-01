@@ -1,4 +1,5 @@
-//! chaind chain module: Litecoin. Two chains, `ltcmain` and `ltctest` (testnet4), one module.
+//! chaind chain modules: Litecoin (`ltcmain`, `ltctest` = Litecoin testnet4) and, on the same index, Bitcoin (`btctest`
+//! = Bitcoin testnet4, since 2026-12-01).
 //!
 //! What is Litecoin's own and not the core's: its parameters (here: the data in `arcade-chain`'s `LITECOIN_*`), its
 //! index run (the UTXO set, grouped by address, in a database of its own: `index.rs`) and the RPC methods that read
@@ -8,7 +9,7 @@
 mod index;
 mod owner;
 
-use arcade_chain::params::{ChainParams, LITECOIN_MAIN, LITECOIN_TEST};
+use arcade_chain::params::{ChainParams, BITCOIN_TEST4, LITECOIN_MAIN, LITECOIN_TEST};
 use chaind_core::config::ChainConf;
 use chaind_core::module::{ChainRpc, ModuleRun, RpcError};
 use chaind_core::{ChainModule, ChainView};
@@ -31,13 +32,40 @@ impl ChainModule for Ltc {
     }
 
     fn start(&self, _chain: &str, view: ChainView, _conf: &ChainConf) -> Result<ModuleRun, String> {
-        let idx = Arc::new(index::Index::open(&view.dir)?);
-        let name = format!("{}-idx", view.chain);
-        let rpc = Arc::new(LtcRpc { view: view.clone(), idx: idx.clone() });
-        let idx_for_coins = idx.clone();
-        let h = std::thread::Builder::new().name(name).spawn(move || index::run(view, idx)).map_err(|e| e.to_string())?;
-        Ok(ModuleRun { handles: vec![h], rpc: Some(rpc), coins: Some(Arc::new(index::Coins(idx_for_coins))) })
+        start_index(view)
     }
+}
+
+/// chaind chain module: Bitcoin, for now `btctest` (testnet4, user 2026-12-01: "tBTC"). Bitcoin is what Litecoin was
+/// forked from: the same transactions, scripts and addresses, without MWEB. So the same index (UTXO set grouped by
+/// address) and the same RPC serve it; only the parameters are its own.
+pub struct Btc;
+
+impl ChainModule for Btc {
+    fn name(&self) -> &'static str {
+        "btc"
+    }
+
+    fn params(&self, chain: &str) -> Option<&'static ChainParams> {
+        match chain {
+            "btctest" => Some(&BITCOIN_TEST4),
+            _ => None,
+        }
+    }
+
+    fn start(&self, _chain: &str, view: ChainView, _conf: &ChainConf) -> Result<ModuleRun, String> {
+        start_index(view)
+    }
+}
+
+/// The index thread and the RPC of a Litecoin or Bitcoin chain.
+fn start_index(view: ChainView) -> Result<ModuleRun, String> {
+    let idx = Arc::new(index::Index::open(&view.dir)?);
+    let name = format!("{}-idx", view.chain);
+    let rpc = Arc::new(LtcRpc { view: view.clone(), idx: idx.clone() });
+    let idx_for_coins = idx.clone();
+    let h = std::thread::Builder::new().name(name).spawn(move || index::run(view, idx)).map_err(|e| e.to_string())?;
+    Ok(ModuleRun { handles: vec![h], rpc: Some(rpc), coins: Some(Arc::new(index::Coins(idx_for_coins))) })
 }
 
 /// The module's RPC: what its index can answer.
@@ -52,6 +80,12 @@ impl ChainRpc for LtcRpc {
             "getaddresscoins" => Some(self.address_coins(p)),
             _ => None,
         }
+    }
+
+    /// For the box's other services on the share port (no cookie, reads only): the coins of an address, nothing else.
+    /// The arcade page shows the balance on this chain with it (2026-12-01).
+    fn shared(&self) -> &'static [&'static str] {
+        &["getaddresscoins"]
     }
 }
 

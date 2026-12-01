@@ -19,6 +19,7 @@ pub mod params;
 pub mod pepecoin;
 pub mod header;
 pub mod pow;
+pub mod retarget;
 pub mod sigops;
 pub mod tx;
 

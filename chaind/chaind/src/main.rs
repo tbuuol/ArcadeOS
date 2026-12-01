@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 fn modules() -> Vec<Box<dyn ChainModule>> {
-    vec![Box::new(chaind_ltc::Ltc), Box::new(chaind_kot::Kot)]
+    vec![Box::new(chaind_ltc::Ltc), Box::new(chaind_ltc::Btc), Box::new(chaind_kot::Kot)]
 }
 
 fn arg(args: &[String], key: &str) -> Option<String> {
