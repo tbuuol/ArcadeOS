@@ -282,6 +282,18 @@ fn no_scan() -> &'static Mutex<HashMap<(String, String), u64>> {
     C.get_or_init(Default::default)
 }
 const NO_SCAN_AGAIN: u64 = 6 * 3600;
+/// Teiler, die arcade_coinscan beantwortet haben: (Teiler, Netz) -> wann zuletzt. Sie werden zuerst gefragt (der
+/// juengste zuerst), denn oft kann es nur einer von vielen (Pepecoin 2026-12-01: 1 von 5); nur im Speicher.
+fn can_scan() -> &'static Mutex<HashMap<(String, String), u64>> {
+    static C: OnceLock<Mutex<HashMap<(String, String), u64>>> = OnceLock::new();
+    C.get_or_init(Default::default)
+}
+fn scanners(net: &str) -> Vec<String> {
+    let g = can_scan().lock().unwrap();
+    let mut v: Vec<(&String, u64)> = g.iter().filter(|((_, n), _)| n == net).map(|((p, _), t)| (p, *t)).collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1));
+    v.into_iter().map(|(p, _)| p.clone()).collect()
+}
 
 /// arcade_coinscan bei einem Teiler, der es kann (wer ablehnt, wird fuer diese Kette 6 h uebersprungen)
 fn coinscan(net: &str, addresses: &[String]) -> Result<Value, String> {
@@ -293,7 +305,8 @@ fn coinscan(net: &str, addresses: &[String]) -> Result<Value, String> {
             g.retain(|_, t| *t > now);
             g.keys().filter(|(_, n)| n == net).map(|(p, _)| p.clone()).collect()
         };
-        let (peer, a) = crate::borrow::call_skip(net, &[("arcade_coinscan".into(), json!([{"addresses": addresses}]))], &skip).map_err(|e| {
+        let prefer = scanners(net);
+        let (peer, a) = crate::borrow::call_pick(net, &[("arcade_coinscan".into(), json!([{"addresses": addresses}]))], &skip, &prefer).map_err(|e| {
             if !skip.is_empty() && e.starts_with("no linked arcade") {
                 "Kein Teiler im Mesh kann gerade Adressen auf dieser Kette lesen – das Guthaben kommt, sobald einer da ist.".to_string()
             } else if last.is_empty() {
@@ -303,9 +316,13 @@ fn coinscan(net: &str, addresses: &[String]) -> Result<Value, String> {
             }
         })?;
         match a.first().map(answer) {
-            Some(Ok(r)) => return Ok(r.clone()),
+            Some(Ok(r)) => {
+                can_scan().lock().unwrap().insert((peer, net.to_string()), now);
+                return Ok(r.clone());
+            }
             Some(Err(x)) if x.contains("too often") => return Err(format!("Teiler: {x}")),
             Some(Err(x)) => {
+                can_scan().lock().unwrap().remove(&(peer.clone(), net.to_string()));
                 no_scan().lock().unwrap().insert((peer, net.to_string()), now + NO_SCAN_AGAIN);
                 last = x;
             }
@@ -743,6 +760,19 @@ pub fn pay_send(app: &App, account: &str, b: &Value) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sharers_that_scanned_are_asked_first_newest_first() {
+        {
+            let mut g = can_scan().lock().unwrap();
+            g.insert(("alt".into(), "xnet".into()), 100);
+            g.insert(("neu".into(), "xnet".into()), 200);
+            g.insert(("andere".into(), "ynet".into()), 300);
+        }
+        assert_eq!(scanners("xnet"), vec!["neu".to_string(), "alt".to_string()]);
+        assert_eq!(scanners("ynet"), vec!["andere".to_string()]);
+        assert!(scanners("znet").is_empty());
+    }
 
     #[test]
     fn fees_addresses_and_bech32() {

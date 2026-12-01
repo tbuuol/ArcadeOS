@@ -430,6 +430,12 @@ pub fn call(net: &str, calls: &[(String, Value)]) -> Result<(String, Vec<Value>)
 /// Wie `call`, aber ohne die Teiler in `skip` (Kennung): fuer einen Aufruf, den nicht jeder Teiler kann
 /// (arcade_coinscan: ein Teiler, der nur seinen Core teilt, sagt "does not answer").
 pub fn call_skip(net: &str, calls: &[(String, Value)], skip: &[String]) -> Result<(String, Vec<Value>), String> {
+    call_pick(net, calls, skip, &[])
+}
+
+/// Wie `call_skip`, aber die Teiler in `prefer` (Kennung, in dieser Reihenfolge) zuerst, soweit sie die Chain gerade
+/// anbieten; danach die anderen wie immer (wallets.rs: wer arcade_coinscan zuletzt beantwortet hat)
+pub fn call_pick(net: &str, calls: &[(String, Value)], skip: &[String], prefer: &[String]) -> Result<(String, Vec<Value>), String> {
     let l = lendable().iter().find(|l| l.net == net).ok_or("unknown chain")?;
     if st().lock().unwrap().borrow.get(net) != Some(&true) {
         return Err(format!("borrowing {} is off (Admin: Chains)", l.name));
@@ -450,7 +456,9 @@ pub fn call_skip(net: &str, calls: &[(String, Value)], skip: &[String]) -> Resul
         allowed(m, p)?;
     }
     let mut tried = Vec::new();
-    for peer in sharers(net).into_iter().filter(|p| !skip.contains(p)) {
+    let mut order = sharers(net);
+    order.sort_by_key(|p| prefer.iter().position(|x| x == p).unwrap_or(usize::MAX)); // stabil: sonst wie sharers()
+    for peer in order.into_iter().filter(|p| !skip.contains(p)) {
         match ask_once(&peer, net, calls) {
             Ok(answers) => {
                 let mut bad = calls.iter().zip(&answers).find_map(|((m, p), a)| check(l.params, m, p, a).err().map(|e| format!("{m}: {e}")));
