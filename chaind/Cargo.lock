@@ -99,6 +99,7 @@ dependencies = [
  "chaind-core",
  "chaind-kot",
  "chaind-ltc",
+ "heed",
  "serde_json",
  "signal-hook",
 ]

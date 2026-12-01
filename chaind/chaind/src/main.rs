@@ -4,15 +4,21 @@
 //!     chaind --list <chain list file> --data <dir> [--ram-mb <MB>]
 //!     chaind cli --rpc <host:port> [--cookie <file>] <method> [params...]
 //!     chaind adopt --chain <name> --from <old dir> --to <blocks dir> [--live]
+//!     chaind compact --data <dir> --chain <name>[,<name>...]
 //!
 //! `adopt`    take over the raw blocks of a directory of chaind's first generation (headers.dat, blocks.dat, blkpos.dat;
 //!            the old directory is only read), so a chain need not be downloaded again; run it with chaind stopped
 //!            or the chain not in the list, then start the chain with `--to` as its blocks directory; `--live`: the
 //!            taken-over height counts as Live at once (for checked data whose peers are gone)
 //!
+//! `compact`  a chain's index written again, dense (LMDB compacting copy, checked entry by entry, then swapped; the
+//!            old one stays as index.lmdb.vor-compact); with chaind stopped (compact.rs)
+//!
 //! `--list`   the chain list the core re-reads while it runs (a line per chain: `name = module`)
 //! `--data`   the directory with a directory per chain (`<data>/<name>/chain.conf`, `<data>/<name>/data`)
 //! `--ram-mb` the one memory pool of the process, shared by all chains by need (default 1024)
+
+mod compact;
 
 use chaind_core::engine::Engine;
 use chaind_core::ChainModule;
@@ -33,6 +39,9 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(|s| s.as_str()) == Some("cli") {
         cli(&args[2..]);
+    }
+    if args.get(1).map(|s| s.as_str()) == Some("compact") {
+        compact::run(&args[2..]);
     }
     if args.get(1).map(|s| s.as_str()) == Some("adopt") {
         let (Some(chain), Some(from), Some(to)) = (arg(&args, "--chain"), arg(&args, "--from"), arg(&args, "--to")) else {
