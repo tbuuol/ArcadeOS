@@ -137,6 +137,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "chaind-omni"
+version = "0.1.0"
+dependencies = [
+ "arcade-chain",
+ "chaind-core",
+ "heed",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "cipher"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

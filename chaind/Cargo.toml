@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["core", "chains/ltc", "chains/kot", "chaind"]
+members = ["core", "chains/ltc", "chains/kot", "omni", "chaind"]
 
 [profile.release]
 opt-level = 3

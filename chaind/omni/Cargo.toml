@@ -1,0 +1,14 @@
+[package]
+name = "chaind-omni"
+version = "0.1.0"
+edition = "2021"
+description = "Omni (OmniLite on Litecoin, Omni Core on Bitcoin, own Omni on testnet4) inside the chaind index: one logic, parameter sets per chain"
+license = "MIT"
+publish = false
+
+[dependencies]
+chaind-core = { path = "../core" }
+arcade-chain = { path = "../vendor/arcade-chain" }
+heed = "0.20"
+serde_json = "1"
+sha2 = "0.10"

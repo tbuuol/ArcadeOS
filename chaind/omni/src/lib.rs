@@ -1,0 +1,13 @@
+//! Omni im chaind-Index (Plan: /state/log/omni-plan-2026-12-02.md, Weg A): EINE Omni-Logik fuer Bitcoin und Litecoin,
+//! je Kette ein Parametersatz. Referenz fuer jede Regel: omnilite-standalone (OmniLite 0.18.1, C++) und Omni Core, nur
+//! im Test. Spezifikation des Decoders: /state/log/omni-decoder-spec.md.
+//!
+//! Etappen: params, decode (Klasse, Absender, Empfaenger, Nutzlast), payload (Felder je Typ), dann der Omni-Stand.
+
+pub mod base58;
+pub mod decode;
+pub mod params;
+pub mod payload;
+
+#[cfg(test)]
+mod tests;
