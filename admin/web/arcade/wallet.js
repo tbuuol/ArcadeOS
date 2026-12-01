@@ -22,6 +22,14 @@ const PURPOSE = { legacy: 44, nested: 49, native: 84, taproot: 86 };
 const SLIP44 = { btc: 0, ltc: 2, doge: 3, dgb: 20, main: 3434, lky: 790, bel: 762, wjk: 20760, shic: 4474, jkc: 2013 };
 
 export function coinType(c) { return c.coin ?? (c.testnet ? 1 : SLIP44[c.chain] ?? 3); }
+// Ketten mit eigenem, festem Pfad statt BIP44 (nur Legacy): Kotia wie das Web-Wallet des Kotia-Entwicklers
+// ("derivation": "m/0'/0'/0'", das Schema von Bitcoin Core: Konto 0', extern 0', Schluessel 0'), Nutzer 2026-12-01.
+const FIXED = { kot: "m/0'/0'/0'" };
+/** Der Ableitungspfad eines Typs auf einer Kette */
+export function pathOf(c, type) {
+  if (!c.testnet && FIXED[c.chain]) return FIXED[c.chain];
+  return `m/${PURPOSE[type]}'/${coinType(c)}'/0'/0/0`;
+}
 /** Welche Typen eine Kette hat (c: {chain, segwit, hrp, ...} von /api/chainparams) */
 export function typesOf(c) { return c.segwit && c.hrp ? TYPES : ['legacy']; }
 
@@ -73,7 +81,7 @@ const b58 = (version, payload) => {
 /** Der Schluessel eines Typs auf einer Kette: {priv, pub (hex), h160 (bytes)} */
 export function keyFor(words, c, type) {
   const seed = C.mnemonicToSeed(C.normalizeWords(words));
-  const k = C.HDKey.fromMasterSeed(seed).derive(`m/${PURPOSE[type]}'/${coinType(c)}'/0'/0/0`);
+  const k = C.HDKey.fromMasterSeed(seed).derive(pathOf(c, type));
   return { priv: k.privateKey, pub: C.bytesToHex(k.publicKey), h160: C.hash160(k.publicKey), pubBytes: k.publicKey };
 }
 

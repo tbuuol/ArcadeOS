@@ -176,6 +176,7 @@ pub struct ChainParams {
     pub wif_version: u8,
     /// BIP44 coin type after SLIP-44 (satoshilabs/slips slip-0044.md, 2026-12-01): testnets 1, BTC 0, LTC 2, DOGE 3,
     /// DGB 20, PEP 3434, LKY 790 (not 743), BELLS 762, WJK 20760, SHIC 4474, JKC 2013; no entry (Kotia, Flopcoin): 3.
+    /// Kotia's wallet path is not BIP44 at all: m/0'/0'/0' as the Kotia developer's web wallet (wallet.js FIXED).
     /// The same as the arcade page derives (admin/web/arcade/wallet.js); arcade-v1 used 3 for every mainnet.
     pub bip44_coin_type: u32,
     pub protocol_version: i32,
