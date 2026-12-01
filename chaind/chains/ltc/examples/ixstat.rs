@@ -1,11 +1,12 @@
-//! What a module index (index.lmdb) holds: entries and pages per table, free pages. Reads only.
+//! What a module index (index.lmdb) holds: entries and pages per table, free pages. Reads only, without the lock file
+//! (run as root it would otherwise create lock.mdb owned by root, and chaind, uid 1014, could not open the index).
 //!   cargo run --release --example ixstat -- <dir with index.lmdb>
 use heed::types::Bytes;
 use heed::{Database, EnvFlags, EnvOpenOptions};
 
 fn main() {
     let dir = std::env::args().nth(1).expect("dir");
-    let env = unsafe { EnvOpenOptions::new().map_size(64 << 30).max_dbs(8).flags(EnvFlags::READ_ONLY).open(std::path::Path::new(&dir).join("index.lmdb")) }.expect("open");
+    let env = unsafe { EnvOpenOptions::new().map_size(64 << 30).max_dbs(8).flags(EnvFlags::READ_ONLY | EnvFlags::NO_LOCK).open(std::path::Path::new(&dir).join("index.lmdb")) }.expect("open");
     let r = env.read_txn().expect("txn");
     let info = env.info();
     let psize = 4096u64;
