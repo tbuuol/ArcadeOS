@@ -89,6 +89,8 @@ struct St {
     pushed_bad: u64,
     /// gepruefte Koepfe: Hash -> bits (fuer die Schwierigkeits-Regel beim naechsten Block)
     headers: HashMap<Hash256, u32>,
+    /// gepruefte Koepfe mit Hoehe je Chain (fuer die genaue Schwierigkeit, retarget): net -> Hash -> (Hoehe, Kopf)
+    chain_hdrs: HashMap<String, HashMap<Hash256, (u32, Header)>>,
     /// Vergleich der Teiler je Chain (tips_loop)
     tips: BTreeMap<String, Value>,
 }
@@ -103,6 +105,10 @@ struct Pool {
 
 const POOL_KEEP: usize = 20_000;
 const HEADERS_KEEP: usize = 20_000;
+/// so viele gepruefte Koepfe je Chain fuer die genaue Schwierigkeit (mehr: neu anfangen)
+const CHAIN_HDRS_KEEP: usize = 60_000;
+/// so viele Koepfe holt eine Anfrage beim Teiler auf einmal (die Teiler nehmen bis 500 Aufrufe je Anfrage)
+const BACK_BATCH: u32 = 200;
 const TIPS_EVERY: Duration = Duration::from_secs(120);
 
 fn st() -> &'static Mutex<St> {
@@ -501,6 +507,10 @@ fn link_ok(peer: &str, net: &str, p: &'static ChainParams, raw_hex: &str) -> Res
     let raw = hex::decode(raw_hex).map_err(|_| "not hex")?;
     let h80: [u8; 80] = raw.get(..80).and_then(|x| x.try_into().ok()).ok_or("too short")?;
     let h = Header::parse(&h80);
+    // Bitcoin- und Litecoin-Ketten: die GENAUE Schwierigkeit wie Core (arcade_chain::retarget), Nutzer 2026-12-02
+    if arcade_chain::retarget::rule(p).is_some() {
+        exact_difficulty(peer, net, p, &raw, &h)?;
+    }
     let id = p.block_id(&h);
     let remember = |id: Hash256, bits: u32| {
         let mut g = st().lock().unwrap();
@@ -532,6 +542,102 @@ fn link_ok(peer: &str, net: &str, p: &'static ChainParams, raw_hex: &str) -> Res
         return Err("its difficulty fell more than 4x in one block".into());
     }
     remember(id, h.bits);
+    Ok(())
+}
+
+/// Die Hoehe eines Blocks aus seiner Coinbase (BIP34: der erste Push ihrer scriptSig), nur ab der BIP34-Hoehe der
+/// Chain und bei Version >= 2 (davor steht dort, was der Miner wollte)
+fn coinbase_height(p: &ChainParams, b: &Block) -> Option<u32> {
+    let s = &b.txs.first()?.inputs.first()?.script_sig;
+    let n = *s.first()? as usize;
+    if !(1..=4).contains(&n) || s.len() < 1 + n {
+        return None;
+    }
+    let mut v = [0u8; 4];
+    v[..n].copy_from_slice(&s[1..1 + n]);
+    let height = u32::from_le_bytes(v);
+    let bip34 = p.block_rules.map(|r| r.bip34_height).unwrap_or(u32::MAX);
+    (b.header.version >= 2 && height >= bip34).then_some(height)
+}
+
+/// Gepruefte Koepfe mit Hoehe merken (je Chain hoechstens CHAIN_HDRS_KEEP, sonst neu)
+fn remember_hdrs(net: &str, list: &[(Hash256, u32, Header)]) {
+    let mut g = st().lock().unwrap();
+    let m = g.chain_hdrs.entry(net.to_string()).or_default();
+    if m.len() + list.len() > CHAIN_HDRS_KEEP {
+        m.clear();
+    }
+    for (id, height, h) in list {
+        m.insert(*id, (*height, *h));
+    }
+}
+
+/// (bits, time) der Koepfe von `top` (Hoehe top_h) abwaerts bis zur Hoehe `down`, Kopf fuer Kopf ueber `prev` verkettet.
+/// Was nicht gemerkt ist, kommt beim selben Teiler: getblockhash fuer die Hoehen (sein Wort), dann die Koepfe roh
+/// (Hash = gefragt, Arbeit geprueft) und an `top` angekettet - so zaehlt sein Wort fuer die Hoehe nicht.
+fn chain_back(peer: &str, net: &str, p: &'static ChainParams, top: Hash256, top_h: u32, down: u32) -> Result<HashMap<u32, (u32, u32)>, String> {
+    let mut out = HashMap::new();
+    let (mut cur, mut height) = (top, top_h);
+    loop {
+        let known = st().lock().unwrap().chain_hdrs.get(net).and_then(|m| m.get(&cur).copied());
+        if let Some((kh, h)) = known {
+            if kh != height {
+                return Err(format!("block {} stands at {kh}, not at {height}", cur.to_hex()));
+            }
+            out.insert(height, (h.bits, h.time));
+            if height <= down || height == 0 {
+                return Ok(out);
+            }
+            cur = h.prev;
+            height -= 1;
+            continue;
+        }
+        let lo = height.saturating_sub(BACK_BATCH - 1).max(down);
+        let a = ask_once(peer, net, &(lo..=height).map(|x| ("getblockhash".to_string(), json!([x]))).collect::<Vec<_>>())?;
+        let ids: Vec<Hash256> = a.iter().map(|x| x["r"].as_str().and_then(|s| Hash256::from_hex(s).ok()).ok_or("bad block hash")).collect::<Result<_, _>>()?;
+        if ids.last() != Some(&cur) {
+            return Err(format!("the sharer's block at {height} is not the one below the block asked for"));
+        }
+        let calls: Vec<(String, Value)> = ids.iter().map(|id| ("getblockheader".to_string(), json!([id.to_hex(), false]))).collect();
+        let a = ask_once(peer, net, &calls)?;
+        let mut got = Vec::with_capacity(ids.len());
+        for (i, ((m, params), ans)) in calls.iter().zip(&a).enumerate() {
+            check(p, m, params, ans).map_err(|e| format!("header {}: {e}", lo + i as u32))?;
+            let raw = ans["r"].as_str().and_then(|s| hex::decode(s).ok()).ok_or("header is not hex")?;
+            let h = Header::parse(raw.get(..80).and_then(|x| x.try_into().ok()).ok_or("header too short")?);
+            if i > 0 && h.prev != ids[i - 1] {
+                return Err(format!("header {} does not build on {}", lo + i as u32, lo + i as u32 - 1));
+            }
+            got.push((ids[i], lo + i as u32, h));
+        }
+        remember_hdrs(net, &got);
+    }
+}
+
+/// Die genaue Schwierigkeit eines geliehenen Blocks oder Kopfes (arcade_chain::retarget: Neuberechnung alle 2016 Bloecke,
+/// Testnetz-Regel mit der Suche nach dem letzten normalen Block, BIP94). Die Hoehe kommt aus der Coinbase (BIP34) oder
+/// aus dem gemerkten Kopf darunter; ohne Hoehe (vor BIP34, ein Kopf ueber einem unbekannten) bleibt die 4x-Regel.
+fn exact_difficulty(peer: &str, net: &str, p: &'static ChainParams, raw: &[u8], h: &Header) -> Result<(), String> {
+    let Some(r) = arcade_chain::retarget::rule(p) else { return Ok(()) };
+    let height = if raw.len() > 80 {
+        Block::parse_with(raw, &p.format).ok().and_then(|b| coinbase_height(p, &b))
+    } else {
+        st().lock().unwrap().chain_hdrs.get(net).and_then(|m| m.get(&h.prev)).map(|(ph, _)| ph + 1)
+    };
+    let Some(height) = height.filter(|x| *x > 0) else { return Ok(()) };
+    let parent = height - 1;
+    // was die Regel braucht: an einer Periodengrenze den ersten Block der Periode davor (Litecoin: einen mehr), im
+    // Testnetz bis zum Anfang der Periode (die Suche nach dem letzten normalen Block), sonst nur den Kopf darunter
+    let down = if height % r.interval == 0 {
+        height.saturating_sub(r.interval + 1)
+    } else if r.min_difficulty {
+        parent - parent % r.interval
+    } else {
+        parent
+    };
+    let have = chain_back(peer, net, p, h.prev, parent, down)?;
+    arcade_chain::retarget::check(p, height, h.bits, h.time, &|x| have.get(&x).copied())?;
+    remember_hdrs(net, &[(p.block_id(h), height, *h)]);
     Ok(())
 }
 
@@ -731,6 +837,34 @@ mod difficulty {
         assert!(!arcade_chain::params::too_easy(test, test.pow_limit_bits, 0x1b0404cb));
         // Kotia (staked, its work is not checked): the rule is off for it
         assert!(!kot.max_easier);
+    }
+
+    #[test]
+    fn exact_difficulty_holds_for_real_testnet4_headers_and_refuses_a_cheap_one() {
+        // tBTC (testnet4) headers 161279..=163356 as chaind keeps them: a period boundary at 163296 (BIP94), then
+        // blocks with the minimum-difficulty exception and without
+        let p: &'static ChainParams = &arcade_chain::params::BITCOIN_TEST4;
+        let from = 161_279u32;
+        let text = std::fs::read_to_string(format!("{}/src/testdata/btctest-{from}.hex", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let hs: Vec<Header> = text.lines().map(|l| Header::parse(&hex::decode(l).unwrap()[..].try_into().unwrap())).collect();
+        let net = "btctest-unit";
+        let all: Vec<(Hash256, u32, Header)> = hs.iter().enumerate().map(|(i, h)| (p.block_id(h), from + i as u32, *h)).collect();
+        remember_hdrs(net, &all);
+        let (mut min, mut normal) = (0, 0);
+        for (i, h) in hs.iter().enumerate().skip(2017) {
+            let height = from + i as u32;
+            let raw = h.encode();
+            exact_difficulty("x", net, p, &raw, h).unwrap_or_else(|e| panic!("{height}: {e}"));
+            if h.bits == p.pow_limit_bits { min += 1 } else { normal += 1 }
+        }
+        assert!(min > 0 && normal > 0, "both kinds checked ({min} minimum, {normal} normal)");
+        // a cheap header: minimum difficulty although it comes less than 20 minutes after its parent
+        let i = (2018..hs.len()).find(|&i| hs[i].time <= hs[i - 1].time + 1200).unwrap();
+        let mut fake = hs[i];
+        fake.bits = p.pow_limit_bits;
+        let e = exact_difficulty("x", net, p, &fake.encode(), &fake).unwrap_err();
+        assert!(e.contains("bad-diffbits"), "{e}");
+        st().lock().unwrap().chain_hdrs.remove(net);
     }
 
     #[test]
