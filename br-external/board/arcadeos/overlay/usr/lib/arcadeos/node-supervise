@@ -4,7 +4,7 @@
 # wenn seine Daten fehlen (z.B. Platte nicht eingebunden). Nach einem Absturz Neustart nach 30 s, bei Code 3 alle 60 s.
 # SIGTERM (vom Init-Skript): Knoten sauber beenden (schliesst seine Datenbanken), darauf warten, dann enden.
 # Kurze Meldungen gehen ins Syslog (logger -t <name>) und ins Audit-Log; der Knoten schreibt selbst sein debug.log.
-# Benutzt von S65kotia und S66pepecoin.
+# Benutzt von S64chaind und S68lwq.
 
 . /usr/lib/arcadeos/common.sh
 
