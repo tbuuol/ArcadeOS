@@ -41,11 +41,12 @@ fn conf(app: &App, key: &str, default: &str) -> String {
 
 impl Pub {
     pub fn new(app: &App) -> Pub {
-        let accounts = std::fs::read_to_string(app.cfg.state.join("accounts.json"))
+        let mut accounts = std::fs::read_to_string(app.cfg.state.join("accounts.json"))
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_else(|| json!({}));
-        Pub {
+        let dropped = drop_sent_copies(&mut accounts);
+        let p = Pub {
             accounts: Mutex::new(accounts),
             sessions: Mutex::new(load_sessions(&app.cfg.state.join("sessions.json"))),
             hits: Default::default(),
@@ -60,7 +61,12 @@ impl Pub {
             faucet_amount: conf(app, "FAUCET_AMOUNT", "1").parse().unwrap_or(1.0),
             faucet_daily: conf(app, "FAUCET_DAILY", "20").parse().unwrap_or(20),
             sessions_path: app.cfg.state.join("sessions.json"),
+        };
+        if dropped > 0 {
+            p.save(app);
+            crate::log(&format!("Konten: {dropped} alte Kopie(n) gesendeter Nachrichten geloescht (die Box speichert keine mehr)"));
         }
+        p
     }
     fn save(&self, app: &App) {
         let p = app.cfg.state.join("accounts.json");
@@ -565,6 +571,32 @@ fn messages(app: &App, r: &Req) -> Out {
 }
 
 /// Schluessel eines @name oder einer Adresse
+/// "0.5" / "12,25" -> kleinste Einheit (8 Nachkommastellen); None bei Unlesbarem oder 0
+fn parse_amount(s: &str) -> Option<u64> {
+    let s = s.trim().replace(',', ".");
+    let (i, f) = s.split_once('.').unwrap_or((&s, ""));
+    if (i.is_empty() && f.is_empty()) || f.len() > 8 || !i.bytes().all(|c| c.is_ascii_digit()) || !f.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let whole: u64 = if i.is_empty() { 0 } else { i.parse().ok()? };
+    let frac: u64 = format!("{f:0<8}").parse().ok()?;
+    whole.checked_mul(100_000_000)?.checked_add(frac).filter(|v| *v > 0)
+}
+
+#[cfg(test)]
+mod amount_tests {
+    #[test]
+    fn amounts() {
+        assert_eq!(super::parse_amount("0.5"), Some(50_000_000));
+        assert_eq!(super::parse_amount("12,25"), Some(1_225_000_000));
+        assert_eq!(super::parse_amount("1"), Some(100_000_000));
+        assert_eq!(super::parse_amount(".00000001"), Some(1));
+        assert_eq!(super::parse_amount("0"), None);
+        assert_eq!(super::parse_amount("1.123456789"), None);
+        assert_eq!(super::parse_amount("abc"), None);
+    }
+}
+
 fn key_of(app: &App, to: &str) -> Value {
     let to = to.trim().trim_start_matches('@');
     let (addr, tag) = if utxo::key_of(to).is_some() {
@@ -626,28 +658,33 @@ fn message(app: &App, p: &Pub, pk: &str, b: &Value) -> Out {
     }
 }
 
-/// Eigene Kopien gesendeter Nachrichten: im Browser an den EIGENEN Messenger-Schluessel versiegelt, die Box
-/// bewahrt sie nur auf (kann sie nicht lesen). So sieht man Gesendetes in jedem Browser, ohne localStorage.
-fn sent_list(p: &Pub, pk: &str) -> Out {
-    let a = p.accounts.lock().unwrap();
-    ok(json!({"sent": a[pk]["sent"].as_array().cloned().unwrap_or_default()}))
+/// Die Box speichert keine Kopien gesendeter Nachrichten (User 2026-12-01): Gesendetes zeigt die eigene Kopie in der
+/// Chain (an den eigenen Schluessel, wie arcade-v1). Was frueher unter "sent" lag (/api/sent, entfernt), geht beim Start.
+fn drop_sent_copies(accounts: &mut Value) -> usize {
+    let mut n = 0;
+    if let Some(m) = accounts.as_object_mut() {
+        for a in m.values_mut() {
+            if let Some(o) = a.as_object_mut() {
+                if let Some(s) = o.remove("sent") {
+                    n += s.as_array().map(|v| v.len()).unwrap_or(1);
+                }
+            }
+        }
+    }
+    n
 }
 
-fn sent_add(app: &App, p: &Pub, pk: &str, b: &Value) -> Out {
-    let (Some(txid), Some(boxed)) = (b["txid"].as_str(), b["box"].as_str()) else { return bad(400, "txid und box fehlen") };
-    if !is_hex(txid, 64) || boxed.len() > 20_000 || hex::decode(boxed).is_err() {
-        return bad(400, "Kopie nicht im erwarteten Format");
+#[cfg(test)]
+mod sent_tests {
+    use super::*;
+
+    #[test]
+    fn old_sent_copies_go_and_nothing_else() {
+        let mut a = json!({"k1": {"tag": "a", "sent": [{"txid": "x"}, {"txid": "y"}], "history": [1]}, "k2": {"tag": "b"}});
+        assert_eq!(drop_sent_copies(&mut a), 2);
+        assert_eq!(a, json!({"k1": {"tag": "a", "history": [1]}, "k2": {"tag": "b"}}));
+        assert_eq!(drop_sent_copies(&mut a), 0);
     }
-    {
-        let mut a = p.accounts.lock().unwrap();
-        let list = a[pk]["sent"].as_array().cloned().unwrap_or_default();
-        let mut list: Vec<Value> = list.into_iter().filter(|x| x["txid"] != txid).collect();
-        list.push(json!({"txid": txid, "at": now(), "box": boxed}));
-        let n = list.len();
-        a[pk]["sent"] = json!(list.into_iter().skip(n.saturating_sub(300)).collect::<Vec<_>>());
-    }
-    p.save(app);
-    ok(json!({"ok": true}))
 }
 
 fn route(app: &App, p: &Pub, r: &Req) -> Out {
@@ -783,6 +820,43 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
             }
             match (r.method, path) {
                 ("GET", "/api/me") => me(app, p, &pk),
+                // alle Ketten: Parameter zum Ableiten (Browser), Guthaben je Adresse, Muenzen, Senden (User 2026-12-01)
+                ("GET", "/api/chainparams") => ok(crate::wallets::chain_params()),
+                ("GET", "/api/feehint") => {
+                    let net = r.query.split('&').find_map(|x| x.strip_prefix("chain=")).unwrap_or("").to_string();
+                    ok(crate::wallets::fee_hint(&net))
+                }
+                ("GET", "/api/wallets") | ("POST", "/api/wallets") => {
+                    let addr = p.accounts.lock().unwrap()[pk.as_str()]["address"].as_str().unwrap_or("").to_string();
+                    let given = if r.method == "POST" { r.body["addrs"].clone() } else { Value::Null };
+                    ok(crate::wallets::list(app, &addr, &given))
+                }
+                ("GET", "/api/coins") => {
+                    let q = |k: &str| r.query.split('&').find_map(|x| x.strip_prefix(k)).unwrap_or("").to_string();
+                    match crate::wallets::coins_on(app, &q("chain="), &q("addr=")) {
+                        Ok(c) => ok(json!({"coins": c})),
+                        Err(e) => bad(409, e),
+                    }
+                }
+                ("POST", "/api/chainpay") => {
+                    let addr = p.accounts.lock().unwrap()[pk.as_str()]["address"].as_str().unwrap_or("").to_string();
+                    let b = r.body;
+                    // "alles senden": kein Betrag, die Box nimmt alles minus Gebuehr
+                    let all = b["all"] == true;
+                    let amount = if all { Some(0) } else { b["amount"].as_str().and_then(parse_amount) };
+                    let Some(amount) = amount else { return bad(400, "Betrag unlesbar (höchstens 8 Nachkommastellen)") };
+                    match crate::wallets::pay_offer(app, &addr, b["chain"].as_str().unwrap_or(""), b["from"].as_str().unwrap_or(""), b["to"].as_str().unwrap_or(""), amount, all, b["fee"].as_u64().unwrap_or(0)) {
+                        Ok(v) => ok(v),
+                        Err(e) => bad(400, e),
+                    }
+                }
+                ("POST", "/api/chainsend") => {
+                    let addr = p.accounts.lock().unwrap()[pk.as_str()]["address"].as_str().unwrap_or("").to_string();
+                    match crate::wallets::pay_send(app, &addr, r.body) {
+                        Ok(v) => ok(v),
+                        Err(e) => bad(400, e),
+                    }
+                }
                 ("POST", "/api/faucet") => faucet(app, p, r, &pk),
                 ("POST", "/api/claim") => claim_public(app, p, &pk, r.body["tag"].as_str().unwrap_or("")),
                 ("POST", "/api/send") => send_public(app, p, &pk, r.body),
@@ -796,8 +870,6 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                 }
                 ("POST", "/api/announce") => announce(app, p, &pk, r.body),
                 ("POST", "/api/message") => message(app, p, &pk, r.body),
-                ("GET", "/api/sent") => sent_list(p, &pk),
-                ("POST", "/api/sent") => sent_add(app, p, &pk, r.body),
                 _ => bad(404, "unbekannt"),
             }
         }

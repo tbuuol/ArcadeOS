@@ -384,6 +384,10 @@ fn step(app: &App, path: &PathBuf) -> Result<bool, String> {
         }
         u.height
     };
+    // geliehen: nie ab Block 1 ueber das Mesh (1,5 Mio Bloecke); dafuer braucht es einen Schnappschuss
+    if height == 0 && crate::chain::borrowed().is_some() {
+        return Err("kein passender Schnappschuss - Neuaufbau ab Block 1 ueber die geliehene Kette abgelehnt (lokalen Knoten oder utxo.idx noetig)".into());
+    }
     if height == 0 && app.utxo.lock().unwrap().hash == [0; 32] {
         let g = internal(rpc(cfg, "getblockhash", json!([0]))?.as_str().unwrap_or(""))?;
         app.utxo.lock().unwrap().hash = g;

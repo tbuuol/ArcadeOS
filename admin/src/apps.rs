@@ -14,12 +14,15 @@ pub struct BuiltIn {
     pub name: &'static str,
     pub url: &'static str,
     pub about: &'static str,
+    /// Bild fuer die App-Karte (Weg auf der Seite)
+    pub image: &'static str,
     /// an, solange der Betreiber nichts anderes sagt
     pub default_on: bool,
 }
 
 pub const BUILTIN: &[BuiltIn] = &[BuiltIn {
     id: "lwq",
+    image: "/lwq-cover.svg",
     name: "LiteWorldsQuest",
     url: "/lwq-beta/client/",
     about: "Das Rollenspiel dieser Arcade (läuft hier auf der Box, nicht eingeschrieben).",
@@ -67,10 +70,28 @@ pub fn status(app: &App) -> Value {
            "inscribed_note": "Eingeschriebene Apps laufen auf dieser Arcade noch nicht: der Schalter bestimmt, welche später angeboten werden."})
 }
 
+/// Bilder einer App-Karte ("cover", "icon": Inschrift-IDs im JSON der Karte, wie die Arcades sie schreiben), als Weg
+/// fuer die Seite (/content/<id>); nur Bilder, die als Inschrift im Index sind und ein Bild-Typ haben. Aus dem rohen JSON
+/// der Karten-Inschrift gelesen, damit schon gespeicherte Karten (ohne "icon") sie auch haben.
+fn card_images(txid: &str) -> (Option<String>, Option<String>) {
+    let Some(card) = crate::appindex::inscription(txid) else { return (None, None) };
+    let Ok(said) = serde_json::from_str::<Value>(&card.json) else { return (None, None) };
+    let Some(g) = ["app", "game"].iter().find_map(|k| said.get(*k).filter(|x| x.is_object())) else { return (None, None) };
+    let pick = |k: &str| -> Option<String> {
+        let id = g[k].as_str()?.to_ascii_lowercase();
+        if id.len() != 64 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        let i = crate::appindex::inscription(&id)?;
+        i.ctype.to_ascii_lowercase().starts_with("image/").then(|| format!("/content/{id}"))
+    };
+    (pick("cover"), pick("icon"))
+}
+
 /// Fuer die Nutzer-Seite und das App-Fenster: nur die eingeschalteten
 pub fn public_list(app: &App) -> Value {
     let v = settings(app);
-    let mut list: Vec<Value> = BUILTIN.iter().filter(|b| is_on(&v, b.id, b.default_on)).map(|b| json!({"id": b.id, "name": b.name, "url": b.url, "about": b.about})).collect();
+    let mut list: Vec<Value> = BUILTIN.iter().filter(|b| is_on(&v, b.id, b.default_on)).map(|b| json!({"id": b.id, "name": b.name, "url": b.url, "about": b.about, "cover": b.image, "icon": b.image})).collect();
     // eingeschriebene, die der Betreiber eingeschaltet hat: Karte und die Seite, die Spielen oeffnet (play, sonst die Karte)
     let names = app.index.lock().unwrap().by_addr.clone();
     for c in crate::appindex::cards() {
@@ -80,8 +101,9 @@ pub fn public_list(app: &App) -> Value {
             continue;
         }
         let page = g["play"].as_str().filter(|p| crate::appindex::inscription(p).is_some_and(|i| i.creator == c.creator)).unwrap_or(&c.txid).to_string();
+        let (cover, icon) = card_images(&c.txid);
         list.push(json!({"id": id, "name": g["name"], "about": g["description"], "card": c.txid, "page": page, "url": format!("/app/?id={}", c.txid),
-            "by": names.get(&c.creator), "wallet": g["wallet"], "media": g["media"], "version": g["version"]}));
+            "by": names.get(&c.creator), "wallet": g["wallet"], "media": g["media"], "version": g["version"], "cover": cover, "icon": icon}));
     }
     json!({"apps": list})
 }

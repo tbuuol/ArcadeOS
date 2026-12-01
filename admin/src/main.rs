@@ -36,6 +36,9 @@ mod rt;
 mod viewer;
 mod sendreq;
 mod trade;
+mod chain;
+mod wallets;
+mod arc;
 use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
 use ripemd::Ripemd160;
 use serde_json::{json, Value};
@@ -223,6 +226,10 @@ fn rpc(cfg: &Cfg, method: &str, params: Value) -> Result<Value, String> {
 
 /// Rohe JSON-RPC-Anfrage (einzeln oder als Batch-Liste)
 fn rpc_post(cfg: &Cfg, body: &str) -> Result<Value, String> {
+    // geliehene Chain: aus der eigenen, geprueften Liste des Blockholers (chain.rs)
+    if let Some(net) = chain::borrowed() {
+        return chain::post(net, body);
+    }
     let cookie = std::fs::read_to_string(&cfg.cookie).map_err(|e| format!("RPC-Cookie: {e} (laeuft pepecoind?)"))?;
     let auth = base64::engine::general_purpose::STANDARD.encode(cookie.trim());
     let mut s = TcpStream::connect(&cfg.rpc).map_err(|e| format!("RPC: {e}"))?;
@@ -494,6 +501,7 @@ fn status(app: &App) -> Resp {
         "tag": tag,
         "pending": admin["pending"],
         "owner": admin["owner"],
+        "source": chain::status(),
     }))
 }
 
@@ -730,12 +738,16 @@ fn owner(app: &App, b: &Value) -> Resp {
 }
 
 /// Was der Betreiber fuer eine Aenderung der Freigaben signiert:
-/// "arcadeos-chains\n<Knoten>\n<Zufallszahl>\nshare <net>=1|0 ...\nborrow <net>=1|0 ...\npayto <net>=<Adresse>|- ..." (Reihenfolge:
-/// share::CHAINS, borrow::lendable(); fehlende = 0).
+/// "arcadeos-chains\n<Knoten>\n<Zufallszahl>\nshare <net>=1|0 ...\nborrow <net> <net> ...|-\npayto <net>=<Adresse>|- ..."
+/// (share/payto in der Reihenfolge von share::CHAINS, fehlende = 0; borrow: NUR die eingeschalteten Chains, deren Regeln wir haben,
+/// nach Namen sortiert, "-" wenn keine. So haengt die Nachricht nicht davon ab, welche Chains die Seite gerade zeigt: die
+/// Leihen-Liste entsteht aus den Angeboten und aendert sich, Wunsch Nutzer 2026-11-30).
 fn chains_message(node: &str, nonce: &str, share: &serde_json::Map<String, Value>, borrow: &serde_json::Map<String, Value>, payto: &serde_json::Map<String, Value>) -> String {
     let on = |m: &serde_json::Map<String, Value>, k: &str| if m.get(k).and_then(Value::as_bool) == Some(true) { 1 } else { 0 };
     let s: Vec<String> = share::CHAINS.iter().map(|c| format!("{}={}", c.net, on(share, c.net))).collect();
-    let b: Vec<String> = borrow::lendable().iter().map(|l| format!("{}={}", l.net, on(borrow, l.net))).collect();
+    let mut b: Vec<&str> = borrow::lendable().iter().filter(|l| on(borrow, l.net) == 1).map(|l| l.net).collect();
+    b.sort_unstable();
+    let b = if b.is_empty() { vec!["-"] } else { b };
     let p: Vec<String> = share::CHAINS.iter().map(|c| format!("{}={}", c.net, payto.get(c.net).and_then(Value::as_str).filter(|a| !a.is_empty()).unwrap_or("-"))).collect();
     format!("arcadeos-chains\n{node}\n{nonce}\nshare {}\nborrow {}\npayto {}", s.join(" "), b.join(" "), p.join(" "))
 }
@@ -849,6 +861,8 @@ fn main() {
         return selftest();
     }
     std::fs::create_dir_all(&cfg.state).ok();
+    // Kettenquelle: lokaler Knoten oder geliehen (CHAIN=borrow:<net> in <state>/config)
+    chain::init(&cfg.state);
     let admin = std::fs::read_to_string(cfg.state.join("admin.json"))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -858,6 +872,11 @@ fn main() {
     // ADMIN_ONLY=share: nur das Teilen (Tests mit eigener meshd-Instanz; keine Indizes)
     if env("ADMIN_ONLY", "") != "share" {
         app.write_about();
+        // geliehen: EIN Blockholer fuer alle Indexe
+        if chain::borrowed().is_some() {
+            let st = app.cfg.state.clone();
+            std::thread::spawn(move || chain::run(st));
+        }
         let a = app.clone();
         std::thread::spawn(move || indexer(a));
         let a = app.clone();
@@ -875,6 +894,8 @@ fn main() {
     // Teilen der Chain-Knoten mit anderen Arcades (standardmaessig nichts; share.rs)
     let a = app.clone();
     std::thread::spawn(move || share::run(a));
+    // ARCADE Testnet geliehen: den Koepfen ab Block 0 folgen, solange es freigeschaltet ist (arc.rs)
+    std::thread::spawn(arc::run);
     // Raeume fuer App-Fenster (rt.rs; Caddy: /rt/* der Arcade-Seite)
     let a = app.clone();
     let rl = env("ADMIN_RT_LISTEN", "127.0.0.1:8099");

@@ -1,0 +1,33 @@
+{
+ "net": "arctest",
+ "_note": "The ARCADE testnet built into V1.0. Restarted 2026-11-15 (third start) with rules version 3 from block 0: blobs (files, games, git), the ledger on ARCADE (tags, profiles, tag expiry, @tag repos, pull requests), the tenth with its challenge window and the coins and ord fraud proofs, on top of the real proof of time, time keepers and the writer's share. Block 0 names the code release it started from (v0.1.72) and carries Pepecoin testnet's ledger (tags, tokens, balances at its block 1,569,097). Genesis writers: the GX10 and the JB20B. Test coins started over.",
+ "genesis": {
+  "time": 1794719880,
+  "closed_list": "f495a3889b58ecc9054b6f9f06a3ddd40c77edd400c9f93a1b5923a4456281b7",
+  "final_list": "c70a5a0fc56e8e0757f59d466292460fb2fda118f3d448807771f324b4d56a8c",
+  "beacon_1": "261fbf07c77cd9c60eaf1fe9f1f839f1c80c8bde8ec38f606fde4e584d104234",
+  "beacon_2": "40c3ca4bb3342aed783f46e384b340327c6496f9c3dd19897fed46050585f2de",
+  "difficulty": "16672005803844171",
+  "ledger": "4b25079ab769d807b47dbedbaf770b0d377dd9a2490ef789db3b0182d0990fa3",
+  "code": "0d4fdc79b3e67f76089b7239cbe1188fb12fb3f686fcc0fb1eb44e255d3d3ec8"
+ },
+ "holders": [
+  {
+   "key": "b2c3efb8060c4ec479dffa1353f97ad1cf575fac558d72dc1cfa20a6092e634d",
+   "bytes": 1073741824,
+   "pay": "aRiSc8VhEManoNumdVhVyyg4LFAqaCKQya",
+   "_who": "GX10"
+  },
+  {
+   "key": "da506e1f9dcf0cb8bb227472dce65f44f4f78af10da641a493e9e5d6b39f3942",
+   "bytes": 1073741824,
+   "pay": "aXeV2c4YTSXLHVHRP5EdfYqeRX9oU4et2e",
+   "_who": "JB20B"
+  }
+ ],
+ "steps_per_second": 250000,
+ "segment_bytes": 16777216,
+ "time": "vdf",
+ "_checkpoints": "Release checkpoints (§15 step 18): each release adds the newest settled block of this chain.",
+ "checkpoints": [[6600, "b3e019ec172db90337f8aafc417f0412fcb564a631ca400111a2c845d495c633"], [7700, "7cdd8cf5d8595ec2bffd82d8e66c85e7169e1c645a82ae2eab7b580de113459d"]]
+}

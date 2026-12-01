@@ -50,8 +50,15 @@ pub fn lendable() -> &'static [Lendable] {
             Lendable { net: "lky", name: "Luckycoin", params: &LUCKYCOIN_MAIN },
             Lendable { net: "wjk", name: "Wojakcoin", params: &WOJAKCOIN_MAIN },
             Lendable { net: "flop", name: "Flopcoin", params: &FLOPCOIN_MAIN },
+            // ohne Arbeit: Koepfe ab Block 0 nach den Regeln der Kette (arc.rs)
+            Lendable { net: crate::arc::NET, name: "ARCADE Testnet", params: crate::arc::params() },
         ]
     })
+}
+
+/// Ob der Betreiber das Leihen dieser Chain freigeschaltet hat
+pub fn is_on(net: &str) -> bool {
+    st().lock().unwrap().borrow.get(net) == Some(&true)
 }
 
 const FAILING: u32 = 3;
@@ -256,7 +263,15 @@ pub fn on_rtt(peer: &str, rtt_ms: Option<f64>) {
 /// Die Teiler einer Chain in der Reihenfolge, in der sie gefragt werden
 fn sharers(net: &str) -> Vec<String> {
     let g = st().lock().unwrap();
-    let mut v: Vec<String> = g.offers.iter().filter(|(_, n)| n.contains_key(net)).map(|(p, _)| p.clone()).collect();
+    // ARCADE: nur Teiler mit unserem Block 0 (eine lokale Test-Chain nennt im Angebot einen anderen, "g")
+    let zero = (net == crate::arc::NET).then(crate::arc::block0_hex);
+    let mut v: Vec<String> = g
+        .offers
+        .iter()
+        .filter(|(_, n)| n.contains_key(net))
+        .filter(|(_, n)| zero.as_ref().is_none_or(|z| n[net]["g"].as_str().is_none_or(|g| g == z)))
+        .map(|(p, _)| p.clone())
+        .collect();
     v.sort_by(|a, b| {
         let key = |p: &String| {
             let f = g.failures.get(p).copied().unwrap_or(0);
@@ -313,6 +328,10 @@ fn allowed(m: &str, p: &Value) -> Result<(), String> {
         "getblock" | "getrawtransaction" | "getblockheader" => Err(format!("{m}: only the raw form is borrowed (it can be checked)")),
         "getblockchaininfo" | "getblockcount" | "getbestblockhash" | "getblockhash" | "getrawmempool" | "getmempoolentry"
         | "getmempoolinfo" | "gettxout" | "getdifficulty" | "estimatefee" | "estimatesmartfee" | "getnetworkinfo" | "sendrawtransaction" => Ok(()),
+        // die Coins von Adressen (arcade-v1 / arcade coinscan.py): das Wort des Teilers; wallets.rs prueft jede im Block
+        // ARCADE: die Koepfe ab einer Hoehe (arcade-v1 rpc.rs; arc.rs prueft jeden selbst)
+        "arcade_headers" if p.get(0).and_then(Value::as_u64).is_some() && p.get(1).and_then(Value::as_u64).is_some_and(|n| (1..=crate::arc::LENT_HEADERS).contains(&n)) => Ok(()),
+        "arcade_coinscan" if p.get(0).and_then(|o| o["addresses"].as_array()).is_some_and(|a| !a.is_empty() && a.len() <= 20 && a.iter().all(Value::is_string)) => Ok(()),
         _ => Err(format!("{m} is not borrowed")),
     }
 }
@@ -343,6 +362,24 @@ fn work_ok(p: &ChainParams, h: &Header, b: Option<&Block>) -> Result<(), String>
 /// Eine Antwort pruefen, soweit sie sich aus den Bytes pruefen laesst
 fn check(p: &ChainParams, m: &str, params: &Value, a: &Value) -> Result<(), String> {
     let Some(r) = a.get("r") else { return Ok(()) }; // ein Fehler des Knotens: nichts zu pruefen
+    // ARCADE: keine 80-Byte-Koepfe, keine Arbeit; ein Block zaehlt nur auf dem gefolgten Zweig (arc.rs)
+    if p.chain_no == crate::arc::params().chain_no {
+        return match m {
+            "getblock" => {
+                let want = params.get(0).and_then(Value::as_str).and_then(|s| Hash256::from_hex(s).ok()).ok_or("hash")?;
+                let raw = r.as_str().and_then(|s| hex::decode(s).ok()).ok_or("block is not hex")?;
+                crate::arc::check_block(&raw, &want).map(|_| ())
+            }
+            "getrawtransaction" => {
+                let want = params.get(0).and_then(Value::as_str).and_then(|s| Hash256::from_hex(s).ok()).ok_or("txid")?;
+                let raw = r.as_str().and_then(|s| hex::decode(s).ok()).ok_or("tx is not hex")?;
+                let t = Tx::parse_with(&raw, &p.format).map_err(|_| "tx does not parse".to_string())?;
+                (t.txid == want).then_some(()).ok_or_else(|| "tx is not the one asked for".into())
+            }
+            "getblockheader" => Err("ARCADE headers come only as arcade_headers".into()),
+            _ => Ok(()),
+        };
+    }
     match m {
         "getblock" => {
             let want = params.get(0).and_then(Value::as_str).and_then(|s| Hash256::from_hex(s).ok()).ok_or("hash")?;
@@ -387,6 +424,12 @@ fn check(p: &ChainParams, m: &str, params: &Value, a: &Value) -> Result<(), Stri
 /// Aufrufe [(method, params)] auf einer geliehenen Chain: (wer geantwortet hat, je Aufruf {"r"} oder {"e"}).
 /// Nur wenn der Betreiber das Leihen dieser Chain freigeschaltet hat.
 pub fn call(net: &str, calls: &[(String, Value)]) -> Result<(String, Vec<Value>), String> {
+    call_skip(net, calls, &[])
+}
+
+/// Wie `call`, aber ohne die Teiler in `skip` (Kennung): fuer einen Aufruf, den nicht jeder Teiler kann
+/// (arcade_coinscan: ein Teiler, der nur seinen Core teilt, sagt "does not answer").
+pub fn call_skip(net: &str, calls: &[(String, Value)], skip: &[String]) -> Result<(String, Vec<Value>), String> {
     let l = lendable().iter().find(|l| l.net == net).ok_or("unknown chain")?;
     if st().lock().unwrap().borrow.get(net) != Some(&true) {
         return Err(format!("borrowing {} is off (Admin: Chains)", l.name));
@@ -407,14 +450,14 @@ pub fn call(net: &str, calls: &[(String, Value)]) -> Result<(String, Vec<Value>)
         allowed(m, p)?;
     }
     let mut tried = Vec::new();
-    for peer in sharers(net) {
+    for peer in sharers(net).into_iter().filter(|p| !skip.contains(p)) {
         match ask_once(&peer, net, calls) {
             Ok(answers) => {
                 let mut bad = calls.iter().zip(&answers).find_map(|((m, p), a)| check(l.params, m, p, a).err().map(|e| format!("{m}: {e}")));
                 // Bloecke und Koepfe: die Schwierigkeit darf zum Block darunter nicht mehr als 4x fallen
                 if bad.is_none() {
                     bad = calls.iter().zip(&answers).find_map(|((m, _), a)| {
-                        let raw = a["r"].as_str().filter(|_| m == "getblock" || m == "getblockheader")?;
+                        let raw = a["r"].as_str().filter(|_| (m == "getblock" || m == "getblockheader") && net != crate::arc::NET)?;
                         link_ok(&peer, net, l.params, raw).err().map(|e| format!("{m}: {e}"))
                     });
                 }
@@ -519,23 +562,64 @@ pub fn tips_loop() {
     }
 }
 
-/// Fuer die Admin-Oberflaeche
+/// Anzeigename einer angebotenen Chain, deren Regeln wir nicht haben (sonst der Schluessel, wie er im Angebot steht)
+fn offered_name(net: &str) -> String {
+    match net {
+        "arc" => "ARCADE",
+        "arctest" => "ARCADE Testnet",
+        "btc" => "Bitcoin",
+        "dgbtest" => "DigiByte Testnet",
+        "shic" => "Shibacoin",
+        "jkc" => "Junkcoin",
+        _ => net,
+    }
+    .to_string()
+}
+
+/// Fuer die Admin-Oberflaeche. Die Liste entsteht aus den Angeboten der verbundenen Arcades (Wunsch Nutzer 2026-11-30):
+/// eine Chain, deren Regeln wir haben (lendable), steht drin, wenn sie jemand anbietet oder wir sie leihen ("checkable":
+/// true, mit Schalter); eine angebotene Chain ohne Regeln hier steht nur zur Ansicht drin ("checkable": false, leihen geht
+/// nicht, weil wir ihre Bloecke nicht pruefen koennten). Bekannte zuerst in fester Reihenfolge, dann die anderen nach Name.
 pub fn status() -> Value {
-    let order: Vec<(&str, Vec<String>)> = lendable().iter().map(|l| (l.net, sharers(l.net))).collect();
-    let payees: Vec<Option<(String, String)>> = lendable().iter().map(|l| payee(l.net)).collect();
+    let known: Vec<(&Lendable, Vec<String>, Option<(String, String)>)> =
+        lendable().iter().map(|l| (l, sharers(l.net), payee(l.net))).collect();
+    let others: Vec<(String, Vec<String>)> = {
+        let g = st().lock().unwrap();
+        let nets: std::collections::BTreeSet<String> = g.offers.values().flat_map(|m| m.keys().cloned()).collect();
+        drop(g);
+        nets.into_iter().filter(|n| !lendable().iter().any(|l| l.net == n)).map(|n| {
+            let s = sharers(&n);
+            (n, s)
+        }).collect()
+    };
+    // vor der Sperre: arc.rs fragt beim Folgen selbst ueber diese Datei
+    let arc = crate::arc::status();
     let g = st().lock().unwrap();
-    let chains: Vec<Value> = lendable()
+    let list = |net: &str, peers: &[String]| -> Vec<Value> {
+        peers.iter().take(8).map(|p| json!({"peer": &p[..16.min(p.len())], "height": g.offers.get(p).and_then(|o| o.get(net)).map(|o| o["h"].clone()),
+            "rtt_ms": g.rtt.get(p), "failures": g.failures.get(p).copied().unwrap_or(0)})).collect()
+    };
+    let mut chains: Vec<Value> = known
         .iter()
-        .zip(order)
-        .zip(payees)
-        .map(|((l, (_, peers)), pay)| {
-            let list: Vec<Value> = peers.iter().take(8).map(|p| json!({"peer": &p[..16], "height": g.offers[p][l.net]["h"],
-                "rtt_ms": g.rtt.get(p), "failures": g.failures.get(p).copied().unwrap_or(0)})).collect();
-            json!({"net": l.net, "name": l.name, "borrow": g.borrow.get(l.net).copied().unwrap_or(false), "sharers": list,
-                   "mempool": g.pool.get(l.net).map_or(0, |p| p.txs.len()), "sharers_agree": g.tips.get(l.net),
-                   "sharer_paid_at": pay.map(|(p, a)| json!({"peer": &p[..16], "address": a}))})
+        .filter(|(l, peers, _)| !peers.is_empty() || g.borrow.get(l.net) == Some(&true))
+        .map(|(l, peers, pay)| {
+            json!({"net": l.net, "name": l.name, "checkable": true, "borrow": g.borrow.get(l.net).copied().unwrap_or(false),
+                   "sharers": list(l.net, peers), "mempool": g.pool.get(l.net).map_or(0, |p| p.txs.len()), "sharers_agree": g.tips.get(l.net),
+                   "sharer_paid_at": pay.as_ref().map(|(p, a)| json!({"peer": &p[..16.min(p.len())], "address": a})),
+                   "arc": if l.net == crate::arc::NET { arc.clone() } else { Value::Null }})
         })
         .collect();
+    let mut rest: Vec<Value> = others
+        .iter()
+        .filter(|(_, peers)| !peers.is_empty())
+        .map(|(n, peers)| {
+            // ARCADE nennt im Angebot seinen Block 0 ("g"): eine lokale Test-Chain hat einen anderen
+            let genesis = peers.iter().find_map(|p| g.offers.get(p)?.get(n)?["g"].as_str().map(str::to_string));
+            json!({"net": n, "name": offered_name(n), "checkable": false, "borrow": false, "sharers": list(n, peers), "mempool": 0, "genesis": genesis})
+        })
+        .collect();
+    rest.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    chains.extend(rest);
     json!({"chains": chains, "asked": g.asked, "wrong_answers": g.refused, "pushed_unreadable": g.pushed_bad})
 }
 
@@ -588,6 +672,11 @@ mod tests {
         assert!(allowed("getrawtransaction", &json!(["00", true])).is_err());
         assert!(allowed("getblockheader", &json!(["00", false])).is_ok());
         assert!(allowed("getblockheader", &json!(["00"])).is_err());
+        // Coins von Adressen: nur die Form der Arcades, hoechstens 20 Adressen
+        assert!(allowed("arcade_coinscan", &json!([{"addresses": ["a", "b"]}])).is_ok());
+        assert!(allowed("arcade_coinscan", &json!([{"addresses": []}])).is_err());
+        assert!(allowed("arcade_coinscan", &json!([])).is_err());
+        assert!(allowed("arcade_coinscan", &json!([{"addresses": vec!["x"; 21]}])).is_err());
         for wallet in ["getbalance", "sendtoaddress", "dumpprivkey", "signrawtransaction", "listunspent", "stop"] {
             assert!(allowed(wallet, &json!([])).is_err(), "{wallet}");
         }
