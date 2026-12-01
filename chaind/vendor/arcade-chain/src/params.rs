@@ -174,6 +174,9 @@ pub struct ChainParams {
     pub p2pkh_version: u8,
     pub p2sh_version: u8,
     pub wif_version: u8,
+    /// BIP44 coin type after SLIP-44 (satoshilabs/slips slip-0044.md, 2026-12-01): testnets 1, BTC 0, LTC 2, DOGE 3,
+    /// DGB 20, PEP 3434, LKY 790 (not 743), BELLS 762, WJK 20760, SHIC 4474, JKC 2013; no entry (Kotia, Flopcoin): 3.
+    /// The same as the arcade page derives (admin/web/arcade/wallet.js); arcade-v1 used 3 for every mainnet.
     pub bip44_coin_type: u32,
     pub protocol_version: i32,
     pub dns_seeds: &'static [&'static str],
@@ -937,7 +940,7 @@ pub static PEPECOIN_MAIN: ChainParams = ChainParams {
     p2pkh_version: 56,
     p2sh_version: 22,
     wif_version: 0x9e,
-    bip44_coin_type: 3,
+    bip44_coin_type: 3434,
     protocol_version: 70016,
     // From Pepecoin Core (pepecoinppc/pepecoin master, chainparams.cpp and chainparamsseeds.h)
     // and the nodes Strawberry's pepecoind was connected to on 2026-11-09. No user-agent rule:
@@ -988,7 +991,7 @@ pub static DIGIBYTE_MAIN: ChainParams = ChainParams {
     p2pkh_version: 30,
     p2sh_version: 63,
     wif_version: 128,
-    bip44_coin_type: 3,
+    bip44_coin_type: 20,
     protocol_version: 70019,
     dns_seeds: &[
         "seed.digibyte.io",
@@ -1146,7 +1149,7 @@ pub static LITECOIN_MAIN: ChainParams = ChainParams {
     p2pkh_version: 48,
     p2sh_version: 50, // legacy 5 ("3...") also decodes
     wif_version: 176,
-    bip44_coin_type: 3,
+    bip44_coin_type: 2,
     protocol_version: 70017,
     dns_seeds: &["seed-a.litecoin.loshan.co.uk", "dnsseed.thrasher.io", "dnsseed.ltcpool.org", "dnsseed.koin-project.com"],
     fixed_peers: &[],
@@ -1345,7 +1348,7 @@ pub static WOJAKCOIN_MAIN: ChainParams = ChainParams {
     p2sh_version: 5,
     wif_version: 201,
     // The existing arcades derive every mainnet add-on on coin type 3.
-    bip44_coin_type: 3,
+    bip44_coin_type: 20760,
     protocol_version: 70016,
     dns_seeds: &["wojak-seed.s3na.xyz"],
     fixed_peers: &[
@@ -1389,7 +1392,7 @@ pub static SHIBACOIN_MAIN: ChainParams = ChainParams {
     p2pkh_version: 63,
     p2sh_version: 22,
     wif_version: 158,
-    bip44_coin_type: 3,
+    bip44_coin_type: 4474,
     protocol_version: 70016,
     dns_seeds: &["seeds.shibacoinshic.org", "seednodes.shibacoinshic.org"],
     fixed_peers: &[
@@ -1441,7 +1444,7 @@ pub static BELLSCOIN_MAIN: ChainParams = ChainParams {
     p2pkh_version: 25,
     p2sh_version: 30,
     wif_version: 153,
-    bip44_coin_type: 3,
+    bip44_coin_type: 762,
     protocol_version: 70016,
     dns_seeds: &["bdnsseeder.quark.blue"],
     fixed_peers: &[
@@ -1495,7 +1498,7 @@ pub static LUCKYCOIN_MAIN: ChainParams = ChainParams {
     p2pkh_version: 47,
     p2sh_version: 5,
     wif_version: 175,
-    bip44_coin_type: 3,
+    bip44_coin_type: 790,
     protocol_version: 70015,
     dns_seeds: &["mainnet.luckycoinfoundation.org"],
     fixed_peers: &["149.102.135.48:9917", "5.161.255.153:9917", "207.180.249.242:9917", "91.99.78.148:9917"],
@@ -1543,7 +1546,7 @@ pub static JUNKCOIN_MAIN: ChainParams = ChainParams {
     p2pkh_version: 16,
     p2sh_version: 5,
     wif_version: 144,
-    bip44_coin_type: 3,
+    bip44_coin_type: 2013,
     protocol_version: 70015,
     dns_seeds: &["mainnet.junk-coin.com", "junk-seed.s3na.xyz", "jkc-seed.junkiewally.xyz"],
     fixed_peers: &["204.12.227.26:9771", "3.212.41.153:9771", "3.66.245.44:9771", "8.218.231.1:9771"],
