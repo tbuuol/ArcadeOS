@@ -42,7 +42,6 @@ fn cli(chain: &str) -> Option<&'static str> {
     Some(match chain {
         "kotia" => "/state/kotia/kotia-cli",
         "pepecoin-test" => "/state/pepecoin/pepecoin-cli",
-        "pepecoin" => "/state/pepecoin-main/pepecoin-cli",
         "litecoin" => "/state/litecoin/litecoin-cli",
         "litecoin-test" => "/state/litecoin-test/litecoin-cli",
         "dogecoin" => "/state/dogecoin/dogecoin-cli",
