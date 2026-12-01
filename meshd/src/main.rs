@@ -182,6 +182,12 @@ fn cmd_run(args: Vec<String>) {
         about_file: Some(about),
         // lokale Schnittstelle fuer Erweiterungen (ext.rs); MESHD_EXT=off schaltet sie ab
         ext: (std::env::var("MESHD_EXT").as_deref() != Ok("off")).then(ext::ExtConfig::from_env),
+        // oeffentliche IPv4 vom DynDNS-Dienst; ein Wechsel laesst meshd sich neu melden (MESHD_IP_FILE=off: nie)
+        ip_file: match std::env::var("MESHD_IP_FILE") {
+            Ok(v) if v == "off" => None,
+            Ok(v) => Some(v.into()),
+            Err(_) => Some("/run/ddns.json".into()),
+        },
     };
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
     rt.block_on(async {

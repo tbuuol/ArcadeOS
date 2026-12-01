@@ -47,6 +47,10 @@ const SAVE_EVERY: Duration = Duration::from_secs(300);
 const STATUS_EVERY: Duration = Duration::from_secs(5);
 const MAX_ADDRS: usize = 1000;
 const STATS_EVERY: Duration = Duration::from_secs(60);
+/// So oft schaut meshd nach seiner oeffentlichen IPv4 (Config::ip_file)
+const IP_CHECK_EVERY: Duration = Duration::from_secs(60);
+/// Nach einem IP-Wechsel so lange alle schon einmal erreichten Arcades waehlen statt nur OUTBOUND_TARGET
+pub const REDIAL_FOR: Duration = Duration::from_secs(30 * 60);
 
 /// Bekannte Live-Arcades als Startpunkt (ohne Chain-Ankuendigungen)
 pub const DEFAULT_SEEDS: &[&str] = &[
@@ -72,6 +76,16 @@ pub struct Config {
     pub about_file: Option<PathBuf>,
     /// lokale Schnittstelle fuer Erweiterungen der Arcade (ext.rs); None = keine
     pub ext: Option<crate::ext::ExtConfig>,
+    /// JSON-Datei mit der oeffentlichen IPv4 im Feld "ip" (DynDNS-Status /run/ddns.json). Aendert sie sich,
+    /// meldet meshd die neue Adresse und waehlt REDIAL_FOR lang alle erreichten Arcades neu; None = nie
+    pub ip_file: Option<PathBuf>,
+}
+
+/// Oeffentliche IPv4 aus der DynDNS-Statusdatei (Feld "ip"); nur eine Adresse, die wir ansagen duerften
+fn read_public_ip(text: &str) -> Option<std::net::Ipv4Addr> {
+    let v: Value = serde_json::from_str(text).ok()?;
+    let ip: std::net::Ipv4Addr = v["ip"].as_str()?.trim().parse().ok()?;
+    acceptable(&ip.to_string(), 1).then_some(ip)
 }
 
 fn now_unix() -> f64 {
@@ -160,6 +174,8 @@ struct State {
     dialback_asked: HashMap<String, String>, // Nonce -> Knoten, den wir um einen Rueckruf gebeten haben
     dialback: HashMap<String, Value>,        // letzte Antwort je Knoten: erreicht er uns von aussen?
     listening: Option<String>, // wo meshd tatsaechlich lauscht
+    public_ip: Option<std::net::Ipv4Addr>, // zuletzt gelesene oeffentliche IPv4 (Config::ip_file)
+    redial_until: Option<Instant>,         // nach einem IP-Wechsel: bis dahin alle erreichten Arcades waehlen
 }
 
 pub struct Node {
@@ -219,6 +235,8 @@ impl Node {
                 listening: None,
                 dialback_asked: HashMap::new(),
                 dialback: HashMap::new(),
+                public_ip: None,
+                redial_until: None,
             }),
         });
         node.load_addresses();
@@ -332,6 +350,81 @@ impl Node {
         ordered
     }
 
+    /// Kandidaten nach einem IP-Wechsel: jede schon einmal erreichte Arcade, die nicht verbunden ist und
+    /// gerade nicht gewaehlt wird, einmal (direkte Adresse vor Tunnel); faellig wie beim normalen Waehlen
+    fn pick_reached(&self) -> Vec<(String, u16)> {
+        let mut st = self.st.lock().unwrap();
+        let now = Instant::now();
+        let busy: HashSet<String> = st.dialing.iter().filter_map(|a| st.addrs.get(a).and_then(|e| e.id.clone())).collect();
+        let mut best: HashMap<String, (String, u16)> = HashMap::new();
+        for (a, e) in &st.addrs {
+            let Some(id) = e.id.as_ref() else { continue };
+            if e.ok <= 0.0 || id == &self.id || st.links.contains_key(id) || busy.contains(id) || st.dialing.contains(a) {
+                continue;
+            }
+            match best.get(id) {
+                Some(old) if !is_ws(&old.0) => {}
+                _ if e.next > now => {}
+                _ => {
+                    best.insert(id.clone(), a.clone());
+                }
+            }
+        }
+        let mut out: Vec<(String, u16)> = best.into_values().collect();
+        out.sort();
+        for a in &out {
+            st.dialing.insert(a.clone());
+            if let Some(e) = st.addrs.get_mut(a) {
+                e.next = now + Duration::from_secs(30);
+            }
+        }
+        out
+    }
+
+    /// Gerade gelesene oeffentliche IPv4. Beim ersten Mal nur merken; bei einem Wechsel: die neue Adresse
+    /// allen Verbindungen sagen (addrs mit unserer Kennung, wenn wir lauschen), Wartezeiten im Adressbuch auf
+    /// null und REDIAL_FOR lang alle erreichten Arcades waehlen. Gibt zurueck, ob es ein Wechsel war.
+    fn note_public_ip(&self, ip: std::net::Ipv4Addr) -> bool {
+        let port = self.announced_port();
+        let mut st = self.st.lock().unwrap();
+        let old = st.public_ip.replace(ip);
+        let Some(old) = old.filter(|o| *o != ip) else { return false };
+        let now = Instant::now();
+        st.redial_until = Some(now + REDIAL_FOR);
+        for e in st.addrs.values_mut() {
+            e.next = now;
+        }
+        let mut told = 0;
+        if let Some(p) = port {
+            let frame = json!({"t": "addrs", "a": [{"h": ip.to_string(), "p": p, "id": self.id}]});
+            for l in st.links.values() {
+                if l.tx.send((frame.clone(), Vec::new())).is_ok() {
+                    told += 1;
+                }
+            }
+        }
+        let reached = st.addrs.values().filter(|e| e.ok > 0.0).count();
+        drop(st);
+        ev("info", "ip_changed", json!({"old": old.to_string(), "new": ip.to_string(), "told_links": told,
+            "redial_s": REDIAL_FOR.as_secs(), "addrs_reached": reached}));
+        true
+    }
+
+    /// Ist gerade die Phase nach einem IP-Wechsel (alle erreichten Arcades waehlen)?
+    fn redialing(&self) -> bool {
+        let mut st = self.st.lock().unwrap();
+        match st.redial_until {
+            Some(t) if t > Instant::now() => true,
+            Some(_) => {
+                st.redial_until = None;
+                drop(st);
+                ev("info", "redial_done", json!({"outbound": self.outbound_count()}));
+                false
+            }
+            None => false,
+        }
+    }
+
     pub async fn run(self: Arc<Self>) {
         {
             let st = self.st.lock().unwrap();
@@ -373,10 +466,27 @@ impl Node {
                 n.save_addresses();
             }
         });
+        if let Some(path) = self.cfg.ip_file.clone() {
+            let n = self.clone();
+            tokio::spawn(async move {
+                loop {
+                    if let Some(ip) = std::fs::read_to_string(&path).ok().as_deref().and_then(read_public_ip) {
+                        n.note_public_ip(ip);
+                    }
+                    sleep(IP_CHECK_EVERY).await;
+                }
+            });
+        }
         loop {
             let deficit = self.cfg.outbound.saturating_sub(self.outbound_count());
             if deficit > 0 {
                 for addr in self.pick(deficit) {
+                    let n = self.clone();
+                    tokio::spawn(async move { n.dial(addr).await });
+                }
+            }
+            if self.redialing() {
+                for addr in self.pick_reached() {
                     let n = self.clone();
                     tokio::spawn(async move { n.dial(addr).await });
                 }
@@ -803,6 +913,8 @@ impl Node {
             // Rueckrufe der Gegenseiten: ok = dort, wo sie uns sehen, sind wir von aussen erreichbar
             "dialback": st.dialback.values().cloned().collect::<Vec<Value>>(),
             "reachable": st.dialback.values().any(|d| d["ok"] == true),
+            "public_ip": st.public_ip.map(|i| i.to_string()),
+            "redial_s_left": st.redial_until.map(|t| t.saturating_duration_since(Instant::now()).as_secs()),
             "rooms": self.rooms.lock().unwrap().status(),
         })
     }
@@ -986,6 +1098,78 @@ mod tests {
         assert_eq!(canonical_ip("1.2.3.4".parse().unwrap()).to_string(), "1.2.3.4");
     }
 
+    #[test]
+    fn public_ip_from_the_ddns_file() {
+        let ok = r#"{"t":1796130172,"state":"ok","ip":"84.174.251.125","source":"fritzbox"}"#;
+        assert_eq!(read_public_ip(ok), Some("84.174.251.125".parse().unwrap()));
+        assert_eq!(read_public_ip(r#"{"ip":"192.168.178.24"}"#), None, "private Adresse nie");
+        assert_eq!(read_public_ip(r#"{"ip":"100.64.1.2"}"#), None, "Provider-NAT nie");
+        assert_eq!(read_public_ip(r#"{"ip":""}"#), None);
+        assert_eq!(read_public_ip(r#"{"state":"error"}"#), None);
+        assert_eq!(read_public_ip("kaputt"), None);
+    }
+
+    #[test]
+    fn ip_change_tells_links_and_redials_every_reached_arcade() {
+        let (node, dir) = test_node("ipchange", MAX_INBOUND);
+        node.st.lock().unwrap().listening = Some("[::]:8421".into());
+        let id = |c: char| c.to_string().repeat(64);
+        // zwei erreichte Arcades (eine mit Tunnel UND direkter Adresse), eine nie erreichte, eine verbundene
+        for (h, p, who, ok, fail) in [
+            ("203.0.113.10", 8421u16, id('a'), 1.0, 7u32),
+            ("wss://b.example/mesh", 443, id('b'), 1.0, 0),
+            ("203.0.113.11", 8421, id('b'), 1.0, 0),
+            ("203.0.113.12", 8421, id('c'), 0.0, 0),
+            ("203.0.113.13", 8421, id('d'), 1.0, 0),
+        ] {
+            node.add_address(h, p, Some(&who), false);
+            let mut st = node.st.lock().unwrap();
+            let e = st.addrs.get_mut(&(h.to_string(), p)).unwrap();
+            e.ok = ok;
+            e.fail = fail;
+            e.next = Instant::now() + Duration::from_secs(600); // Rueckzug wie nach Fehlversuchen
+        }
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        node.st.lock().unwrap().links.insert(id('d'), LinkInfo { addr: ("203.0.113.13".into(), 8421), inbound: true,
+            since: Instant::now(), rtt: None, tx, frames: BTreeMap::new(), frames_logged: BTreeMap::new() });
+
+        assert!(!node.note_public_ip("87.147.63.179".parse().unwrap()), "erstes Lesen ist kein Wechsel");
+        assert!(!node.note_public_ip("87.147.63.179".parse().unwrap()));
+        assert!(rx.try_recv().is_err());
+        assert!(!node.redialing());
+
+        assert!(node.note_public_ip("84.174.251.125".parse().unwrap()), "neue IP ist ein Wechsel");
+        let (frame, _) = rx.try_recv().expect("Verbindung bekommt die neue Adresse");
+        assert_eq!(frame, json!({"t": "addrs", "a": [{"h": "84.174.251.125", "p": 8421, "id": node.id}]}));
+        assert!(node.redialing());
+        // Wartezeiten auf null, je erreichter, nicht verbundener Arcade genau eine Adresse, direkt vor Tunnel
+        let picked = node.pick_reached();
+        assert_eq!(picked, vec![("203.0.113.10".to_string(), 8421), ("203.0.113.11".to_string(), 8421)], "{picked:?}");
+        assert!(node.pick_reached().is_empty(), "nicht doppelt waehlen, solange gewaehlt wird");
+        let st = node.status();
+        assert_eq!(st["public_ip"], "84.174.251.125");
+        assert!(st["redial_s_left"].as_u64().unwrap() > 1700);
+
+        // Phase vorbei: wieder normal
+        node.st.lock().unwrap().redial_until = Some(Instant::now() - Duration::from_secs(1));
+        assert!(!node.redialing());
+        assert!(node.status()["redial_s_left"].is_null());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn without_listening_the_change_is_not_announced() {
+        let (node, dir) = test_node("ipchange-nolisten", MAX_INBOUND);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        node.st.lock().unwrap().links.insert("e".repeat(64), LinkInfo { addr: ("203.0.113.14".into(), 8421), inbound: false,
+            since: Instant::now(), rtt: None, tx, frames: BTreeMap::new(), frames_logged: BTreeMap::new() });
+        node.note_public_ip("87.147.63.179".parse().unwrap());
+        assert!(node.note_public_ip("84.174.251.125".parse().unwrap()));
+        assert!(rx.try_recv().is_err(), "ohne Lauschen keine Adresse ansagen");
+        assert!(node.redialing(), "neu waehlen trotzdem");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     fn test_node(tag: &str, max_inbound: usize) -> (Arc<Node>, PathBuf) {
         let dir = std::env::temp_dir().join(format!("meshd-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1001,6 +1185,7 @@ mod tests {
             max_inbound,
             about_file: None,
             ext: None,
+            ip_file: None,
         };
         (Node::new(cfg).unwrap(), dir)
     }

@@ -10,7 +10,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value};
 
-pub const MAX_BYTES: u64 = 2 * 1024 * 1024;
+pub const MAX_BYTES: u64 = 8 * 1024 * 1024; // ~20 h Mesh-Verkehr je Datei, ~2,5 Tage mit .1/.2 (Nutzer 2026-12-01)
 
 struct Log {
     path: PathBuf,
