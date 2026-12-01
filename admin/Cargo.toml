@@ -18,9 +18,9 @@ hex = "0.4"
 getrandom = "0.2"
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 # Pruefung geliehener Bloecke (Hash, Merkle, Arbeit): dieselben Regeln wie chaind
-arcade-chain = { path = "../chaind-old/vendor/arcade-chain" }
-# die Regeln der Arcade (Tx, @names, arcm, Inschriften/Apps/Tausch), dieselben wie in chaind
-arcrules = { path = "../arcrules" }
+arcade-chain = { path = "../chaind/vendor/arcade-chain" }
+# ARCADE Testnet (arctest) geliehen: die Regeln der Kette aus arcade-v1 (crates/arcade-arc), mit Chias echtem Zeitbeweis
+arcade-arc = { path = "../chaind/vendor/arcade-arc", features = ["vdf"] }
 
 [profile.release]
 opt-level = "s"

@@ -41,11 +41,12 @@ fn conf(app: &App, key: &str, default: &str) -> String {
 
 impl Pub {
     pub fn new(app: &App) -> Pub {
-        let accounts = std::fs::read_to_string(app.cfg.state.join("accounts.json"))
+        let mut accounts = std::fs::read_to_string(app.cfg.state.join("accounts.json"))
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_else(|| json!({}));
-        Pub {
+        let dropped = drop_sent_copies(&mut accounts);
+        let p = Pub {
             accounts: Mutex::new(accounts),
             sessions: Mutex::new(load_sessions(&app.cfg.state.join("sessions.json"))),
             hits: Default::default(),
@@ -60,7 +61,12 @@ impl Pub {
             faucet_amount: conf(app, "FAUCET_AMOUNT", "1").parse().unwrap_or(1.0),
             faucet_daily: conf(app, "FAUCET_DAILY", "20").parse().unwrap_or(20),
             sessions_path: app.cfg.state.join("sessions.json"),
+        };
+        if dropped > 0 {
+            p.save(app);
+            crate::log(&format!("Konten: {dropped} alte Kopie(n) gesendeter Nachrichten geloescht (die Box speichert keine mehr)"));
         }
+        p
     }
     fn save(&self, app: &App) {
         let p = app.cfg.state.join("accounts.json");
@@ -179,7 +185,7 @@ fn elsewhere(app: &App, p: &Pub, tag: &str) -> Option<Value> {
             return Some(v.clone());
         }
     }
-    let holder = crate::cx::holder(app, tag).map(|e| e.0);
+    let holder = app.index.lock().unwrap().tags.get(tag).map(|e| e.0.clone());
     for peer in &p.peers {
         let out = std::process::Command::new("/usr/bin/curl")
             .args(["-fsS", "-m", "8", "--max-filesize", "65536", "-H", "Accept: application/json"])
@@ -249,7 +255,7 @@ fn signup(app: &App, p: &Pub, r: &Req) -> Out {
     if !take_nonce(app, nonce) || !ed_verify(pk, &login_message(p, nonce), sig) {
         return bad(400, "Anmeldesignatur passt nicht (Seite neu laden)");
     }
-    if crate::cx::holder(app, &tag).is_some() {
+    if app.index.lock().unwrap().tags.contains_key(&tag) {
         return bad(409, format!("@{tag} ist schon vergeben"));
     }
     if p.by_tag(&tag).is_some() || p.accounts.lock().unwrap().get(pk).is_some() {
@@ -281,7 +287,7 @@ fn login(app: &App, p: &Pub, r: &Req) -> Out {
         let w = p.elsewhere.lock().unwrap().get(&tag).map(|x| x.1.clone());
         let Some(w) = w.filter(|w| w["pubkey"] == pk) else { return bad(404, "Dieses Konto ist hier nicht bekannt.") };
         let addr = w["address"].as_str().unwrap_or("").to_string();
-        let holder = crate::cx::holder(app, &tag).map(|e| e.0);
+        let holder = app.index.lock().unwrap().tags.get(&tag).map(|e| e.0.clone());
         if holder.as_deref().map(|h| h != addr).unwrap_or(false) || p.by_tag(&tag).is_some() {
             return bad(409, "Der Name gehoert laut Chain jemand anderem.");
         }
@@ -320,7 +326,7 @@ fn recover(app: &App, p: &Pub, r: &Req) -> Out {
     if !take_nonce(app, nonce) || !ed_verify(pk, &m, sig) || !verify_message(coinsig, &m, addr) {
         return bad(400, "Signatur passt nicht (Seite neu laden)");
     }
-    let holder = crate::cx::holder(app, &tag).map(|e| e.0);
+    let holder = app.index.lock().unwrap().tags.get(&tag).map(|e| e.0.clone());
     match p.by_tag(&tag) {
         Some((known, a)) => {
             if known != pk || a["address"].as_str() != Some(addr) {
@@ -350,7 +356,7 @@ fn recover(app: &App, p: &Pub, r: &Req) -> Out {
 fn me(app: &App, p: &Pub, pk: &str) -> Out {
     let a = p.accounts.lock().unwrap().get(pk).cloned().unwrap_or(Value::Null);
     let addr = a["address"].as_str().unwrap_or("").to_string();
-    let held = crate::cx::tag_of(app, &addr);
+    let held = app.index.lock().unwrap().by_addr.get(&addr).cloned();
     let (conf, unconf) = match utxos(app, &addr) {
         Ok(u) => (
             u.iter().filter(|x| x["confirmations"].as_u64().unwrap_or(0) > 0).map(|x| x["sats"].as_u64().unwrap_or(0)).sum::<u64>(),
@@ -360,7 +366,7 @@ fn me(app: &App, p: &Pub, pk: &str) -> Out {
     };
     ok(json!({"pubkey": pk, "tag": a["tag"], "held": held, "address": addr, "confirmed": conf, "unconfirmed": unconf,
         "faucet": a["faucet"], "pending": a["pending"], "source": a["source"],
-        "faucet_amount": p.faucet_amount, "msgkey": crate::cx::msg_key(app, &addr).map(|k| json!({"pubkey": k.0, "height": k.1})), "names_ready": chain_tip(app).map(|t| crate::cx::height(app) + 1 >= t).unwrap_or(false)}))
+        "faucet_amount": p.faucet_amount, "msgkey": app.msgs.lock().unwrap().keys.get(&addr).map(|k| json!({"pubkey": k.0, "height": k.1})), "names_ready": chain_tip(app).map(|t| app.index.lock().unwrap().height + 1 >= t).unwrap_or(false)}))
 }
 
 fn faucet(app: &App, p: &Pub, r: &Req, pk: &str) -> Out {
@@ -461,7 +467,7 @@ fn pay(app: &App, p: &Pub, pk: &str, b: &Value) -> Out {
     };
     match fund(app, &addr, outs, label) {
         Ok(mut v) => {
-            let tag = crate::cx::tag_of(app, &to);
+            let tag = app.index.lock().unwrap().by_addr.get(&to).cloned();
             if let Some(id) = v["offer"].as_str() {
                 let mut n = p.notes.lock().unwrap();
                 if n.len() > 500 {
@@ -516,7 +522,7 @@ fn history(app: &App, p: &Pub, pk: &str) -> Out {
         } else {
             None
         };
-        let tag = x["to"].as_str().and_then(|a| crate::cx::tag_of(app, a));
+        let tag = x["to"].as_str().and_then(|a| app.index.lock().unwrap().by_addr.get(a).cloned());
         rows.push(json!({"dir": "out", "txid": x["txid"], "sats": x["paid"], "fee": x["fee"], "at": x["at"], "kind": x["kind"],
             "to": x["to"], "to_tag": tag, "inscription": x["note"]["inscription"], "confirmations": conf,
             "height": conf.filter(|c| *c > 0).map(|c| tip + 1 - c)}));
@@ -555,27 +561,54 @@ fn password(app: &App, p: &Pub, r: &Req, pk: &str) -> Out {
 /// Alle versiegelten Nachrichten (Typ 1) ab `from` + Schluessel-Verzeichnis; der Browser probiert selbst, was ihm gehoert
 fn messages(app: &App, r: &Req) -> Out {
     let from: usize = r.query.split('&').find_map(|q| q.strip_prefix("from=")).and_then(|v| v.parse().ok()).unwrap_or(0);
-    let tags = crate::cx::tags_by_addr(app);
-    let (total, list) = crate::cx::msgs(app, from, 5000, 1);
-    let items: Vec<Value> = list.iter().map(|i| json!({"i": i["i"], "h": i["h"], "txid": i["txid"], "p": i["p"]})).collect();
-    let next = items.last().and_then(|x| x["i"].as_u64()).map(|n| n as usize + 1).unwrap_or(total.max(from));
-    let keys: Vec<Value> = crate::cx::msg_keys(app).iter().map(|(a, k)| json!({"address": a, "tag": tags.get(a), "pubkey": k.0, "name": k.3})).collect();
+    let m = app.msgs.lock().unwrap();
+    let tags = app.index.lock().unwrap().by_addr.clone();
+    let items: Vec<Value> = m.items.iter().enumerate().skip(from).filter(|(_, i)| i.p.get(5) == Some(&1)).take(5000)
+        .map(|(n, i)| json!({"i": n, "h": i.h, "txid": i.txid, "p": hex::encode(&i.p)})).collect();
+    let next = items.last().and_then(|x| x["i"].as_u64()).map(|n| n as usize + 1).unwrap_or(m.items.len().max(from));
+    let keys: Vec<Value> = m.keys.iter().map(|(a, k)| json!({"address": a, "tag": tags.get(a), "pubkey": k.0, "name": k.3})).collect();
     ok(json!({"next": next, "items": items, "keys": keys}))
 }
 
 /// Schluessel eines @name oder einer Adresse
+/// "0.5" / "12,25" -> kleinste Einheit (8 Nachkommastellen); None bei Unlesbarem oder 0
+fn parse_amount(s: &str) -> Option<u64> {
+    let s = s.trim().replace(',', ".");
+    let (i, f) = s.split_once('.').unwrap_or((&s, ""));
+    if (i.is_empty() && f.is_empty()) || f.len() > 8 || !i.bytes().all(|c| c.is_ascii_digit()) || !f.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let whole: u64 = if i.is_empty() { 0 } else { i.parse().ok()? };
+    let frac: u64 = format!("{f:0<8}").parse().ok()?;
+    whole.checked_mul(100_000_000)?.checked_add(frac).filter(|v| *v > 0)
+}
+
+#[cfg(test)]
+mod amount_tests {
+    #[test]
+    fn amounts() {
+        assert_eq!(super::parse_amount("0.5"), Some(50_000_000));
+        assert_eq!(super::parse_amount("12,25"), Some(1_225_000_000));
+        assert_eq!(super::parse_amount("1"), Some(100_000_000));
+        assert_eq!(super::parse_amount(".00000001"), Some(1));
+        assert_eq!(super::parse_amount("0"), None);
+        assert_eq!(super::parse_amount("1.123456789"), None);
+        assert_eq!(super::parse_amount("abc"), None);
+    }
+}
+
 fn key_of(app: &App, to: &str) -> Value {
     let to = to.trim().trim_start_matches('@');
     let (addr, tag) = if utxo::key_of(to).is_some() {
-        (to.to_string(), crate::cx::tag_of(app, to))
+        (to.to_string(), app.index.lock().unwrap().by_addr.get(to).cloned())
     } else {
         let t = to.to_lowercase();
-        match crate::cx::holder(app, &t) {
+        match app.index.lock().unwrap().tags.get(&t) {
             Some(e) => (e.0.clone(), Some(t)),
             None => return json!({"error": format!("@{t} gibt es nicht")}),
         }
     };
-    match crate::cx::msg_key(app, &addr) {
+    match app.msgs.lock().unwrap().keys.get(&addr) {
         Some(k) => json!({"address": addr, "tag": tag, "pubkey": k.0, "height": k.1, "name": k.3, "own": k.4}),
         None => json!({"address": addr, "tag": tag, "pubkey": null}),
     }
@@ -596,7 +629,7 @@ fn announce(app: &App, p: &Pub, pk: &str, b: &Value) -> Out {
         return bad(400, "Schluessel fehlt");
     };
     let k = utxo::key_of(&addr).unwrap_or([0; 21]);
-    let held = crate::cx::tag_of(app, &addr);
+    let held = app.index.lock().unwrap().by_addr.get(&addr).cloned();
     let out = msgs::announce_output(&key, &k[1..], held.as_deref().or(Some(tag.as_str())).filter(|t| !t.is_empty()));
     match fund(app, &addr, vec![(0, out)], "#Schluessel") {
         Ok(v) => ok(v),
@@ -625,28 +658,33 @@ fn message(app: &App, p: &Pub, pk: &str, b: &Value) -> Out {
     }
 }
 
-/// Eigene Kopien gesendeter Nachrichten: im Browser an den EIGENEN Messenger-Schluessel versiegelt, die Box
-/// bewahrt sie nur auf (kann sie nicht lesen). So sieht man Gesendetes in jedem Browser, ohne localStorage.
-fn sent_list(p: &Pub, pk: &str) -> Out {
-    let a = p.accounts.lock().unwrap();
-    ok(json!({"sent": a[pk]["sent"].as_array().cloned().unwrap_or_default()}))
+/// Die Box speichert keine Kopien gesendeter Nachrichten (User 2026-12-01): Gesendetes zeigt die eigene Kopie in der
+/// Chain (an den eigenen Schluessel, wie arcade-v1). Was frueher unter "sent" lag (/api/sent, entfernt), geht beim Start.
+fn drop_sent_copies(accounts: &mut Value) -> usize {
+    let mut n = 0;
+    if let Some(m) = accounts.as_object_mut() {
+        for a in m.values_mut() {
+            if let Some(o) = a.as_object_mut() {
+                if let Some(s) = o.remove("sent") {
+                    n += s.as_array().map(|v| v.len()).unwrap_or(1);
+                }
+            }
+        }
+    }
+    n
 }
 
-fn sent_add(app: &App, p: &Pub, pk: &str, b: &Value) -> Out {
-    let (Some(txid), Some(boxed)) = (b["txid"].as_str(), b["box"].as_str()) else { return bad(400, "txid und box fehlen") };
-    if !is_hex(txid, 64) || boxed.len() > 20_000 || hex::decode(boxed).is_err() {
-        return bad(400, "Kopie nicht im erwarteten Format");
+#[cfg(test)]
+mod sent_tests {
+    use super::*;
+
+    #[test]
+    fn old_sent_copies_go_and_nothing_else() {
+        let mut a = json!({"k1": {"tag": "a", "sent": [{"txid": "x"}, {"txid": "y"}], "history": [1]}, "k2": {"tag": "b"}});
+        assert_eq!(drop_sent_copies(&mut a), 2);
+        assert_eq!(a, json!({"k1": {"tag": "a", "history": [1]}, "k2": {"tag": "b"}}));
+        assert_eq!(drop_sent_copies(&mut a), 0);
     }
-    {
-        let mut a = p.accounts.lock().unwrap();
-        let list = a[pk]["sent"].as_array().cloned().unwrap_or_default();
-        let mut list: Vec<Value> = list.into_iter().filter(|x| x["txid"] != txid).collect();
-        list.push(json!({"txid": txid, "at": now(), "box": boxed}));
-        let n = list.len();
-        a[pk]["sent"] = json!(list.into_iter().skip(n.saturating_sub(300)).collect::<Vec<_>>());
-    }
-    p.save(app);
-    ok(json!({"ok": true}))
 }
 
 fn route(app: &App, p: &Pub, r: &Req) -> Out {
@@ -782,9 +820,42 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
             }
             match (r.method, path) {
                 ("GET", "/api/me") => me(app, p, &pk),
-                ("GET", "/api/wallets") => {
+                // alle Ketten: Parameter zum Ableiten (Browser), Guthaben je Adresse, Muenzen, Senden (User 2026-12-01)
+                ("GET", "/api/chainparams") => ok(crate::wallets::chain_params()),
+                ("GET", "/api/feehint") => {
+                    let net = r.query.split('&').find_map(|x| x.strip_prefix("chain=")).unwrap_or("").to_string();
+                    ok(crate::wallets::fee_hint(&net))
+                }
+                ("GET", "/api/wallets") | ("POST", "/api/wallets") => {
                     let addr = p.accounts.lock().unwrap()[pk.as_str()]["address"].as_str().unwrap_or("").to_string();
-                    ok(json!({"wallets": utxo::wallets(app, &addr)}))
+                    let given = if r.method == "POST" { r.body["addrs"].clone() } else { Value::Null };
+                    ok(crate::wallets::list(app, &addr, &given))
+                }
+                ("GET", "/api/coins") => {
+                    let q = |k: &str| r.query.split('&').find_map(|x| x.strip_prefix(k)).unwrap_or("").to_string();
+                    match crate::wallets::coins_on(app, &q("chain="), &q("addr=")) {
+                        Ok(c) => ok(json!({"coins": c})),
+                        Err(e) => bad(409, e),
+                    }
+                }
+                ("POST", "/api/chainpay") => {
+                    let addr = p.accounts.lock().unwrap()[pk.as_str()]["address"].as_str().unwrap_or("").to_string();
+                    let b = r.body;
+                    // "alles senden": kein Betrag, die Box nimmt alles minus Gebuehr
+                    let all = b["all"] == true;
+                    let amount = if all { Some(0) } else { b["amount"].as_str().and_then(parse_amount) };
+                    let Some(amount) = amount else { return bad(400, "Betrag unlesbar (höchstens 8 Nachkommastellen)") };
+                    match crate::wallets::pay_offer(app, &addr, b["chain"].as_str().unwrap_or(""), b["from"].as_str().unwrap_or(""), b["to"].as_str().unwrap_or(""), amount, all, b["fee"].as_u64().unwrap_or(0)) {
+                        Ok(v) => ok(v),
+                        Err(e) => bad(400, e),
+                    }
+                }
+                ("POST", "/api/chainsend") => {
+                    let addr = p.accounts.lock().unwrap()[pk.as_str()]["address"].as_str().unwrap_or("").to_string();
+                    match crate::wallets::pay_send(app, &addr, r.body) {
+                        Ok(v) => ok(v),
+                        Err(e) => bad(400, e),
+                    }
                 }
                 ("POST", "/api/faucet") => faucet(app, p, r, &pk),
                 ("POST", "/api/claim") => claim_public(app, p, &pk, r.body["tag"].as_str().unwrap_or("")),
@@ -799,8 +870,6 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                 }
                 ("POST", "/api/announce") => announce(app, p, &pk, r.body),
                 ("POST", "/api/message") => message(app, p, &pk, r.body),
-                ("GET", "/api/sent") => sent_list(p, &pk),
-                ("POST", "/api/sent") => sent_add(app, p, &pk, r.body),
                 _ => bad(404, "unbekannt"),
             }
         }

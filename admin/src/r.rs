@@ -20,10 +20,11 @@ fn num(query: &str, k: &str, d: i64) -> i64 {
 
 /// Eine Inschrift, wie eine Seite sie sieht (content.py describe); nie die Bytes
 fn describe(app: &App, txid: &str, i: &Insc) -> Value {
+    let names = &app.index.lock().unwrap().by_addr;
     let parsed: Value = serde_json::from_str(&i.json).unwrap_or(Value::Null);
     json!({
         "id": txid, "number": i.number, "creator": i.creator, "owner": i.owner,
-        "creatortag": crate::cx::tag_of(app, &i.creator), "ownertag": crate::cx::tag_of(app, &i.owner),
+        "creatortag": names.get(&i.creator), "ownertag": names.get(&i.owner),
         "block": i.h, "contenttype": i.ctype, "length": i.total, "sha256": hex::encode(i.sha),
         "transactions": i.pieces.len(), "held": false,
         "json": if i.json.is_empty() { Value::Null } else { parsed }, "rawjson": i.json,
@@ -46,7 +47,13 @@ fn list(app: &App, query: &str, owner: Option<&str>, default_limit: i64) -> Valu
     let after = num(query, "after", -1);
     let creator = q(query, "creator").filter(|s| !s.is_empty());
     let owner = owner.or(q(query, "owner").filter(|s| !s.is_empty()));
-    let rows: Vec<Value> = crate::cx::query(app, owner, creator, after, offset, limit, false).1.iter().map(|(t, i)| describe(app, t, i)).collect();
+    let rows: Vec<Value> = appindex::all_newest_first()
+        .into_iter()
+        .filter(|(_, i)| creator.is_none_or(|c| i.creator == c) && owner.is_none_or(|o| i.owner == o) && i.number as i64 > after)
+        .skip(offset)
+        .take(limit)
+        .map(|(t, i)| describe(app, &t, &i))
+        .collect();
     Value::Array(rows)
 }
 
@@ -87,8 +94,8 @@ fn wallet(app: &App, query: &str, referer: &str) -> (u16, Value) {
     let spendable = crate::utxo::coins(app, &t.address)
         .ok()
         .map(|c| c.iter().map(|x| x["sats"].as_u64().unwrap_or(0)).sum::<u64>() as f64 / crate::COIN as f64);
-    let owned = crate::cx::query(app, Some(&t.address), None, -1, 0, 0, true).0;
-    let tag = crate::cx::tag_of(app, &t.address);
+    let owned = appindex::all_newest_first().iter().filter(|(_, i)| i.owner == t.address).count();
+    let tag = app.index.lock().unwrap().by_addr.get(&t.address).cloned();
     (200, json!({
         "network": "test", "mainnet": false, "addresses": [t.address], "tag": tag,
         "coin": {"spendable": spendable, "ticker": "tPEP"}, "spendable": spendable,
@@ -105,7 +112,7 @@ pub fn handle(app: &App, path: &str, query: &str, referer: &str) -> Option<(u16,
         ["inscriptions", "count"] => {
             let creator = q(query, "creator").filter(|s| !s.is_empty());
             let owner = q(query, "owner").filter(|s| !s.is_empty());
-            let n = crate::cx::query(app, owner, creator, -1, 0, 0, true).0;
+            let n = appindex::all_newest_first().iter().filter(|(_, i)| creator.is_none_or(|c| i.creator == c) && owner.is_none_or(|o| i.owner == o)).count();
             (200, json!({"count": n}))
         }
         ["inscriptions", address] => (200, list(app, query, Some(address), 200)),
@@ -119,16 +126,16 @@ pub fn handle(app: &App, path: &str, query: &str, referer: &str) -> Option<(u16,
         },
         ["tag", name] => {
             let t = name.trim().trim_start_matches('@').to_ascii_lowercase();
-            let addr = crate::cx::holder(app, &t).map(|x| x.0);
+            let addr = app.index.lock().unwrap().tags.get(&t).map(|x| x.0.clone());
             (200, json!({"tag": t, "address": addr}))
         }
         ["address", address] => {
-            let tag = crate::cx::tag_of(app, *address);
+            let tag = app.index.lock().unwrap().by_addr.get(*address).cloned();
             (200, json!({"address": address, "tag": tag}))
         }
         ["profile", tag] => {
             let t = tag.trim().trim_start_matches('@').to_ascii_lowercase();
-            match crate::cx::holder(app, &t).map(|x| x.0) {
+            match app.index.lock().unwrap().tags.get(&t).map(|x| x.0.clone()) {
                 Some(addr) => (200, json!({"tag": t, "address": addr, "pending": false, "mainnet": "", "bio": "", "url": "", "picture": null, "content": ""})),
                 None => (404, json!({"error": "nobody holds that tag on this chain"})),
             }
@@ -137,10 +144,6 @@ pub fn handle(app: &App, path: &str, query: &str, referer: &str) -> Option<(u16,
         ["send", id] => crate::sendreq::status(app, id),
         // Ist eine Transaktion im Block? (fuer Tausche: settled erst nach dem Block)
         ["tx", txid] if txid.len() == 64 && txid.bytes().all(|c| c.is_ascii_hexdigit()) => {
-            // chaind ohne Transaktions-Index: gefragte Transaktionen beobachtet er ab jetzt (Tausch: bis zum Block)
-            if crate::pass::on() {
-                let _ = rpc(&app.cfg, "watchtx", json!([txid.to_ascii_lowercase()]));
-            }
             match rpc(&app.cfg, "getrawtransaction", json!([txid.to_ascii_lowercase(), 1])) {
                 Ok(v) => {
                     let c = v["confirmations"].as_u64().unwrap_or(0);

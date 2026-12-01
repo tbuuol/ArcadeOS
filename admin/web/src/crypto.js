@@ -127,9 +127,16 @@ export function messagingKey(words) {
 }
 
 /** Alles, was ein Konto im Browser braucht, aus den 12 Woertern */
+/** Der Schluessel der Mainnets (arcade-v1 keys.rs: BIP44 coin type 3 fuer PEP, DOGE, LTC, DGB, KOT, FLOP …; Testnetze
+ *  nehmen coin type 1 = NETWORK.path): {pub, h160} (hex). Nur fuer die Anzeige der Adressen auf diesen Ketten. */
+export function mainKey(words) {
+  const key = HDKey.fromMasterSeed(mnemonicToSeedSync(norm(words))).derive("m/44'/3'/0'/0/0");
+  return { pub: bytesToHex(key.publicKey), h160: bytesToHex(hash160(key.publicKey)), priv: key.privateKey };
+}
+
 export function fullAccount(words) {
   const a = account(words);
-  return { ...a, words: normaliseWords(words), login: loginKey(words), msg: messagingKey(words) };
+  return { ...a, words: normaliseWords(words), login: loginKey(words), msg: messagingKey(words), main: mainKey(words) };
 }
 
 // Das verschluesselte Wallet, wie die Arcades es speichern und weitergeben (wallet_js.js seal/open):
@@ -158,7 +165,10 @@ const rev = (hex) => hexToBytes(hex).reverse();
 const push = (data) => concatBytes(Uint8Array.of(data.length), data);   // Daten bis 75 Byte
 
 function serialize(tx, scripts) {
-  const parts = [u32(tx.version), varint(tx.inputs.length)];
+  // PPCoin-Zeitfeld (Kotia): nach der Version, auch im Signatur-Hash
+  const parts = [u32(tx.version)];
+  if (tx.time != null) parts.push(u32(tx.time));
+  parts.push(varint(tx.inputs.length));
   tx.inputs.forEach((i, n) => parts.push(rev(i.txid), u32(i.vout), varint(scripts[n].length), scripts[n], u32(0xffffffff)));
   parts.push(varint(tx.outputs.length));
   for (const o of tx.outputs) { const s = hexToBytes(o.script); parts.push(u64(o.value), varint(s.length), s); }
@@ -230,9 +240,10 @@ export function boxSealOpen(c, secret, pub) {        // crypto_box_seal_open
   return xsalsa20poly1305(boxKey(secret, epk), sealNonce(epk, pub)).decrypt(c.subarray(32));
 }
 /** Nachricht an `toPub` (hex) versiegeln -> Nutzlast (hex) */
+// text: eine Zeichenkette (reiner Text) oder fertige Bytes (z. B. ein ARCB-Body mit JSON, wie arcade-v1 content.rs)
 export function arcmSeal(me, toPub, text) {
   const to = hexToBytes(toPub), nonce = randomBytes(24);
-  const inner = xsalsa20poly1305(boxKey(me.secret, to), nonce).encrypt(concatBytes(ARCM_SINGLE, utf8ToBytes(text)));
+  const inner = xsalsa20poly1305(boxKey(me.secret, to), nonce).encrypt(concatBytes(ARCM_SINGLE, text instanceof Uint8Array ? text : utf8ToBytes(text)));
   const sealed = boxSeal(concatBytes(hexToBytes(me.pubkey), nonce, inner), to);
   const clen = Uint8Array.of(sealed.length >> 8, sealed.length & 0xff);
   return bytesToHex(concatBytes(ARCM_SINGLE, clen, sealed));
@@ -259,6 +270,9 @@ export function arcmOpen(me, payloadHex) {
     try {
       const h = JSON.parse(dec(body.subarray(8, 8 + n)));
       out.text = typeof h.text === 'string' ? h.text : '';
+      // eigene Kopie von etwas Gesendetem (arcade-v1 msgsvc::send): an wen es ging
+      if (typeof h.to === 'string' && /^[0-9a-f]{64}$/.test(h.to)) out.to = h.to;
+      if (typeof h.to_address === 'string') out.toAddress = h.to_address.slice(0, 64);
       if (h.profile && typeof h.profile === 'object') out.profile = { name: String(h.profile.name || '').slice(0, 80) };
       if (h.file && typeof h.file === 'object') out.file = { name: String(h.file.name || 'Anhang').slice(0, 120), type: String(h.file.type || ''), size: body.length - 8 - n };
       return out;

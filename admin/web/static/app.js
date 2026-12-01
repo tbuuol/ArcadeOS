@@ -260,111 +260,60 @@ function nodeInfo(n) {
   return `<span class="ok">Knoten läuft · synchron · Block ${nf(n.blocks)}</span>`;
 }
 
-// Chains-Reiter: einmal aufbauen; danach frischt EIN Timer nur an Ort und Stelle auf (kein "Lade …", Schalter, Eingaben
-// und Scroll-Position bleiben). Eine neue Chain wird unten angehaengt; eine, die der Box nicht mehr bekannt ist, bleibt
-// stehen und sagt das. Speichern nimmt immer den neuesten Stand (dieselbe Liste und Reihenfolge, die die Box signiert
-// sehen will), daher lassen sich angehaengte Chains ohne Neu laden an- und abwaehlen.
-let chainsCur = null;
-const sharePills = (x) => x.offered ? '<span class="pill on">wird angeboten</span>' : '';
-const borrowPills = (x, here) => `${x.borrow ? '<span class="pill on">geliehen</span>' : ''}${here[x.net] ? '<span class="pill">läuft hier</span>' : ''}`;
-function borrowInfo(x) {
-  const best = x.sharers[0];
-  const agree = x.sharers_agree ? (x.sharers_agree.agree
-    ? `<span class="ok">${Object.keys(x.sharers_agree.hashes).length} Teiler einig bei Block ${nf(x.sharers_agree.height)}</span>`
-    : `<span class="bad">Teiler uneinig bei Block ${nf(x.sharers_agree.height)}</span>`) : '';
-  const who = x.sharers.length
-    ? `${x.sharers.length} Arcade${x.sharers.length > 1 ? 's' : ''} teilen sie${best && best.rtt_ms != null ? ` · schnellste ${nf(Math.round(best.rtt_ms))} ms` : ''}`
-    : '<span class="warn">gerade teilt sie keine verbundene Arcade</span>';
-  return `${who}${agree ? ' · ' + agree : ''}${x.borrow && x.mempool ? ` · ${nf(x.mempool)} Transaktionen im Mempool` : ''}`;
-}
-const shareCount = (c) => `Bisher ${nf(c.answers)} Antworten an andere Arcades, ${nf(c.refused)} abgelehnt, ${nf(c.mempool_pushed)} Mempool-Transaktionen weitergegeben.${c.mesh ? '' : ' <span style="color:var(--warn)">meshd nicht verbunden.</span>'}`;
-const borrowCount = (c) => `Bisher ${nf(c.borrow.asked)} Anfragen, ${nf(c.borrow.wrong_answers)} falsche Antworten abgewiesen.`;
-const setHtml = (id, html) => { const e = document.getElementById(id); if (e && e.innerHTML !== html) e.innerHTML = html; };
-const shareRow = (x) => `<div class="chain" id="shr-${esc(x.net)}">
-      <div class="name">${esc(x.name)}<span id="shp-${esc(x.net)}">${sharePills(x)}</span></div>${sw(`sh-${x.net}`, x.share, !(x.node && x.node.running) && !x.share)}
-      <div class="info" id="shi-${esc(x.net)}">${nodeInfo(x.node)}</div>
-      <div class="info" id="shn-${esc(x.net)}"></div>
-      <input class="pay" id="pt-${esc(x.net)}" placeholder="Zahladresse für den Anteil der Leiher (optional)" value="${esc(x.payto || '')}" autocomplete="off" spellcheck="false">
-    </div>`;
-// Leihen-Zeile. Die Liste kommt aus den Angeboten der verbundenen Arcades; eine Chain, deren Regeln diese Box nicht hat
-// (checkable false), steht nur zur Ansicht da: ohne Schalter, mit Hinweis, warum.
-const noRules = (x) => x.genesis
-  ? 'Leihen geht hier noch nicht: ARCADE hat keinen Proof of Work, für die Prüfung ihrer Blöcke fehlt dieser Box noch der eigene Header-Check.'
-  : 'Leihen geht hier nicht: diese Box kennt die Regeln dieser Chain nicht und könnte ihre Blöcke nicht prüfen.';
-const borrowRow = (x, here) => `<div class="chain" id="brr-${esc(x.net)}">
-      <div class="name">${esc(x.name)}<span id="brp-${esc(x.net)}">${borrowPills(x, here)}</span></div>${x.checkable ? sw(`br-${x.net}`, x.borrow) : ''}
-      <div class="info" id="bri-${esc(x.net)}">${borrowInfo(x)}</div>
-      <div class="info" id="brn-${esc(x.net)}">${x.checkable ? '' : `<span class="warn">${noRules(x)}</span>`}</div>
-    </div>`;
-// eine Zeile, die die Box nicht mehr fuehrt: Schalter aus und gesperrt, Hinweis in ihrer Box
-// (kommt sie wieder: Sperre und Hinweis weg, der Schalter bleibt aus, bis du ihn waehlst)
-function back(kind, net) {
-  const s = document.getElementById(`${kind}-${net}`);
-  if (s && s.dataset.gone) { s.disabled = false; delete s.dataset.gone; setHtml(`${kind}n-${net}`, ""); }
-}
-function gone(kind, net) {
-  const s = document.getElementById(`${kind}-${net}`);
-  if (s && !s.dataset.gone) { s.checked = false; s.disabled = true; s.dataset.gone = 1; }
-  setHtml(`${kind}n-${net}`, '<span class="warn">Nicht mehr in der Liste der Box – wird beim Speichern nicht mitgeschickt. Verschwindet mit „Neu laden“.</span>');
-}
-
-async function chainsView(quiet = false) {
-  if (!quiet) view.innerHTML = '<div class="box"><p class="muted">Lade …</p></div>';
+async function chainsView() {
+  view.innerHTML = '<div class="box"><p class="muted">Lade …</p></div>';
   let c;
-  try { c = await api('/chains'); } catch (e) { if (!quiet) view.innerHTML = `<div class="box"><p class="msg err">${esc(e.message)}</p></div>`; return; }
+  try { c = await api('/chains'); } catch (e) { view.innerHTML = `<div class="box"><p class="msg err">${esc(e.message)}</p></div>`; return; }
   if (tab !== 'chains') return;
   const here = Object.fromEntries(c.chains.map((x) => [x.net, x.node && x.node.running]));
-  if (quiet && $('#save')) {
-    // vorhandene Zeilen: nur Statuszeilen und Zaehler (Schalter und Zahladressen bleiben, wie sie sind); neue: anhaengen
-    c.chains.forEach((x) => {
-      if (!document.getElementById(`shr-${x.net}`)) $('#sh-list').insertAdjacentHTML('beforeend', shareRow(x));
-      back("sh", x.net);       setHtml(`shp-${x.net}`, sharePills(x)); setHtml(`shi-${x.net}`, nodeInfo(x.node));
-    });
-    c.borrow.chains.forEach((x) => {
-      if (!document.getElementById(`brr-${x.net}`)) $('#br-list').insertAdjacentHTML('beforeend', borrowRow(x, here));
-      back("br", x.net);       setHtml(`brp-${x.net}`, borrowPills(x, here)); setHtml(`bri-${x.net}`, borrowInfo(x));
-    });
-    chainsCur.chains.filter((o) => !c.chains.some((x) => x.net === o.net)).forEach((o) => gone('sh', o.net));
-    chainsCur.borrow.chains.filter((o) => !c.borrow.chains.some((x) => x.net === o.net)).forEach((o) => gone('br', o.net));
-    setHtml('sh-count', shareCount(c)); setHtml('br-count', borrowCount(c));
-    chainsCur = c;
-    return;
-  }
-  chainsCur = c;
+  const share = c.chains.map((x) => `<div class="chain">
+      <div class="name">${esc(x.name)}${x.offered ? '<span class="pill on">wird angeboten</span>' : ''}</div>${sw(`sh-${x.net}`, x.share, !(x.node && x.node.running) && !x.share)}
+      <div class="info">${nodeInfo(x.node)}</div>
+      <input class="pay" id="pt-${esc(x.net)}" placeholder="Zahladresse für den Anteil der Leiher (optional)" value="${esc(x.payto || '')}" autocomplete="off" spellcheck="false">
+    </div>`).join('');
+  const borrow = c.borrow.chains.map((x) => {
+    const best = x.sharers[0];
+    const agree = x.sharers_agree ? (x.sharers_agree.agree
+      ? `<span class="ok">${Object.keys(x.sharers_agree.hashes).length} Teiler einig bei Block ${nf(x.sharers_agree.height)}</span>`
+      : `<span class="bad">Teiler uneinig bei Block ${nf(x.sharers_agree.height)}</span>`) : '';
+    const who = x.sharers.length
+      ? `${x.sharers.length} Arcade${x.sharers.length > 1 ? 's' : ''} teilen sie${best && best.rtt_ms != null ? ` · schnellste ${nf(Math.round(best.rtt_ms))} ms` : ''}`
+      : '<span class="warn">gerade teilt sie keine verbundene Arcade</span>';
+    return `<div class="chain">
+      <div class="name">${esc(x.name)}${x.borrow ? '<span class="pill on">geliehen</span>' : ''}${here[x.net] ? '<span class="pill">läuft hier</span>' : ''}</div>${sw(`br-${x.net}`, x.borrow)}
+      <div class="info">${who}${agree ? ' · ' + agree : ''}${x.borrow && x.mempool ? ` · ${nf(x.mempool)} Transaktionen im Mempool` : ''}</div>
+    </div>`;
+  }).join('');
   view.innerHTML = `<div class="box"><h2>Teilen</h2>
       <p class="muted">Andere Arcades dürfen die Knoten dieser Box fragen: nur Blöcke, Transaktionen und Mempool lesen und fertig signierte Transaktionen weitergeben – nie die Wallet. Angeboten wird eine Chain nur, wenn ihr Knoten synchron ist.</p>
-      <div id="sh-list">${c.chains.map(shareRow).join('')}</div>
-      <p class="muted" id="sh-count">${shareCount(c)}</p></div>
+      ${share}
+      <p class="muted">Bisher ${nf(c.answers)} Antworten an andere Arcades, ${nf(c.refused)} abgelehnt, ${nf(c.mempool_pushed)} Mempool-Transaktionen weitergegeben.${c.mesh ? '' : ' <span style="color:var(--warn)">meshd nicht verbunden.</span>'}</p></div>
     <div class="box"><h2>Leihen</h2>
-      <p class="muted">Chains, die verbundene Arcades gerade anbieten: eine, deren Knoten hier nicht läuft, bei einer Arcade lesen, die sie teilt. Blöcke und Transaktionen werden geprüft (Hash, Merkle-Wurzel, Arbeit, bei Kotia die Signatur); Höhe und Mempool sind das Wort des Teilers.</p>
-      <div id="br-list">${c.borrow.chains.map((x) => borrowRow(x, here)).join('')}</div>
-      <p class="muted" id="br-count">${borrowCount(c)}</p></div>
+      <p class="muted">Eine Chain, deren Knoten hier nicht läuft, bei einer Arcade lesen, die sie teilt. Blöcke und Transaktionen werden geprüft (Hash, Merkle-Wurzel, Arbeit, bei Kotia die Signatur); Höhe und Mempool sind das Wort des Teilers.</p>
+      ${borrow}
+      <p class="muted">Bisher ${nf(c.borrow.asked)} Anfragen, ${nf(c.borrow.wrong_answers)} falsche Antworten abgewiesen.</p></div>
     <div class="box"><div class="row" style="margin-top:0"><button id="save">Speichern</button><button class="alt" id="reload">Neu laden</button></div>
       <p class="muted">Speichern signiert die Einstellungen mit deinem Admin-Konto.</p></div>`;
   $('#reload').onclick = () => chainsView();
   $('#save').onclick = async () => {
     const box = $('#save').closest('.box');
-    const cur = chainsCur;   // der neueste Stand: genau die Liste, die die Box jetzt fuehrt
-    const on = (id) => { const e = document.getElementById(id); return !!(e && e.checked && !e.disabled); };
     const sh = {}, br = {}, pt = {};
-    cur.chains.forEach((x) => { sh[x.net] = on(`sh-${x.net}`); const e = document.getElementById(`pt-${x.net}`); const a = e ? e.value.trim() : ''; if (a) pt[x.net] = a; });
-    cur.borrow.chains.filter((x) => x.checkable).forEach((x) => { br[x.net] = on(`br-${x.net}`); });
-    const brOn = Object.keys(br).filter((n) => br[n]).sort();
+    c.chains.forEach((x) => { sh[x.net] = $(`#sh-${x.net}`).checked; const a = $(`#pt-${x.net}`).value.trim(); if (a) pt[x.net] = a; });
+    c.borrow.chains.forEach((x) => { br[x.net] = $(`#br-${x.net}`).checked; });
     const lines = [
-      'share ' + cur.chains.map((x) => `${x.net}=${sh[x.net] ? 1 : 0}`).join(' '),
-      'borrow ' + (brOn.length ? brOn.join(' ') : '-'),   // nur die eingeschalteten, sortiert (wie main.rs chains_message)
-      'payto ' + cur.chains.map((x) => `${x.net}=${pt[x.net] || '-'}`).join(' '),
+      'share ' + c.chains.map((x) => `${x.net}=${sh[x.net] ? 1 : 0}`).join(' '),
+      'borrow ' + c.borrow.chains.map((x) => `${x.net}=${br[x.net] ? 1 : 0}`).join(' '),
+      'payto ' + c.chains.map((x) => `${x.net}=${pt[x.net] || '-'}`).join(' '),
     ];
     try {
       msg(box, 'Signiere und speichere …', 'wait');
       await signed('/chains', 'arcadeos-chains', lines, { share: sh, borrow: br, payto: pt });
       msg(box, 'Gespeichert. Angebote ändern sich innerhalb von 20 Sekunden.', 'ok');
-      setTimeout(() => { if (tab === 'chains') chainsView(true); }, 1500);
+      setTimeout(() => { if (tab === 'chains') chainsView(); }, 1500);
     } catch (e) { msg(box, e.message); }
   };
-  // EIN Timer (der alte wird ersetzt, nicht vermehrt): Stand alle 30 s, leise
-  clearInterval(timer);
-  timer = setInterval(() => { if (tab === 'chains') chainsView(true); }, 30000);
+  // Stand alle 30 s neu, aber nicht mitten in einer Eingabe
+  timer = setInterval(() => { if (tab === 'chains' && !view.contains(document.activeElement)) chainsView(); }, 30000);
 }
 
 async function appsView() {

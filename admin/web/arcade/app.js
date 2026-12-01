@@ -221,7 +221,6 @@ function walletArea() {
       <p class="muted">Deine Adresse – gib sie weiter, oder einfach deinen @name.</p>
       <p class="addr" id="myaddr">${esc(me.address)}</p>
       <div class="row"><button class="alt" id="copy">Adresse kopieren</button>${held ? `<button class="alt" id="copytag">@${esc(held)} kopieren</button>` : ''}</div></div>
-    <div class="box"><h2>Deine Ketten</h2><div id="chains"><p class="muted">Lade …</p></div></div>
     <div class="box" id="sendbox"><h2>Senden</h2>
       <p class="muted" id="sendwhat">Coins an einen @name oder eine Pepecoin-Testnet-Adresse.</p>
       <label for="pto">An</label><input id="pto" autocapitalize="none" spellcheck="false" placeholder="@name oder Adresse">
@@ -243,42 +242,20 @@ function walletArea() {
   $('#copy').onclick = (e) => copy(me.address, e.target);
   if ($('#copytag')) $('#copytag').onclick = (e) => copy(`@${held}`, e.target);
   sendForm();
-  chains();
   loadHistory();
   inscriptions();
 }
 
-async function copy(text, btn, sel = $('#myaddr')) {
+async function copy(text, btn) {
   const was = btn.textContent;
   try { await navigator.clipboard.writeText(text); btn.textContent = 'Kopiert ✓'; } catch {
     // ohne Zwischenablage (Rechte): die Adresse markieren, dann Strg+C
-    const r = document.createRange(); r.selectNodeContents(sel); getSelection().removeAllRanges(); getSelection().addRange(r);
+    const el = $('#myaddr'); const r = document.createRange(); r.selectNodeContents(el); getSelection().removeAllRanges(); getSelection().addRange(r);
     btn.textContent = 'Markiert – Strg+C';
   }
   setTimeout(() => { btn.textContent = was; }, 2000);
 }
 
-
-// Guthaben je Kette: dieselben 12 Woerter, derselbe Schluessel - je Kette die eigene Adresse. Nur tPEP laesst sich
-// hier senden; Kotia und Litecoin-Testnet werden nur angezeigt.
-async function chains() {
-  const el = $('#chains');
-  if (!el || !el.isConnected) return;
-  let w;
-  try { w = (await api('/api/wallets')).wallets || []; } catch (e) { el.innerHTML = `<p class="msg err">${esc(e.message)}</p>`; return; }
-  if (!el.isConnected) return;
-  el.innerHTML = `<div class="chains">${w.map((c, i) => {
-    const pct = c.tip ? Math.floor((100 * c.height) / c.tip) : 0;
-    const bal = c.ready
-      ? `<p class="cbal">${pep(c.confirmed)} <span class="unit">${esc(c.unit)}</span></p>${c.unconfirmed ? `<p class="muted small">+${pep(c.unconfirmed)} unterwegs</p>` : ''}`
-      : `<p class="muted">Index baut auf … ${pct}%</p><progress max="100" value="${pct}"></progress><p class="muted small">Block ${esc(c.height)} von ${esc(c.tip || '?')}</p>`;
-    return `<div class="chain"><div class="apphead"><b>${esc(c.name)}</b>${c.send ? '<span class="tag ok">senden möglich</span>' : '<span class="tag">nur Anzeige</span>'}</div>
-      ${bal}<p class="addr small" id="ca${i}">${esc(c.address)}</p>
-      <div class="row tight"><button class="alt cc" data-i="${i}">Adresse kopieren</button></div></div>`;
-  }).join('')}</div><p class="muted small">Dieselben 12 Wörter, auf jeder Kette eine eigene Adresse. Kotia ist kein Testnet – hier wird es nur angezeigt.</p>`;
-  el.querySelectorAll('.cc').forEach((b) => { b.onclick = () => copy(w[+b.dataset.i].address, b, $(`#ca${b.dataset.i}`)); });
-  if (w.some((c) => !c.ready)) setTimeout(chains, 20000);
-}
 let sendInsc = null;   // {id, name}: statt Coins eine eigene Inschrift senden
 function sendForm() {
   const box = $('#sendbox');

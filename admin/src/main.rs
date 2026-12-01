@@ -20,9 +20,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
-use arcrules::names::Index;
-use arcrules::{b58check, dsha, hash160, op_return_data, op_return_script, parse_tag_data, script_address, sha256, validate_tag,
-    ACTIVATION, ANYDATA, COIN, INSC, KIND_CLAIM, KIND_TRANSFER, MARKER, P2SH, PKH};
 
 mod public;
 mod utxo;
@@ -39,18 +36,32 @@ mod rt;
 mod viewer;
 mod sendreq;
 mod trade;
-mod pass;
-mod cx;
+mod chain;
+mod wallets;
+mod arc;
 use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
 use ripemd::Ripemd160;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 // ------------------------------------------------------------------ Pepecoin-Testnet und Arcade-Regeln
+const PKH: u8 = 113; // Pepecoin-Testnet P2PKH
+const P2SH: u8 = 196;
+const ACTIVATION: u64 = 1_496_133; // dogecoin-arcade config.py TESTNET.activation_height
+const MARKER: &[u8] = b"arcd"; // config.py MARKER (Class C: OP_RETURN marker || payload)
+const ANYDATA: u16 = 200; // payload.py AnyData (Omni-Kopf: version u16 BE, type u16 BE)
+const INSC: &[u8] = b"INSC"; // inscriptions.py MAGIC, VERSION 1
+const KIND_CLAIM: u8 = 3;
+const KIND_TRANSFER: u8 = 4;
+const COIN: u64 = 100_000_000;
 const MIN_FEE_PER_KB: u64 = COIN / 100; // fees.py MIN_FEE_PER_KB
 const DUST: u64 = COIN / 100; // fees.py DUST_LIMIT
 const SIG_MAGIC: &str = "Pepecoin Signed Message:\n";
 const OWNER_MOST_DAYS: u64 = 400; // owner.py MOST_DAYS
+const RESERVED: &[&str] = &[
+    "admin", "administrator", "arcade", "dogecoinarcade", "support", "help", "official", "system", "root",
+    "moderator", "mod", "staff", "team", "pepecoin", "dogecoin", "null", "none", "anonymous", "me", "you",
+];
 
 struct Cfg {
     listen: String,
@@ -74,8 +85,34 @@ fn log(msg: &str) {
 }
 
 // ------------------------------------------------------------------ Hashes, Adressen, Signaturen
+fn sha256(b: &[u8]) -> [u8; 32] {
+    Sha256::digest(b).into()
+}
+fn dsha(b: &[u8]) -> [u8; 32] {
+    sha256(&sha256(b))
+}
+fn hash160(b: &[u8]) -> [u8; 20] {
+    Ripemd160::digest(sha256(b)).into()
+}
+fn b58check(version: u8, payload: &[u8]) -> String {
+    let mut v = vec![version];
+    v.extend_from_slice(payload);
+    let c = dsha(&v);
+    v.extend_from_slice(&c[..4]);
+    bs58::encode(v).into_string()
+}
 fn p2pkh_script(h: &[u8; 20]) -> String {
     format!("76a914{}88ac", hex::encode(h))
+}
+/// Adresse aus einem Ausgabe-Skript (nur P2PKH und P2SH, wie die Arcades als Absender zulassen)
+fn script_address(spk: &[u8]) -> Option<String> {
+    if spk.len() == 25 && spk[0] == 0x76 && spk[1] == 0xa9 && spk[2] == 0x14 && spk[23] == 0x88 && spk[24] == 0xac {
+        return Some(b58check(PKH, &spk[3..23]));
+    }
+    if spk.len() == 23 && spk[0] == 0xa9 && spk[1] == 0x14 && spk[22] == 0x87 {
+        return Some(b58check(P2SH, &spk[2..22]));
+    }
+    None
 }
 fn varint(n: usize) -> Vec<u8> {
     if n < 0xfd {
@@ -111,6 +148,22 @@ fn verify_message(sig_b64: &str, message: &str, address: &str) -> bool {
 }
 
 // ------------------------------------------------------------------ @name-Regeln (tags.py)
+fn validate_tag(input: &str) -> Result<String, String> {
+    let t = input.trim().trim_start_matches('@').to_lowercase();
+    if t.len() < 2 {
+        return Err("Ein @name braucht mindestens 2 Zeichen.".into());
+    }
+    if t.len() > 24 {
+        return Err("Ein @name hat hoechstens 24 Zeichen.".into());
+    }
+    if !t.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_') {
+        return Err("Nur Kleinbuchstaben, Ziffern und _ (kein Bindestrich, kein Punkt).".into());
+    }
+    if RESERVED.contains(&t.as_str()) {
+        return Err(format!("@{t} ist reserviert (wirkt offiziell)."));
+    }
+    Ok(t)
+}
 /// OP_RETURN-Daten eines Claims: marker || Omni(version 0, type 200) || INSC 1 kind len tag
 fn tag_data(tag: &str, kind: u8) -> Vec<u8> {
     let mut d = MARKER.to_vec();
@@ -121,7 +174,46 @@ fn tag_data(tag: &str, kind: u8) -> Vec<u8> {
     d.extend_from_slice(tag.as_bytes());
     d
 }
+/// (kind, tag) aus den OP_RETURN-Daten, wenn es ein gueltiger Tag-Eintrag ist
+fn parse_tag_data(d: &[u8]) -> Option<(u8, String)> {
+    let p = d.strip_prefix(MARKER)?;
+    if p.len() < 4 + 7 || u16::from_be_bytes([p[2], p[3]]) != ANYDATA {
+        return None;
+    }
+    let a = &p[4..];
+    if &a[..4] != INSC || a[4] != 1 || !(a[5] == KIND_CLAIM || a[5] == KIND_TRANSFER) {
+        return None;
+    }
+    let len = a[6] as usize;
+    let raw = a.get(7..7 + len)?;
+    let tag = std::str::from_utf8(raw).ok()?;
+    match validate_tag(tag) {
+        Ok(t) if t == tag => Some((a[5], t)),
+        _ => None,
+    }
+}
+/// Daten des ersten Pushes nach OP_RETURN
+fn op_return_data(spk: &[u8]) -> Option<Vec<u8>> {
+    if spk.first() != Some(&0x6a) || spk.len() < 2 {
+        return None;
+    }
+    let (n, at) = match spk[1] {
+        n @ 1..=75 => (n as usize, 2),
+        0x4c => (*spk.get(2)? as usize, 3),
+        _ => return None,
+    };
+    spk.get(at..at + n).map(|s| s.to_vec())
+}
 
+/// Gegenstueck: OP_RETURN mit einem Datenpush. Bis 75 Bytes direkte Laenge, darueber OP_PUSHDATA1 (0x4c) -
+/// sonst waere z. B. 0x50 kein Push, sondern OP_RESERVED, und keine Arcade koennte die Daten lesen.
+fn op_return_script(d: &[u8]) -> String {
+    if d.len() <= 75 {
+        format!("6a{:02x}{}", d.len(), hex::encode(d))
+    } else {
+        format!("6a4c{:02x}{}", d.len(), hex::encode(d))
+    }
+}
 
 // ------------------------------------------------------------------ RPC zum Pepecoin-Knoten
 fn rpc(cfg: &Cfg, method: &str, params: Value) -> Result<Value, String> {
@@ -134,18 +226,17 @@ fn rpc(cfg: &Cfg, method: &str, params: Value) -> Result<Value, String> {
 
 /// Rohe JSON-RPC-Anfrage (einzeln oder als Batch-Liste)
 fn rpc_post(cfg: &Cfg, body: &str) -> Result<Value, String> {
-    // ohne Cookie-Pfad: Share-Port eines chaind (nur lesende Aufrufe, kein Login; utxo.rs weitere Ketten)
-    let auth = if cfg.cookie.as_os_str().is_empty() {
-        String::new()
-    } else {
-        let cookie = std::fs::read_to_string(&cfg.cookie).map_err(|e| format!("RPC-Cookie: {e} (laeuft pepecoind?)"))?;
-        format!("Authorization: Basic {}\r\n", base64::engine::general_purpose::STANDARD.encode(cookie.trim()))
-    };
+    // geliehene Chain: aus der eigenen, geprueften Liste des Blockholers (chain.rs)
+    if let Some(net) = chain::borrowed() {
+        return chain::post(net, body);
+    }
+    let cookie = std::fs::read_to_string(&cfg.cookie).map_err(|e| format!("RPC-Cookie: {e} (laeuft pepecoind?)"))?;
+    let auth = base64::engine::general_purpose::STANDARD.encode(cookie.trim());
     let mut s = TcpStream::connect(&cfg.rpc).map_err(|e| format!("RPC: {e}"))?;
     s.set_read_timeout(Some(Duration::from_secs(120))).ok();
     write!(
         s,
-        "POST / HTTP/1.1\r\nHost: {}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST / HTTP/1.1\r\nHost: {}\r\nAuthorization: Basic {auth}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         cfg.rpc,
         body.len()
     )
@@ -157,14 +248,70 @@ fn rpc_post(cfg: &Cfg, body: &str) -> Result<Value, String> {
 }
 
 // ------------------------------------------------------------------ Zustand
+#[derive(Default)]
+struct Index {
+    height: u64,
+    hash: String,
+    tags: BTreeMap<String, (String, String, u64)>, // tag -> (Adresse, txid, Hoehe)
+    by_addr: HashMap<String, String>,
+}
 
+impl Index {
+    fn load(path: &PathBuf) -> Index {
+        let mut ix = Index { height: ACTIVATION - 1, ..Default::default() };
+        if let Ok(v) = std::fs::read_to_string(path).map(|s| serde_json::from_str::<Value>(&s).unwrap_or(Value::Null)) {
+            if let (Some(h), Some(hash), Some(t)) = (v["height"].as_u64(), v["hash"].as_str(), v["tags"].as_object()) {
+                ix.height = h;
+                ix.hash = hash.to_string();
+                for (tag, e) in t {
+                    let (a, tx, ht) = (e[0].as_str().unwrap_or(""), e[1].as_str().unwrap_or(""), e[2].as_u64().unwrap_or(0));
+                    ix.tags.insert(tag.clone(), (a.into(), tx.into(), ht));
+                    ix.by_addr.insert(a.into(), tag.clone());
+                }
+            }
+        }
+        ix
+    }
+    fn save(&self, path: &PathBuf) {
+        let tags: serde_json::Map<String, Value> =
+            self.tags.iter().map(|(t, (a, tx, h))| (t.clone(), json!([a, tx, h]))).collect();
+        let tmp = path.with_extension("new");
+        if std::fs::write(&tmp, json!({"height": self.height, "hash": self.hash, "tags": tags}).to_string()).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+    /// Regeln wie dogecoin-arcade state.py _tag
+    fn apply(&mut self, kind: u8, tag: &str, sender: &str, reference: Option<&str>, txid: &str, height: u64) {
+        let held = self.tags.get(tag).map(|e| e.0.clone());
+        if kind == KIND_TRANSFER {
+            let Some(to) = reference else { return };
+            if held.as_deref() != Some(sender) || to == sender || self.by_addr.contains_key(to) {
+                return;
+            }
+            self.by_addr.remove(sender);
+            self.tags.insert(tag.into(), (to.into(), txid.into(), height));
+            self.by_addr.insert(to.into(), tag.into());
+            return;
+        }
+        if held.is_some() {
+            return; // vergeben (oder schon die eigene)
+        }
+        if let Some(old) = self.by_addr.remove(sender) {
+            self.tags.remove(&old); // neuer Name gibt den alten frei
+        }
+        self.tags.insert(tag.into(), (sender.into(), txid.into(), height));
+        self.by_addr.insert(sender.into(), tag.into());
+    }
+}
 
 struct App {
     cfg: Cfg,
+    index: Mutex<Index>,
     admin: Mutex<Value>, // admin.json: operator, name, pending
     nonces: Mutex<HashMap<String, u64>>,
     offers: Mutex<HashMap<String, (String, Value, String)>>, // offer id -> (tag, unsigned tx, Adresse)
     utxo: Mutex<utxo::Utxo>,
+    msgs: Mutex<msgs::Msgs>,
 }
 
 impl App {
@@ -195,7 +342,7 @@ impl App {
     fn write_about(&self) {
         let admin = self.admin.lock().unwrap().clone();
         let Some(addr) = admin["operator"]["address"].as_str() else { return };
-        let tag = crate::cx::tag_of(self, addr).unwrap_or_default();
+        let tag = self.index.lock().unwrap().by_addr.get(addr).cloned().unwrap_or_default();
         let mut about = json!({"tag": tag, "name": admin["name"], "version": self.version()});
         if !admin["owner"].is_null() {
             about["owner"] = admin["owner"].clone();
@@ -212,7 +359,102 @@ impl App {
 }
 
 // ------------------------------------------------------------------ @name-Index aus der Chain
+fn index_block(app: &App, height: u64) -> Result<String, String> {
+    let cfg = &app.cfg;
+    let hash = rpc(cfg, "getblockhash", json!([height]))?.as_str().unwrap_or("").to_string();
+    let block = rpc(cfg, "getblock", json!([hash, true]))?;
+    let txids: Vec<String> = block["tx"].as_array().cloned().unwrap_or_default().iter().filter_map(|t| t.as_str().map(String::from)).collect();
+    for txid in txids.iter().skip(1) {
+        let tx = rpc(cfg, "getrawtransaction", json!([txid, 1]))?;
+        let vouts = tx["vout"].as_array().cloned().unwrap_or_default();
+        let mut found = None;
+        for o in &vouts {
+            let spk = hex::decode(o["scriptPubKey"]["hex"].as_str().unwrap_or("")).unwrap_or_default();
+            if let Some(d) = op_return_data(&spk) {
+                if d.starts_with(MARKER) {
+                    found = parse_tag_data(&d);
+                    break;
+                }
+            }
+        }
+        let Some((kind, tag)) = found else { continue };
+        // Absender (Class C): Besitzer des ERSTEN Inputs (tx.py determine_sender)
+        let vin0 = &tx["vin"][0];
+        let prev = rpc(cfg, "getrawtransaction", json!([vin0["txid"], 1]))?;
+        let n = vin0["vout"].as_u64().unwrap_or(0) as usize;
+        let spk = hex::decode(prev["vout"][n]["scriptPubKey"]["hex"].as_str().unwrap_or("")).unwrap_or_default();
+        let Some(sender) = script_address(&spk) else { continue };
+        // Empfaenger einer Uebergabe (tx.py determine_reference)
+        let addrs: Vec<String> = vouts
+            .iter()
+            .filter_map(|o| script_address(&hex::decode(o["scriptPubKey"]["hex"].as_str().unwrap_or("")).unwrap_or_default()))
+            .collect();
+        let reference = match addrs.len() {
+            0 => None,
+            1 => Some(addrs[0].clone()),
+            _ => {
+                let mut r = None;
+                let mut change_removed = false;
+                for a in &addrs {
+                    if *a == sender && !change_removed {
+                        change_removed = true;
+                        continue;
+                    }
+                    r = Some(a.clone());
+                }
+                r
+            }
+        };
+        app.index.lock().unwrap().apply(kind, &tag, &sender, reference.as_deref(), txid, height);
+        log(&format!("Block {height}: @{tag} {} {sender}", if kind == KIND_CLAIM { "beansprucht von" } else { "uebergeben von" }));
+    }
+    Ok(hash)
+}
 
+fn indexer(app: Arc<App>) {
+    let path = app.cfg.state.join("tags.json");
+    loop {
+        let step = (|| -> Result<(), String> {
+            let tip = rpc(&app.cfg, "getblockcount", json!([]))?.as_u64().unwrap_or(0);
+            // Umbau der Chain? Dann von vorn (der Index ist klein)
+            let (h, stored) = {
+                let ix = app.index.lock().unwrap();
+                (ix.height, ix.hash.clone())
+            };
+            if h >= ACTIVATION && !stored.is_empty() {
+                let now_hash = rpc(&app.cfg, "getblockhash", json!([h])).ok().and_then(|v| v.as_str().map(String::from));
+                if now_hash.as_deref() != Some(stored.as_str()) {
+                    log("Chain hat sich umgebaut: Namens-Index neu");
+                    *app.index.lock().unwrap() = Index { height: ACTIVATION - 1, ..Default::default() };
+                }
+            }
+            let mut height = app.index.lock().unwrap().height;
+            let mut changed = false;
+            while height < tip {
+                let hash = index_block(&app, height + 1)?;
+                height += 1;
+                {
+                    let mut ix = app.index.lock().unwrap();
+                    ix.height = height;
+                    ix.hash = hash;
+                }
+                changed = true;
+                if height % 2000 == 0 {
+                    app.index.lock().unwrap().save(&path);
+                }
+            }
+            if changed {
+                app.index.lock().unwrap().save(&path);
+                app.write_about();
+            }
+            Ok(())
+        })();
+        if let Err(e) = step {
+            log(&format!("Index: {e}"));
+        }
+        std::thread::sleep(Duration::from_secs(20));
+    }
+}
 
 /// Claims im Mempool fuer diesen Namen (noch nicht in einem Block)
 fn pending_claims(app: &App, tag: &str) -> Vec<String> {
@@ -242,8 +484,11 @@ fn err(code: u16, msg: impl Into<String>) -> Resp {
 fn status(app: &App) -> Resp {
     let admin = app.admin.lock().unwrap().clone();
     let chain = rpc(&app.cfg, "getblockchaininfo", json!([])).ok();
-    let ix_height = crate::cx::height(app);
-    let tag = admin["operator"]["address"].as_str().and_then(|a| crate::cx::tag_of(app, a));
+    let (ix_height, tag) = {
+        let ix = app.index.lock().unwrap();
+        let tag = admin["operator"]["address"].as_str().and_then(|a| ix.by_addr.get(a).cloned());
+        (ix.height, tag)
+    };
     (200, json!({
         "node_id": app.node_id(),
         "version": app.version(),
@@ -256,6 +501,7 @@ fn status(app: &App) -> Resp {
         "tag": tag,
         "pending": admin["pending"],
         "owner": admin["owner"],
+        "source": chain::status(),
     }))
 }
 
@@ -341,7 +587,7 @@ fn name_check_for(app: &App, q: &str, me: Option<&str>) -> Value {
         Ok(t) => t,
         Err(e) => return json!({"ok": false, "reason": e}),
     };
-    let held = crate::cx::holder(app, &tag);
+    let held = app.index.lock().unwrap().tags.get(&tag).cloned();
     if let Some((a, tx, h)) = held {
         let mine = me == Some(a.as_str());
         return json!({"ok": mine, "tag": tag, "taken": !mine, "mine": mine, "by": a, "txid": tx, "height": h,
@@ -351,7 +597,7 @@ fn name_check_for(app: &App, q: &str, me: Option<&str>) -> Value {
     if !pending.is_empty() {
         return json!({"ok": false, "tag": tag, "pending": pending, "reason": "wird gerade beansprucht (unbestaetigt)"});
     }
-    let ready = chain_tip(app).map(|t| crate::cx::height(app) + 1 >= t).unwrap_or(false);
+    let ready = chain_tip(app).map(|t| app.index.lock().unwrap().height + 1 >= t).unwrap_or(false);
     json!({"ok": ready, "tag": tag, "free": true, "reason": if ready { "frei" } else { "Namens-Index noch nicht fertig" }})
 }
 
@@ -598,8 +844,6 @@ fn route(app: &App, method: &str, url: &str, body: &Value) -> Resp {
         ("POST", "/chains") => set_chains(app, body),
         ("GET", "/apps") => (200, apps::status(app)),
         ("POST", "/apps") => set_apps(app, body),
-        // Index-Stand je Kette (nur LAN); mit chain=&addr= die Coins einer Adresse (Stichproben gegen gettxout)
-        ("GET", "/utxo") => (200, utxo_status(app, query)),
         _ => err(404, "unbekannt"),
     }
 }
@@ -617,19 +861,31 @@ fn main() {
         return selftest();
     }
     std::fs::create_dir_all(&cfg.state).ok();
+    // Kettenquelle: lokaler Knoten oder geliehen (CHAIN=borrow:<net> in <state>/config)
+    chain::init(&cfg.state);
     let admin = std::fs::read_to_string(cfg.state.join("admin.json"))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_else(|| json!({"operator": null, "name": "", "pending": null, "owner": null}));
-    let app = Arc::new(App { cfg, admin: Mutex::new(admin), nonces: Default::default(), offers: Default::default(), utxo: Default::default() });
-    cx::set_app(app.clone());
+    let index = Index::load(&cfg.state.join("tags.json"));
+    let app = Arc::new(App { cfg, index: Mutex::new(index), admin: Mutex::new(admin), nonces: Default::default(), offers: Default::default(), utxo: Default::default(), msgs: Default::default() });
     // ADMIN_ONLY=share: nur das Teilen (Tests mit eigener meshd-Instanz; keine Indizes)
     if env("ADMIN_ONLY", "") != "share" {
         app.write_about();
-        // Pepecoin-Testnet lesen: ein Durchlauf mit chaind (CHAIND_INDEX), sonst die bisherigen Leser (@names, UTXO,
-        // Messenger, App-Index: welche Apps es gibt; was Nutzer sehen, schaltet der Betreiber: apps.rs). pass.rs
+        // geliehen: EIN Blockholer fuer alle Indexe
+        if chain::borrowed().is_some() {
+            let st = app.cfg.state.clone();
+            std::thread::spawn(move || chain::run(st));
+        }
         let a = app.clone();
-        std::thread::spawn(move || pass::start(a));
+        std::thread::spawn(move || indexer(a));
+        let a = app.clone();
+        std::thread::spawn(move || utxo::run(a));
+        let a = app.clone();
+        std::thread::spawn(move || msgs::run(a));
+        // App-Index aus der Chain (welche Apps es gibt; was Nutzer sehen, schaltet der Betreiber: apps.rs)
+        let a = app.clone();
+        std::thread::spawn(move || appindex::run(a));
         // Inschriften ausliefern (Sandbox; Caddy: /content/* der Arcade-Seite)
         let a = app.clone();
         let cl = env("ADMIN_CONTENT_LISTEN", "127.0.0.1:8098");
@@ -638,6 +894,8 @@ fn main() {
     // Teilen der Chain-Knoten mit anderen Arcades (standardmaessig nichts; share.rs)
     let a = app.clone();
     std::thread::spawn(move || share::run(a));
+    // ARCADE Testnet geliehen: den Koepfen ab Block 0 folgen, solange es freigeschaltet ist (arc.rs)
+    std::thread::spawn(arc::run);
     // Raeume fuer App-Fenster (rt.rs; Caddy: /rt/* der Arcade-Seite)
     let a = app.clone();
     let rl = env("ADMIN_RT_LISTEN", "127.0.0.1:8099");
@@ -698,25 +956,4 @@ fn selftest() {
     ix.apply(KIND_TRANSFER, "bobby", "A", Some("C"), "t4", 4);
     assert_eq!(ix.by_addr.get("C").map(String::as_str), Some("bobby"));
     println!("selftest ok");
-}
-
-/// GET /admin/api/utxo: Stand und Groesse jedes UTXO-Index; ?chain=kot&addr=K... liefert die Coins dieser Adresse
-fn utxo_status(app: &App, query: &str) -> Value {
-    let q = |k: &str| query.split('&').find_map(|kv| kv.strip_prefix(k).and_then(|r| r.strip_prefix('='))).unwrap_or("");
-    if !q("addr").is_empty() {
-        let r = if q("chain") == "test" || q("chain").is_empty() { utxo::coins(app, q("addr")) } else { utxo::coins_on(q("chain"), q("addr")) };
-        return match r {
-            Ok(c) => json!({"coins": c}),
-            Err(e) => json!({"error": e}),
-        };
-    }
-    let row = |id: &str, u: &utxo::Utxo| {
-        let ((h, t), (a, n)) = (u.progress(), u.size());
-        json!({"chain": id, "height": h, "tip": t, "ready": u.ready(), "addresses": a, "coins": n})
-    };
-    let mut v = vec![row("test", &app.utxo.lock().unwrap())];
-    for ix in utxo::others() {
-        v.push(row(ix.chain.id, &ix.u.lock().unwrap()));
-    }
-    json!({"chains": v})
 }

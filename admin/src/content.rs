@@ -35,23 +35,30 @@ pub fn get(app: &App, txid: &str) -> Result<(String, Vec<u8>), (u16, String)> {
     }
     let ins = crate::appindex::inscription(txid).ok_or((404, "no such inscription".to_string()))?;
     let file = cache_dir(app).join(txid);
-    if let Ok(b) = std::fs::read(&file).map_err(|_| ()).and_then(|b| if crate::pass::on() { Err(()) } else { Ok(b) }) {
+    if let Ok(b) = std::fs::read(&file) {
         if <[u8; 32]>::from(Sha256::digest(&b)) == ins.sha {
             return Ok((ins.ctype, b));
         }
     }
-    // chaind mit Arcade-Index: er setzt die Inschrift aus ihren Bloecken zusammen (kein Zwischenspeicher hier)
-    if crate::pass::on() {
-        let v = rpc(&app.cfg, "getinscriptioncontent", serde_json::json!([txid])).map_err(|e| (502, e))?;
-        let body = hex::decode(v["hex"].as_str().unwrap_or("")).map_err(|_| (502, "content is not hex".to_string()))?;
-        return Ok((ins.ctype, body));
-    }
-    let mut raws = Vec::new();
+    let marker = crate::msgs::marker();
+    let mut stream = Vec::new();
     for t in &ins.pieces {
         let hexs = rpc(&app.cfg, "getrawtransaction", serde_json::json!([t, 0])).map_err(|e| (503, format!("piece {t}: {e}")))?;
-        raws.push(hex::decode(hexs.as_str().unwrap_or("")).map_err(|_| (502, "piece is not hex".to_string()))?);
+        let raw = hex::decode(hexs.as_str().unwrap_or("")).map_err(|_| (502, "piece is not hex".to_string()))?;
+        let tx = crate::utxo::parse_tx(&raw).map_err(|e| (502, e))?;
+        let (from, data) = crate::msgs::anydata(&tx, &marker).ok_or((502, "piece carries no data".to_string()))?;
+        if from != ins.creator {
+            return Err((502, "piece by somebody else".into()));
+        }
+        let (_, _, body) = crate::appindex::chunk(&data).ok_or((502, "piece is not a chunk".to_string()))?;
+        stream.extend_from_slice(body);
     }
-    let content = arcrules::apps::assemble(&ins, &raws, &crate::msgs::marker())?;
+    let (total, sha, _, _, rest) = crate::appindex::manifest(&stream).ok_or((502, "no manifest".to_string()))?;
+    let total = total as usize;
+    if rest.len() < total || <[u8; 32]>::from(Sha256::digest(&rest[..total])) != sha {
+        return Err((502, "content does not match its hash".into()));
+    }
+    let content = rest[..total].to_vec();
     let _ = std::fs::create_dir_all(cache_dir(app));
     let tmp = file.with_extension("new");
     if std::fs::write(&tmp, &content).is_ok() {
