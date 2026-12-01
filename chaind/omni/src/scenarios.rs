@@ -598,10 +598,9 @@ fn dev_omni_goes_to_exodus_and_never_back_when_time_goes_down() {
 fn a_type_3a_does_not_know_is_kept_but_changes_nothing() {
     let mut c = chain_with_buyer("unimpl");
     let h0 = c.omni.consensus_hash().unwrap();
-    // Typ 3 (Send To Owners), Etappe 3b
-    let mut p = vec![0, 0, 0, 3];
-    p.extend(OMNI.to_be_bytes());
-    p.extend(COIN.to_be_bytes());
+    // Typ 200 (Any Data), Etappe 3d
+    let mut p = vec![0, 0, 0, 200];
+    p.extend(b"hello");
     let t = c.omni(A, &p, None);
     c.mine(vec![t.clone()]);
     let rec = c.omni.transaction(&t.txid.to_hex()).unwrap().unwrap();
@@ -619,4 +618,474 @@ fn consensus_hash_lists_balances_by_address_then_properties_with_issuer() {
     let d = Sha256::digest(s.as_bytes());
     let want: String = d.iter().rev().map(|b| format!("{b:02x}")).collect();
     assert_eq!(c.omni.consensus_hash().unwrap(), want);
+}
+
+// ================================================================== Etappe 3b (Spezifikation omni-state-3b-spec.md §9)
+
+fn hdr(version: u16, tx_type: u16) -> Vec<u8> {
+    let mut p = version.to_be_bytes().to_vec();
+    p.extend(tx_type.to_be_bytes());
+    p
+}
+
+fn p_sto(version: u16, prop: u32, amount: u64, dist: Option<u32>) -> Vec<u8> {
+    let mut p = hdr(version, 3);
+    p.extend(prop.to_be_bytes());
+    p.extend(amount.to_be_bytes());
+    if let Some(d) = dist {
+        p.extend(d.to_be_bytes());
+    }
+    p
+}
+
+fn sp_part(eco: u8, prop_type: u16, name: &str) -> Vec<u8> {
+    let mut p = vec![eco];
+    p.extend(prop_type.to_be_bytes());
+    p.extend(0u32.to_be_bytes());
+    for s in ["Test", "Sub", name, "http://x", "data"] {
+        p.extend(s.as_bytes());
+        p.push(0);
+    }
+    p
+}
+
+#[allow(clippy::too_many_arguments)]
+fn p_crowd(version: u16, eco: u8, prop_type: u16, name: &str, desired: u32, per_unit: u64, deadline: u64, eb: u8, pct: u8) -> Vec<u8> {
+    let mut p = hdr(version, 51);
+    p.extend(sp_part(eco, prop_type, name));
+    p.extend(desired.to_be_bytes());
+    p.extend(per_unit.to_be_bytes());
+    p.extend(deadline.to_be_bytes());
+    p.push(eb);
+    p.push(pct);
+    p
+}
+
+fn p_prop(version: u16, tx_type: u16, prop: u32) -> Vec<u8> {
+    let mut p = hdr(version, tx_type);
+    p.extend(prop.to_be_bytes());
+    p
+}
+
+fn p_managed(version: u16, eco: u8, prop_type: u16, name: &str) -> Vec<u8> {
+    let mut p = hdr(version, 54);
+    p.extend(sp_part(eco, prop_type, name));
+    p
+}
+
+fn p_amount(version: u16, tx_type: u16, prop: u32, amount: u64) -> Vec<u8> {
+    let mut p = p_prop(version, tx_type, prop);
+    p.extend(amount.to_be_bytes());
+    p
+}
+
+impl Chain {
+    /// Eine Transaktion in einem eigenen Block; ihr Code
+    fn one(&mut self, from: H, payload: &[u8], to: Option<H>) -> (Tx, Option<i64>) {
+        let t = self.omni(from, payload, to);
+        self.mine(vec![t.clone()]);
+        let code = self.code(&t);
+        (t, code)
+    }
+
+    fn new_id(&self, t: &Tx) -> u32 {
+        self.omni.transaction(&t.txid.to_hex()).unwrap().unwrap()["property"].as_u64().unwrap() as u32
+    }
+}
+
+#[test]
+fn c2_participation_with_issuer_bonus_and_the_hash_line() {
+    let mut c = chain_with_buyer("c2");
+    c.fund(B, 50 * COIN);
+    c.one(A, &p_send(OMNI, 10_000_000_000), Some(B));
+    let deadline = c.time as u64 + 1_000_000;
+    let (t, code) = c.one(A, &p_crowd(0, 1, 2, "Crowd", OMNI, 10_000_000_000, deadline, 0, 10), None);
+    assert_eq!(code, Some(0));
+    let id = c.new_id(&t);
+    assert_eq!(id, 3);
+    assert_eq!(c.omni.units(3).unwrap(), 0, "51 legt keine Einheiten an");
+    let a_omni = c.bal(A, OMNI);
+    let (buy, code) = c.one(B, &p_send(OMNI, 100_000_000), Some(A));
+    assert_eq!(code, Some(0));
+    assert_eq!(c.bal(A, OMNI), a_omni + 100_000_000);
+    assert_eq!(c.bal(B, 3), 10_000_000_000);
+    assert_eq!(c.bal(A, 3), 1_000_000_000);
+    let crowd = c.omni.crowdsale(&addr(A)).unwrap().unwrap();
+    assert_eq!((crowd["user_created"].as_i64(), crowd["issuer_created"].as_i64()), (Some(10_000_000_000), Some(1_000_000_000)));
+    let h = c.omni.history(3).unwrap();
+    assert_eq!(h.len(), 1);
+    assert_eq!(h[0].0, buy.txid.to_hex());
+    assert_eq!(h[0].1[0], 100_000_000);
+    assert_eq!(h[0].1[2], 10_000_000_000i64);
+    assert_eq!(c.omni.transaction(&buy.txid.to_hex()).unwrap().unwrap()["crowdsale"]["user_tokens"], 10_000_000_000i64);
+    // der Konsens-Hash mit der Crowdsale-Zeile, von Hand gebaut
+    use sha2::{Digest, Sha256};
+    let mut bal: Vec<(String, u32, i64)> = vec![];
+    for (k, p) in [(A, OMNI), (A, TOMNI), (A, 3), (B, OMNI), (B, 3)] {
+        bal.push((addr(k), p, c.bal(k, p)));
+    }
+    bal.sort();
+    let mut s = String::new();
+    for (a, p, v) in bal {
+        s += &format!("{a}|{p}|{v}|0|0|0");
+    }
+    s += &format!("3|1|{deadline}|10000000000|1000000000");
+    s += &format!("1|{e}2|{e}3|{a}", e = NET.exodus, a = addr(A));
+    let want: String = Sha256::digest(s.as_bytes()).iter().rev().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(c.omni.consensus_hash().unwrap(), want);
+}
+
+#[test]
+fn c3_early_bird_two_and_a_half_weeks() {
+    let mut c = chain_with_buyer("c3");
+    c.fund(B, 50 * COIN);
+    c.one(A, &p_send(OMNI, 10_000_000_000), Some(B));
+    let t_buy = c.time + 600; // die Zeit des Blocks nach dem Anlegen
+    c.one(A, &p_crowd(0, 1, 2, "Early", OMNI, 10_000_000_000, (t_buy + 1_512_000) as u64, 10, 0), None);
+    assert_eq!(c.time, t_buy);
+    c.one(B, &p_send(OMNI, 100_000_000), Some(A));
+    assert_eq!(c.bal(B, 3), 12_500_000_000);
+    assert_eq!(c.bal(A, 3), 0);
+}
+
+#[test]
+fn c4_close_gives_the_missed_bonus_and_the_codes_of_53() {
+    let mut c = chain_with_buyer("c4");
+    c.fund(B, 50 * COIN);
+    c.one(A, &p_send(OMNI, 10_000_000_000), Some(B));
+    c.one(A, &p_crowd(0, 1, 1, "Ind", OMNI, 3, c.time as u64 + 10_000_000, 0, 10), None);
+    c.one(A, &p_fixed(0, 1, 1, "Other", 5), None); // #4
+    for _ in 0..3 {
+        c.one(B, &p_send(OMNI, 200_000_000), Some(A));
+    }
+    assert_eq!(c.bal(B, 3), 18);
+    assert_eq!(c.bal(A, 3), 0);
+    assert_eq!(c.one(B, &p_prop(0, 53, 3), None).1, Some(-40040));
+    assert_eq!(c.one(A, &p_prop(0, 53, 5), None).1, Some(-40024));
+    assert_eq!(c.one(A, &p_prop(0, 53, 4), None).1, Some(-40041));
+    assert_eq!(c.one(A, &p_prop(0, 53, 0), None).1, Some(-40022));
+    assert_eq!(c.one(A, &p_prop(1, 53, 3), None).1, Some(-40022));
+    let t_close = c.time;
+    let (t, code) = c.one(A, &p_prop(0, 53, 3), None);
+    assert_eq!(code, Some(0));
+    assert_eq!(c.omni.transaction(&t.txid.to_hex()).unwrap().unwrap()["missed_tokens"], 1);
+    assert_eq!(c.bal(A, 3), 1);
+    let p = c.omni.property(3).unwrap().unwrap();
+    assert_eq!((p["close_early"].as_bool(), p["max_tokens"].as_bool(), p["missed_tokens"].as_i64(), p["time_closed"].as_u64()), (Some(true), Some(false), Some(1), Some(t_close as u64)));
+    assert_eq!(p["txid_close"], t.txid.to_hex());
+    assert!(c.omni.crowdsale(&addr(A)).unwrap().is_none());
+    // danach ein gewoehnlicher Versand
+    c.one(B, &p_send(OMNI, 200_000_000), Some(A));
+    assert_eq!(c.bal(B, 3), 18);
+}
+
+#[test]
+fn c5_expiry_at_block_begin_and_back_by_a_reorg() {
+    let mut c = chain_with_buyer("c5");
+    c.fund(B, 50 * COIN);
+    c.one(A, &p_send(OMNI, 10_000_000_000), Some(B));
+    let tc = c.time;
+    // Schluss = Zeit des Anlege-Blocks (erlaubt); die Kaeufe in Bloecken mit genau dieser Zeit
+    let (_, code) = c.one(A, &p_crowd(0, 1, 1, "Exp", OMNI, 3, tc as u64, 0, 10), None);
+    assert_eq!(code, Some(0));
+    for _ in 0..3 {
+        c.time = tc;
+        c.one(B, &p_send(OMNI, 200_000_000), Some(A));
+    }
+    assert_eq!(c.bal(B, 3), 18);
+    // der erste Block danach: am Blockbeginn abgelaufen, der Versand darin ist ein gewoehnlicher
+    c.time = tc + 1;
+    let (t, code) = c.one(B, &p_send(OMNI, 200_000_000), Some(A));
+    assert_eq!(code, Some(0));
+    assert!(c.omni.transaction(&t.txid.to_hex()).unwrap().unwrap().get("crowdsale").is_none());
+    assert_eq!(c.bal(A, 3), 1);
+    assert_eq!(c.bal(B, 3), 18);
+    let p = c.omni.property(3).unwrap().unwrap();
+    assert_eq!((p["missed_tokens"].as_i64(), p["close_early"].as_bool(), p["time_closed"].as_u64()), (Some(1), Some(false), Some(0)));
+    assert!(c.omni.crowdsale(&addr(A)).unwrap().is_none());
+    c.pop();
+    let crowd = c.omni.crowdsale(&addr(A)).unwrap().unwrap();
+    assert_eq!((crowd["user_created"].as_i64(), crowd["issuer_created"].as_i64()), (Some(18), Some(0)));
+    assert_eq!(c.bal(A, 3), 0);
+    assert_eq!(c.omni.property(3).unwrap().unwrap()["missed_tokens"], 0);
+}
+
+#[test]
+fn c6_max_tokens_closes_the_sale_in_the_same_tx() {
+    let mut c = chain_with_buyer("c6");
+    c.fund(B, 50 * COIN);
+    c.one(A, &p_send(OMNI, 10_000_000_000), Some(B));
+    c.one(A, &p_crowd(0, 1, 1, "Max", OMNI, i64::MAX as u64, c.time as u64 + 10_000_000, 0, 10), None);
+    let (t, code) = c.one(B, &p_send(OMNI, 100_000_000), Some(A));
+    assert_eq!(code, Some(0));
+    assert_eq!(c.bal(B, 3), 8_384_883_669_867_978_007);
+    assert_eq!(c.bal(A, 3), 838_488_366_986_797_800);
+    assert_eq!(c.omni.units(3).unwrap(), i64::MAX);
+    assert_eq!(c.omni.transaction(&t.txid.to_hex()).unwrap().unwrap()["crowdsale"]["closed_max"], true);
+    let p = c.omni.property(3).unwrap().unwrap();
+    assert_eq!((p["close_early"].as_bool(), p["max_tokens"].as_bool()), (Some(true), Some(true)));
+    assert!(c.omni.crowdsale(&addr(A)).unwrap().is_none());
+}
+
+#[test]
+fn c7_an_indivisible_desired_property_is_inflated() {
+    let mut c = chain_with_buyer("c7");
+    let a2 = [0xa2; 20];
+    c.fund(a2, 50 * COIN);
+    c.one(a2, &p_fixed(0, 1, 1, "Ind", 100), None); // #3, unteilbar
+    c.one(A, &p_crowd(0, 1, 2, "Div", 3, 100_000_000, c.time as u64 + 10_000_000, 0, 0), None); // #4
+    c.one(a2, &p_send(3, 5), Some(A));
+    assert_eq!(c.bal(a2, 4), 500_000_000);
+}
+
+#[test]
+fn c8_create_crowdsale_codes() {
+    let mut c = chain_with_buyer("c8");
+    let far = c.time as u64 + 10_000_000;
+    let cases: Vec<(Vec<u8>, i64)> = vec![
+        (p_crowd(0, 3, 2, "X", OMNI, 1, far, 0, 0), -40021),
+        (p_crowd(2, 1, 2, "X", OMNI, 1, far, 0, 0), -40022),
+        (p_crowd(0, 1, 2, "X", OMNI, 0, far, 0, 0), -40023),
+        (p_crowd(0, 1, 2, "X", 0, 1, far, 0, 0), -40024),
+        (p_crowd(0, 1, 2, "X", 9, 1, far, 0, 0), -40024),
+        (p_crowd(0, 1, 5, "X", OMNI, 1, far, 0, 0), -40036),
+        (p_crowd(0, 1, 2, "", OMNI, 1, far, 0, 0), -40037),
+        (p_crowd(0, 1, 2, "X", OMNI, 1, 0, 0, 0), -40038),
+        (p_crowd(0, 1, 2, "X", OMNI, 1, 1_000, 0, 0), -40038),
+        (p_crowd(0, 1, 2, "X", OMNI, 1, 1 << 63, 0, 0), -40038),
+    ];
+    for (p, want) in cases {
+        assert_eq!(c.one(A, &p, None).1, Some(want), "{p:02x?}");
+    }
+    // Version 1 gilt; ein zweiter Crowdsale desselben Absenders nicht
+    assert_eq!(c.one(A, &p_crowd(1, 1, 2, "V1", OMNI, 1, far, 0, 0), None).1, Some(0));
+    assert_eq!(c.one(A, &p_crowd(0, 1, 2, "Two", OMNI, 1, far, 0, 0), None).1, Some(-40039));
+    // Oekosystem 2 darf OMNI wollen (Kreuzung auf Regtest nicht aktiv)
+    c.fund(B, 50 * COIN);
+    assert_eq!(c.one(B, &p_crowd(0, 2, 2, "Eco2", OMNI, 1, far, 0, 0), None).1, Some(0));
+    // ein Byte zu kurz: -9002
+    let p = p_crowd(0, 1, 2, "Short", OMNI, 1, far, 0, 0);
+    c.fund(C, 50 * COIN);
+    assert_eq!(c.one(C, &p[..p.len() - 1], None).1, None);
+}
+
+#[test]
+fn c9_a_grant_to_a_crowdsale_issuer_takes_part() {
+    let mut c = chain_with_buyer("c9");
+    c.fund(C, 50 * COIN);
+    c.one(A, &p_managed(0, 1, 1, "Man"), None); // #3
+    c.one(C, &p_crowd(0, 1, 1, "Sale", 3, 2, c.time as u64 + 10_000_000, 0, 0), None); // #4
+    let (t, code) = c.one(A, &p_amount(0, 55, 3, 5), Some(C));
+    assert_eq!(code, Some(0));
+    assert_eq!(c.bal(C, 3), 5);
+    assert_eq!(c.bal(A, 4), 10);
+    let x4: Vec<_> = c.omni.history(4).unwrap();
+    assert_eq!(x4[0].1[2], 10);
+    let x3: Vec<_> = c.omni.history(3).unwrap();
+    assert_eq!((x3[0].0.clone(), x3[0].1.clone()), (t.txid.to_hex(), serde_json::json!([5, 0])));
+}
+
+#[test]
+fn c10_c11_issuer_buys_from_itself_and_change_issuer_is_blocked_by_a_sale() {
+    let mut c = chain_with_buyer("c10");
+    c.fund(B, 50 * COIN);
+    c.one(A, &p_fixed(0, 1, 1, "Fix", 10), None); // #3, A
+    c.one(B, &p_fixed(0, 1, 1, "FixB", 10), None); // #4, B
+    c.one(A, &p_crowd(0, 1, 2, "Sale", OMNI, 10_000_000_000, c.time as u64 + 10_000_000, 0, 10), None); // #5
+    let a_omni = c.bal(A, OMNI);
+    let (_, code) = c.one(A, &p_send(OMNI, 100_000_000), None);
+    assert_eq!(code, Some(0));
+    assert_eq!(c.bal(A, 5), 11_000_000_000);
+    assert_eq!(c.bal(A, OMNI), a_omni);
+    assert_eq!(c.one(A, &p_prop(0, 70, 3), Some(B)).1, Some(-82039));
+    assert_eq!(c.one(B, &p_prop(0, 70, 4), Some(A)).1, Some(-82046));
+}
+
+#[test]
+fn t1_t2_sto_rounds_up_from_the_biggest_owner_and_burns_the_fee() {
+    let mut c = chain_with_buyer("t1");
+    c.one(A, &p_fixed(0, 1, 1, "Sto", 100), None); // #3
+    for (to, n) in [(B, 10u64), (C, 20), (D, 30)] {
+        c.one(A, &p_send(3, n), Some(to));
+    }
+    let omni_before = c.omni.units(OMNI).unwrap();
+    let (t, code) = c.one(A, &p_sto(0, 3, 7, None), None);
+    assert_eq!(code, Some(0));
+    assert_eq!((c.bal(A, 3), c.bal(B, 3), c.bal(C, 3), c.bal(D, 3)), (33, 10, 23, 34));
+    assert_eq!(c.bal(A, OMNI), 100_000_000_000 - 2);
+    assert_eq!(c.omni.units(OMNI).unwrap(), omni_before - 2, "Gebuehr verbrannt");
+    let rec = c.omni.transaction(&t.txid.to_hex()).unwrap().unwrap();
+    assert_eq!(rec["sto"]["receivers"], serde_json::json!([[addr(D), 4], [addr(C), 3]]));
+    // T2: B und C haben je 10 (A ist ausgenommen): 3 -> die kleinere Adresse 2, die andere 1
+    let mut c = chain_with_buyer("t2");
+    c.one(A, &p_fixed(0, 1, 1, "Tie", 30), None);
+    c.one(A, &p_send(3, 10), Some(B));
+    c.one(A, &p_send(3, 10), Some(C));
+    let (small, big) = if addr(B) < addr(C) { (B, C) } else { (C, B) };
+    let (_, code) = c.one(A, &p_sto(0, 3, 3, None), None);
+    assert_eq!(code, Some(0));
+    assert_eq!((c.bal(small, 3), c.bal(big, 3), c.bal(A, 3)), (12, 11, 7));
+    assert_eq!(c.bal(A, OMNI), 100_000_000_000 - 2);
+}
+
+#[test]
+fn t5_t6_sto_codes_and_the_tomni_fee_in_the_test_ecosystem() {
+    let mut c = chain_with_buyer("t5");
+    c.one(A, &p_fixed(0, 1, 1, "Sto", 100), None); // #3
+    c.one(A, &p_fixed(0, 1, 1, "Mine", 5), None); // #4, nur A
+    for (to, n) in [(B, 10u64), (C, 20), (D, 30)] {
+        c.one(A, &p_send(3, n), Some(to));
+    }
+    let cases: Vec<(Vec<u8>, i64)> = vec![
+        (p_sto(1, 3, 1, Some(3)), -50022),
+        (p_sto(0, 0, 1, None), -50022),
+        (p_sto(0, 3, 0, None), -50023),
+        (p_sto(0, 3, 1 << 63, None), -50023),
+        (p_sto(0, 99, 1, None), -50024),
+        (p_sto(0, 3, 41, None), -50025),
+        (p_sto(0, 4, 1, None), -50026),
+    ];
+    for (p, want) in cases {
+        assert_eq!(c.one(A, &p, None).1, Some(want), "{p:02x?}");
+    }
+    // Version 1 mit 16 Bytes: -9002
+    assert_eq!(c.one(A, &p_sto(1, 3, 1, None), None).1, None);
+    // -50028: OMNI verteilen, alles was A hat (Gebuehr kommt dazu); B hat OMNI
+    c.one(A, &p_send(OMNI, COIN), Some(B));
+    let all = c.bal(A, OMNI) as u64;
+    assert_eq!(c.one(A, &p_sto(0, OMNI, all, None), None).1, Some(-50028));
+    // -50027: E hat #3, aber kein OMNI
+    let e = [0xee; 20];
+    c.fund(e, 50 * COIN);
+    c.one(A, &p_send(3, 5), Some(e));
+    assert_eq!(c.one(e, &p_sto(0, 3, 1, None), None).1, Some(-50027));
+    // T6: Test-Oekosystem, Gebuehr in TOMNI
+    c.fund(B, 50 * COIN);
+    let (t, _) = c.one(B, &p_fixed(0, 2, 1, "Test", 10), None);
+    let id = c.new_id(&t);
+    assert_eq!(id, 2_147_483_651);
+    c.one(B, &p_send(id, 3), Some(C));
+    assert_eq!(c.one(B, &p_sto(0, id, 2, None), None).1, Some(-50027));
+    c.one(A, &p_send(TOMNI, 1), Some(B));
+    assert_eq!(c.one(B, &p_sto(0, id, 2, None), None).1, Some(0));
+    assert_eq!((c.bal(C, id), c.bal(B, TOMNI)), (5, 0));
+    // STO v1 im Test-Oekosystem ist erlaubt, sein Gebuehren-Topf kommt erst in 3c: verbucht ohne Urteil
+    c.one(A, &p_send(TOMNI, 10_000), Some(B));
+    let (t, code) = c.one(B, &p_sto(1, id, 1, Some(id)), None);
+    assert_eq!(code, Some(i64::MIN));
+    assert_eq!(c.omni.transaction(&t.txid.to_hex()).unwrap().unwrap()["unimplemented"], true);
+}
+
+#[test]
+fn m1_m2_grant_to_others_and_any_holder_may_revoke() {
+    let mut c = chain_with_buyer("m1");
+    let (i, sink, fa) = ([0x11; 20], [0x22; 20], [0xfa; 20]);
+    c.fund(i, 50 * COIN);
+    c.fund(sink, 50 * COIN);
+    let (t, code) = c.one(i, &p_managed(0, 1, 1, "TestProperty"), None);
+    assert_eq!((code, c.new_id(&t)), (Some(0), 3));
+    let p = c.omni.property(3).unwrap().unwrap();
+    assert_eq!((p["manual"].as_bool(), p["fixed"].as_bool(), p["unique"].as_bool(), p["num_tokens"].as_i64()), (Some(true), Some(false), Some(false), Some(0)));
+    assert_eq!(c.one(i, &p_amount(0, 55, 3, 1000), Some(fa)).1, Some(0));
+    assert_eq!((c.bal(fa, 3), c.bal(i, 3)), (1000, 0));
+    assert_eq!(c.one(i, &p_amount(0, 55, 3, 1000), Some(sink)).1, Some(0));
+    assert_eq!(c.one(i, &p_amount(0, 55, 3, 33), Some(sink)).1, Some(0));
+    let (t, code) = c.one(sink, &p_amount(0, 56, 3, 1), None);
+    assert_eq!(code, Some(0));
+    assert_eq!(c.bal(sink, 3), 1032);
+    assert_eq!(c.omni.units(3).unwrap(), 2032);
+    assert!(c.omni.history(3).unwrap().iter().any(|(id, v)| *id == t.txid.to_hex() && *v == serde_json::json!([0, 1])));
+}
+
+#[test]
+fn m3_m4_managed_nft_property_and_create_codes() {
+    let mut c = chain_with_buyer("m3");
+    let (t, code) = c.one(A, &p_managed(0, 2, 5, "TESTTOKEN"), None);
+    assert_eq!((code, c.new_id(&t)), (Some(0), 2_147_483_651));
+    let p = c.omni.property(2_147_483_651).unwrap().unwrap();
+    assert_eq!((p["unique"].as_bool(), p["manual"].as_bool(), p["fixed"].as_bool()), (Some(true), Some(true), Some(false)));
+    // eine NFT-Zuteilung bucht erst Etappe 3d
+    let (t, code) = c.one(A, &p_amount(0, 55, 2_147_483_651, 3), None);
+    assert_eq!(code, Some(i64::MIN));
+    assert_eq!(c.omni.transaction(&t.txid.to_hex()).unwrap().unwrap()["unimplemented"], true);
+    assert_eq!(c.bal(A, 2_147_483_651), 0);
+    for (p, want) in [(p_managed(0, 0, 1, "X"), -40021), (p_managed(1, 1, 1, "X"), -40022), (p_managed(0, 1, 3, "X"), -40036), (p_managed(0, 1, 66, "X"), -40036), (p_managed(0, 1, 1, ""), -40037)] {
+        assert_eq!(c.one(A, &p, None).1, Some(want));
+    }
+    let p = p_managed(0, 1, 1, "Cut");
+    assert_eq!(c.one(A, &p[..p.len() - 1], None).1, None);
+}
+
+#[test]
+fn m5_m6_grant_and_revoke_codes() {
+    let mut c = chain_with_buyer("m5");
+    c.fund(B, 50 * COIN);
+    c.one(A, &p_managed(0, 1, 1, "Man"), None); // #3
+    c.one(A, &p_fixed(0, 1, 1, "Fix", 10), None); // #4
+    c.one(A, &p_managed(0, 1, 5, "Nft"), None); // #5
+    let cases: Vec<(Vec<u8>, Option<H>, i64)> = vec![
+        (p_amount(1, 55, 3, 1), None, -82022),
+        (p_amount(0, 55, 0, 1), None, -82022),
+        (p_amount(0, 55, 3, 0), None, -82023),
+        (p_amount(0, 55, 99, 1), None, -82024),
+        (p_amount(0, 55, OMNI, 1), None, -82042),
+        (p_amount(0, 55, 4, 1), None, -82042),
+    ];
+    for (p, to, want) in cases {
+        assert_eq!(c.one(A, &p, to).1, Some(want), "{p:02x?}");
+    }
+    assert_eq!(c.one(B, &p_amount(0, 55, 3, 1), None).1, Some(-82043));
+    assert_eq!(c.one(A, &p_amount(0, 55, 3, i64::MAX as u64), Some(B)).1, Some(0));
+    let (t, code) = c.one(A, &p_amount(0, 55, 3, 1), None);
+    assert_eq!(code, Some(-82044));
+    assert_eq!(c.omni.transaction(&t.txid.to_hex()).unwrap().unwrap()["invalidreason"], "Unknown error");
+    // ohne Referenz bekommt der Herausgeber selbst: erst Platz schaffen (B verbrennt)
+    assert_eq!(c.one(B, &p_amount(0, 56, 3, 10), None).1, Some(0));
+    assert_eq!(c.one(A, &p_amount(0, 55, 3, 7), None).1, Some(0));
+    assert_eq!(c.bal(A, 3), 7);
+    // 56
+    assert_eq!(c.one(A, &p_amount(0, 56, 4, 1), None).1, Some(-82042));
+    assert_eq!(c.one(A, &p_amount(0, 56, OMNI, 1), None).1, Some(-82042));
+    assert_eq!(c.one(A, &p_amount(0, 56, 3, 8), None).1, Some(-82025));
+    assert_eq!(c.one(A, &p_amount(0, 56, 5, 1), None).1, Some(-82027));
+    let before = c.omni.units(3).unwrap();
+    assert_eq!(c.one(A, &p_amount(0, 56, 3, 7), None).1, Some(0));
+    assert_eq!((c.bal(A, 3), c.omni.units(3).unwrap()), (0, before - 7));
+}
+
+#[test]
+fn m7_change_issuer_history_two_in_one_block_and_back_by_a_reorg() {
+    let mut c = chain_with_buyer("m7");
+    c.fund(B, 50 * COIN);
+    c.fund(C, 50 * COIN);
+    let h54 = c.height + 1;
+    c.one(A, &p_managed(0, 1, 1, "Man"), None); // #3
+    let h70 = c.height + 1;
+    assert_eq!(c.one(A, &p_prop(0, 70, 3), Some(B)).1, Some(0));
+    assert_eq!(c.one(A, &p_amount(0, 55, 3, 10), Some(A)).1, Some(-82043));
+    assert_eq!(c.one(B, &p_amount(0, 55, 3, 10), None).1, Some(0));
+    let p = c.omni.property(3).unwrap().unwrap();
+    assert_eq!(p["issuer"], addr(B));
+    assert_eq!(p["historical_issuers"], serde_json::json!([[h54, 1, addr(A)], [h70, 1, addr(B)]]));
+    // eine Referenz gibt es auch, wenn der einzige Adress-Ausgang das Wechselgeld ist (dann B selbst); leer ist sie
+    // erst ohne jeden Adress-Ausgang
+    let (txid, vout, _) = c.utxo[&B];
+    let t = raw_tx(&[(txid, vout)], &[(0, opreturn_omni(&p_prop(0, 70, 3)))], 0);
+    c.mine(vec![t.clone()]);
+    assert_eq!(c.code(&t), Some(-82045));
+    c.fund(B, 50 * COIN);
+    assert_eq!(c.one(C, &p_prop(0, 70, 3), Some(A)).1, Some(-82043));
+    // eine feste Property wechselt auch
+    c.one(A, &p_fixed(0, 1, 1, "Fix", 1), None); // #4
+    assert_eq!(c.one(A, &p_prop(0, 70, 4), Some(C)).1, Some(0));
+    // zwei Wechsel in einem Block: B -> C, dann C -> A; zurueck: wieder B
+    let hash_before = c.omni.consensus_hash().unwrap();
+    let t1 = c.omni(B, &p_prop(0, 70, 3), Some(C));
+    let t2 = c.omni(C, &p_prop(0, 70, 3), Some(A));
+    c.mine(vec![t1.clone(), t2.clone()]);
+    assert_eq!((c.code(&t1), c.code(&t2)), (Some(0), Some(0)));
+    assert_eq!(c.omni.property(3).unwrap().unwrap()["issuer"], addr(A));
+    c.pop();
+    assert_eq!(c.omni.property(3).unwrap().unwrap()["issuer"], addr(B));
+    assert_eq!(c.omni.consensus_hash().unwrap(), hash_before);
 }

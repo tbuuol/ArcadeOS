@@ -141,6 +141,42 @@ fn p_send_all(eco: u8) -> Vec<u8> {
     vec![0, 0, 0, 4, eco]
 }
 
+fn p_prop(tx_type: u16, prop: u32) -> Vec<u8> {
+    let mut p = vec![0, 0];
+    p.extend(tx_type.to_be_bytes());
+    p.extend(prop.to_be_bytes());
+    p
+}
+
+fn p_amount(tx_type: u16, prop: u32, amount: u64) -> Vec<u8> {
+    let mut p = p_prop(tx_type, prop);
+    p.extend(amount.to_be_bytes());
+    p
+}
+
+fn p_sp(tx_type: u16, eco: u8, prop_type: u16, name: &str) -> Vec<u8> {
+    let mut p = vec![0, 0];
+    p.extend(tx_type.to_be_bytes());
+    p.push(eco);
+    p.extend(prop_type.to_be_bytes());
+    p.extend(0u32.to_be_bytes());
+    for s in ["Test", "E2E", name, "", ""] {
+        p.extend(s.as_bytes());
+        p.push(0);
+    }
+    p
+}
+
+fn p_crowd(desired: u32, per_unit: u64, deadline: u64, eb: u8, pct: u8) -> Vec<u8> {
+    let mut p = p_sp(51, 1, 2, "Crowd");
+    p.extend(desired.to_be_bytes());
+    p.extend(per_unit.to_be_bytes());
+    p.extend(deadline.to_be_bytes());
+    p.push(eb);
+    p.push(pct);
+    p
+}
+
 fn p_fixed(eco: u8, prop_type: u16, name: &str, amount: u64) -> Vec<u8> {
     let mut p = vec![0, 0, 0, 50, eco];
     p.extend(prop_type.to_be_bytes());
@@ -428,6 +464,7 @@ fn main() {
         wait_index(rpc_port, &cookie, h, &id);
 
         // 106: A schickt D 1 OMNI ... und eine laengere Abzweigung ab 105 nimmt das zurueck
+        let a_before_x = a_coin.clone();
         let (x_id, x, _) = omni_tx(&mut a_coin, &p_send(OMNI, COIN), Some(kd));
         let (h, id) = mine(&[(x_id, x)], 106, next_time());
         wait_index(rpc_port, &cookie, h, &id);
@@ -436,7 +473,53 @@ fn main() {
         let (h, id) = mine(&[], 1107, next_time());
         wait_index(rpc_port, &cookie, h, &id);
         println!("chaind: Reorg auf die Abzweigung, Index an {h}");
-        (create_id, s1_id, s2_id, all_id, x_id, buy_id)
+        a_coin = a_before_x;
+
+        // ---- Etappe 3b: Crowdsale, Send To Owners, verwaltete Property, Herausgeberwechsel
+        let mut ids: Vec<(&'static str, Hash256)> = Vec::new();
+        // 108: A gibt B, C, D je 1 BTC (gewoehnliche Zahlung)
+        let fund_outs = vec![(COIN, p2pkh(&keys[kb].hash)), (COIN, p2pkh(&keys[kc].hash)), (COIN, p2pkh(&keys[kd].hash)), (a_coin.value - 3 * COIN - FEE, p2pkh(&keys[ka].hash))];
+        let (fid, fraw) = sign(&keys, &[a_coin.clone()], &fund_outs);
+        a_coin = Coin { txid: fid, vout: 3, value: a_coin.value - 3 * COIN - FEE, owner: ka };
+        let (mut b_coin, mut c_coin, mut d_coin) = (Coin { txid: fid, vout: 0, value: COIN, owner: kb }, Coin { txid: fid, vout: 1, value: COIN, owner: kc }, Coin { txid: fid, vout: 2, value: COIN, owner: kd });
+        let (h, id) = mine(&[(fid, fraw)], 108, next_time());
+        wait_index(rpc_port, &cookie, h, &id);
+        // 109: A legt die verwaltete #4 an und schickt D 10 OMNI; C startet Crowdsale #5 (100 je OMNI, 10 % Herausgeber)
+        let deadline = now as u64 + 1_000_000;
+        let (m_id, m, _) = omni_tx(&mut a_coin, &p_sp(54, 1, 1, "Managed"), None);
+        let (o_id, o, _) = omni_tx(&mut a_coin, &p_send(OMNI, 10 * COIN), Some(kd));
+        let (cr_id, cr, _) = omni_tx(&mut c_coin, &p_crowd(OMNI, 100 * COIN, deadline, 0, 10), None);
+        let (h, id) = mine(&[(m_id, m), (o_id, o), (cr_id, cr)], 109, next_time());
+        wait_index(rpc_port, &cookie, h, &id);
+        ids.extend([("54 verwaltete #4", m_id), ("0 an D", o_id), ("51 Crowdsale #5", cr_id)]);
+        // 110: D kauft fuer 1 OMNI beim Crowdsale; A teilt D 50 von #4 zu
+        let (p_id, p, _) = omni_tx(&mut d_coin, &p_send(OMNI, COIN), Some(kc));
+        let (g_id, g, _) = omni_tx(&mut a_coin, &p_amount(55, 4, 50), Some(kd));
+        let (h, id) = mine(&[(p_id, p), (g_id, g)], 110, next_time());
+        wait_index(rpc_port, &cookie, h, &id);
+        ids.extend([("0 Teilnahme", p_id), ("55 Zuteilung", g_id)]);
+        // 111: C schliesst den Crowdsale; A verteilt 10 von #3 an die Eigentuemer (nur C hat welche)
+        let (cl_id, cl, _) = omni_tx(&mut c_coin, &p_prop(53, 5), None);
+        let (st_id, st, _) = omni_tx(&mut a_coin, &p_amount(3, 3, 10 * COIN), None);
+        let (h, id) = mine(&[(cl_id, cl), (st_id, st)], 111, next_time());
+        wait_index(rpc_port, &cookie, h, &id);
+        ids.extend([("53 Schluss", cl_id), ("3 STO", st_id)]);
+        // 112: D verbrennt 20 von #4; A gibt #4 an B ab
+        let (r_id, r, _) = omni_tx(&mut d_coin, &p_amount(56, 4, 20), None);
+        let (ci_id, ci, _) = omni_tx(&mut a_coin, &p_prop(70, 4), Some(kb));
+        let (h, id) = mine(&[(r_id, r), (ci_id, ci)], 112, next_time());
+        wait_index(rpc_port, &cookie, h, &id);
+        ids.extend([("56 Entzug", r_id), ("70 Herausgeber", ci_id)]);
+        // 113: B (neuer Herausgeber) teilt D 7 zu ... und eine laengere Abzweigung ab 112 nimmt das zurueck
+        let (g2_id, g2, _) = omni_tx(&mut b_coin, &p_amount(55, 4, 7), Some(kd));
+        let (h, id) = mine(&[(g2_id, g2)], 113, next_time());
+        wait_index(rpc_port, &cookie, h, &id);
+        node.lock().unwrap().fork_at(112);
+        mine(&[], 1113, next_time());
+        let (h, id) = mine(&[], 1114, next_time());
+        wait_index(rpc_port, &cookie, h, &id);
+        println!("chaind: zweite Reorg (ueber eine Zuteilung), Index an {h}");
+        (create_id, s1_id, s2_id, all_id, x_id, buy_id, ids, g2_id)
     }));
     // chaind beenden (wie die Box: TERM, dann warten)
     let _ = std::process::Command::new("kill").arg(child.id().to_string()).status();
@@ -447,7 +530,7 @@ fn main() {
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    let (create_id, s1_id, s2_id, all_id, x_id, buy_id) = match result {
+    let (create_id, s1_id, s2_id, all_id, x_id, buy_id, ids, g2_id) = match result {
         Ok(r) => r,
         Err(_) => {
             eprintln!("FEHLER, chaind.log: {}", work.join("chaind.log").display());
@@ -477,14 +560,28 @@ fn main() {
     check("Send All", code(&all_id), json!(0));
     check("Send All, Anzahl", omni.transaction(&all_id.to_hex()).unwrap().map(|r| r["amount"].clone()).unwrap_or(Value::Null), json!(2));
     check("Versand an D nach der Reorg weg", json!(omni.transaction(&x_id.to_hex()).unwrap().is_some()), json!(false));
-    check("A OMNI", bal(ka, OMNI), json!(100_000_000_000i64 - 250_000_000));
+    // 3a, mit dem, was 3b danach bewegt hat (A: 10 OMNI an D, 1 Einheit STO-Gebuehr, 10 #3 per STO an C)
+    check("A OMNI", bal(ka, OMNI), json!(100_000_000_000i64 - 250_000_000 - 1_000_000_000 - 1));
     check("A TOMNI", bal(ka, TOMNI), json!(100_000_000_000i64));
-    check("A #3", bal(ka, 3), json!(100_000_000_000_000i64 - 10_000_000_000));
+    check("A #3", bal(ka, 3), json!(100_000_000_000_000i64 - 10_000_000_000 - 1_000_000_000));
     check("B OMNI", bal(kb, OMNI), json!(0));
     check("B #3", bal(kb, 3), json!(0));
-    check("C OMNI", bal(kc, OMNI), json!(250_000_000));
-    check("C #3", bal(kc, 3), json!(10_000_000_000i64));
-    check("D OMNI", bal(kd, OMNI), json!(0));
+    check("C OMNI", bal(kc, OMNI), json!(250_000_000 + 100_000_000));
+    check("C #3", bal(kc, 3), json!(11_000_000_000i64));
+    check("D OMNI", bal(kd, OMNI), json!(900_000_000));
+    // 3b
+    for (what, id) in &ids {
+        check(what, code(id), json!(0));
+    }
+    check("Zuteilung von B nach der Reorg weg", json!(omni.transaction(&g2_id.to_hex()).unwrap().is_some()), json!(false));
+    check("D #5 (Crowdsale-Kauf)", bal(kd, 5), json!(10_000_000_000i64));
+    check("C #5 (Herausgeber 10 %)", bal(kc, 5), json!(1_000_000_000));
+    check("#5 geschlossen", omni.property(5).unwrap().map(|p| p["close_early"].clone()).unwrap_or(Value::Null), json!(true));
+    check("C ohne Crowdsale", json!(omni.crowdsale(&ad(kc)).unwrap().is_some()), json!(false));
+    check("D #4", bal(kd, 4), json!(30));
+    check("#4 Einheiten", json!(omni.units(4).unwrap()), json!(30));
+    check("#4 Herausgeber", omni.property(4).unwrap().map(|p| p["issuer"].clone()).unwrap_or(Value::Null), json!(ad(kb)));
+    check("STO: C bekam alles", omni.transaction(&ids[6].1.to_hex()).unwrap().map(|r| r["sto"]["receivers"].clone()).unwrap_or(Value::Null), json!([json!([ad(kc), 1_000_000_000])]));
     // Dev-OMNI: an Exodus, so viel wie die spaeteste Blockzeit hergibt (calculate_and_update_devmsc)
     let latest = node.lock().unwrap().active.iter().map(|(_, h)| h.time).max().unwrap();
     let years = (latest - 1_377_993_874) as f64 / 31_556_926.0;

@@ -5,11 +5,13 @@
 //! Etappen: params, decode (Klasse, Absender, Empfaenger, Nutzlast), payload (Felder je Typ), dann der Omni-Stand.
 
 pub mod base58;
+pub mod crowd;
 pub mod decode;
 pub mod params;
 pub mod payload;
 pub mod state;
 pub mod store;
+pub mod u256;
 
 #[cfg(test)]
 mod tests;
