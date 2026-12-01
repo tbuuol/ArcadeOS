@@ -213,8 +213,9 @@ h1 em { font-style:normal; color:var(--pri); }
 .bar.warn .segs i.on { background:var(--acc); box-shadow:0 0 6px var(--acc); }
 .bar.warn .row b { color:var(--acc); }
 
-.sectors { display:grid; grid-template-columns:1fr 1fr; gap:2px; }
-.sectors .sector { min-width:0; gap:.5em; padding:.42em .5em; }
+/* Dienste: drei Kacheln je Reihe (Nutzer 2026-12-01) */
+.sectors { display:grid; grid-template-columns:repeat(3, 1fr); gap:2px; }
+.sectors .sector { min-width:0; gap:.4em; padding:.42em .45em; }
 .sectors .stt { font-size:.6rem; letter-spacing:.06em; }
 .sectors .grp { grid-column:1/-1; display:flex; justify-content:space-between; margin-top:.55em; padding:0 .3em .2em; border-bottom:1px solid rgba(var(--pri-rgb), .28); font-size:.6rem; letter-spacing:.18em; text-transform:uppercase; color:var(--pri); }
 .sectors .grp span:last-child { color:var(--muted); letter-spacing:.08em; }
@@ -761,15 +762,11 @@ function bar(n, v, txt, warn) {
 function wifiPct(dbm) { return clamp(2 * (dbm + 100), 0, 100); }
 function buildBars(d) {
   const out = [];
-  // Reihenfolge: System (/) zuerst, dann Akku, Temperatur, die uebrigen Partitionen. Die CPU-Last steht schon oben im Ring.
+  // Reihenfolge: System (/) zuerst, dann die uebrigen Partitionen. Die CPU-Last steht schon oben im Ring.
+  // Akku und Temperatur nicht mehr (Nutzer 2026-12-01: "aus den Sensoren Akku und Temperatur entfernen").
   // System (/) ist schreibgeschuetzt und immer voll: nur die Datenpartition kann volllaufen
   const disk = x => bar(`${x.name} ${x.mount}`, pct(x.used_kb, x.total_kb), `${kb(x.used_kb)} / ${kb(x.total_kb)}`, x.mount !== '/' && pct(x.used_kb, x.total_kb) > 90);
   for (const x of d.disks) if (x.mount === '/') out.push(disk(x));
-  const bat = d.power && d.power.battery;
-  if (bat) out.push(bar('Akku', bat.pct, `${bat.pct} % · ${({ Charging: 'lädt', Discharging: 'entlädt', Full: 'voll', 'Not charging': 'hält' })[bat.status] || bat.status || ''}`, bat.pct <= 20 && !d.power.ac));
-  // Ohne Akku laeuft das Geraet am Netz (Desktop-PCs melden meist auch kein Netzteil): voller Balken
-  else out.push(bar('Akku', 100, d.power && d.power.ac === true ? 'Netzteil' : 'Netzbetrieb'));
-  out.push(d.temp_c != null ? bar('Temperatur', d.temp_c, d.temp_c.toFixed(0) + ' °C', d.temp_c >= 80) : bar('Temperatur', 0, 'kein Sensor'));
   for (const x of d.disks) if (x.mount !== '/') out.push(disk(x));
   const w = d.net.find(n => n.type === 'wifi' && n.wifi);
   if (w) out.push(w.wifi.signal_dbm != null ? bar('WLAN-Signal', wifiPct(w.wifi.signal_dbm), `${w.wifi.signal_dbm} dBm`, w.wifi.signal_dbm < -75)
