@@ -48,6 +48,8 @@ pub struct Index {
     addr: Database<Bytes, Bytes>,
     ids: Database<Bytes, Bytes>,
     undo: Database<Bytes, Bytes>,
+    /// Zusatz-Indizes im selben Durchlauf und derselben Transaktion (chaind_core::sink), z.B. Omni
+    sinks: Vec<std::sync::Arc<dyn chaind_core::sink::BlockSink>>,
 }
 
 fn outpoint(txid: &[u8; 32], vout: u32) -> OutPoint {
@@ -160,10 +162,15 @@ impl Undo {
 
 impl Index {
     pub fn open(dir: &Path) -> Result<Index, String> {
+        Index::open_with(dir, Vec::new())
+    }
+
+    /// Mit Zusatz-Indizes (die ihre Tabellen in derselben Umgebung anlegen)
+    pub fn open_with(dir: &Path, sinks: Vec<std::sync::Arc<dyn chaind_core::sink::BlockSink>>) -> Result<Index, String> {
         let path = dir.join("index.lmdb");
         std::fs::create_dir_all(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         // address space, not memory; WRITE_MAP: what is dirty is page cache the kernel can take back
-        let env = unsafe { EnvOpenOptions::new().map_size(64 << 30).max_dbs(8).flags(EnvFlags::WRITE_MAP).open(&path) }.map_err(|e| format!("lmdb: {e}"))?;
+        let env = unsafe { EnvOpenOptions::new().map_size(64 << 30).max_dbs(32).flags(EnvFlags::WRITE_MAP).open(&path) }.map_err(|e| format!("lmdb: {e}"))?;
         let mut w = env.write_txn().map_err(|e| e.to_string())?;
         let e = |x: heed::Error| x.to_string();
         let meta = env.create_database(&mut w, Some("meta")).map_err(e)?;
@@ -171,8 +178,11 @@ impl Index {
         let addr = env.database_options().types::<Bytes, Bytes>().name("addr").flags(DatabaseFlags::DUP_SORT).create(&mut w).map_err(e)?;
         let ids = env.create_database(&mut w, Some("ids")).map_err(e)?;
         let undo = env.create_database(&mut w, Some("undo")).map_err(e)?;
+        for s in &sinks {
+            s.open(&env, &mut w).map_err(|x| format!("{}: {x}", s.name()))?;
+        }
         w.commit().map_err(|x| x.to_string())?;
-        Ok(Index { env, meta, out, addr, ids, undo })
+        Ok(Index { env, meta, out, addr, ids, undo, sinks })
     }
 
     pub fn indexed(&self) -> u32 {
@@ -273,6 +283,9 @@ impl Index {
             let _ = self.ids.delete(w, &old);
             let _ = self.undo.delete(w, &old);
         }
+        for s in &self.sinks {
+            s.connect(w, b, height, &spent).map_err(|x| format!("{}: {x}", s.name()))?;
+        }
         Ok(spent)
     }
 
@@ -281,6 +294,9 @@ impl Index {
         let key = height.to_be_bytes();
         let rec = self.undo.get(w, &key[..]).map_err(|e| e.to_string())?.ok_or_else(|| format!("no undo record for block {height} (a reorg deeper than {UNDO_KEEP}: index again)"))?;
         let u = Undo::decode(rec).ok_or("undo record unreadable")?;
+        for s in self.sinks.iter().rev() {
+            s.disconnect(w, height).map_err(|x| format!("{}: {x}", s.name()))?;
+        }
         for (op, owner, value) in u.made.iter().rev() {
             self.out.delete(w, &op[..]).map_err(|e| e.to_string())?;
             self.addr.delete_one_duplicate(w, &owner[..], &addr_val(op, *value, height)[..]).map_err(|e| e.to_string())?;
@@ -563,6 +579,60 @@ mod tests {
         assert_eq!(i.utxos_of(&a).len(), 1);
         assert_eq!(i.coin(&cb.txid, 1).unwrap().script, bare);
         assert!(i.utxos_of(&owner_of(&p2pkh(2)).unwrap()).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Ein Zusatz-Index, der mitschreibt, was er bekommt (in eigener Tabelle derselben Transaktion)
+    struct Rec(std::sync::Mutex<Vec<(u32, Vec<usize>, Vec<u64>)>>, std::sync::Mutex<Vec<u32>>, std::sync::OnceLock<Database<Bytes, Bytes>>);
+    impl chaind_core::sink::BlockSink for Rec {
+        fn name(&self) -> &'static str {
+            "rec"
+        }
+        fn open(&self, env: &heed::Env, w: &mut RwTxn) -> Result<(), String> {
+            let db = env.create_database(w, Some("rec")).map_err(|e| e.to_string())?;
+            let _ = self.2.set(db);
+            Ok(())
+        }
+        fn connect(&self, w: &mut RwTxn, b: &Block, height: u32, spent: &[Vec<Coin>]) -> Result<(), String> {
+            self.2.get().unwrap().put(w, &height.to_be_bytes(), &b.id.0).map_err(|e| e.to_string())?;
+            let n = spent.iter().map(Vec::len).collect();
+            let v = spent.iter().flatten().map(|c| c.value).collect();
+            self.0.lock().unwrap().push((height, n, v));
+            Ok(())
+        }
+        fn disconnect(&self, w: &mut RwTxn, height: u32) -> Result<(), String> {
+            self.2.get().unwrap().delete(w, &height.to_be_bytes()).map_err(|e| e.to_string())?;
+            self.1.lock().unwrap().push(height);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_sink_sees_every_block_with_the_coins_it_spends_and_goes_back_with_it() {
+        let d = std::env::temp_dir().join(format!("chaind-ltc-sink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let rec = std::sync::Arc::new(Rec(Default::default(), Default::default(), Default::default()));
+        let i = Index::open_with(&d, vec![rec.clone()]).unwrap();
+        let block = |txs: Vec<Tx>, salt: u8| Block { id: Hash256([salt; 32]), header: arcade_chain::Header::parse(&[0u8; 80]), auxpow: None, txs, sig: None, extra: Vec::new() };
+        let cb = tx(&[(Hash256::ZERO, 0xffff_ffff)], &[(50, p2pkh(1)), (7, p2pkh(1))]);
+        let cb2 = tx(&[(Hash256::ZERO, 0xffff_ffff)], &[(1, p2pkh(3))]);
+        let pay = tx(&[(cb.txid, 1), (cb.txid, 0)], &[(57, p2pkh(2))]);
+        let mut w = i.env.write_txn().unwrap();
+        i.apply_block(&mut w, &block(vec![cb.clone()], 1), 1).unwrap();
+        i.apply_block(&mut w, &block(vec![cb2, pay], 2), 2).unwrap();
+        w.commit().unwrap();
+        // block 2: the coinbase spends nothing, the payment the two coins of block 1, in input order
+        assert_eq!(*rec.0.lock().unwrap(), vec![(1, vec![0], vec![]), (2, vec![0, 2], vec![7, 50])]);
+        let r = i.env.read_txn().unwrap();
+        assert!(rec.2.get().unwrap().get(&r, &2u32.to_be_bytes()).unwrap().is_some(), "same transaction, same environment");
+        drop(r);
+        let mut w = i.env.write_txn().unwrap();
+        i.unapply_block(&mut w, 2).unwrap();
+        w.commit().unwrap();
+        assert_eq!(*rec.1.lock().unwrap(), vec![2]);
+        let r = i.env.read_txn().unwrap();
+        assert!(rec.2.get().unwrap().get(&r, &2u32.to_be_bytes()).unwrap().is_none());
+        drop(r);
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -10,4 +10,6 @@ publish = false
 arcade-chain = { path = "../vendor/arcade-chain" }
 rayon = "1"
 serde_json = "1"
+# Zusatz-Indizes (sink.rs) teilen die LMDB-Umgebung und Transaktion des Moduls
+heed = "0.20"
 bitcoinconsensus = { path = "../vendor/bitcoinconsensus" }

@@ -23,6 +23,7 @@ pub mod module;
 pub mod ram;
 pub mod relay;
 pub mod rpc;
+pub mod sink;
 pub mod slot;
 pub mod store;
 pub mod sync;
