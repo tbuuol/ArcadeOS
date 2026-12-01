@@ -1,6 +1,6 @@
 //! Kotia's wallet, taken over from chaind-old's kotia_wallet.rs (plan stage C, 2026-11-30): what the box's services
-//! ask of Kotia's wallet (the Freigabe-Fach's outboxd: validateaddress, listunspent, createrawtransaction,
-//! signrawtransaction; the monitor: listtransactions), answered from this module's index.
+//! ask of Kotia's wallet (validateaddress, listunspent, createrawtransaction, signrawtransaction - first for the Freigabe-Fach,
+//! removed 2026-12-01; the monitor: listtransactions), answered from this module's index.
 //!
 //! Only when the chain's conf names a key file (`wallet=<file>`, dumpwallet format: the WIF is the first word of a line,
 //! `label=` gives the account; # lines skipped). The file stays as it is and nothing of it is logged or answered: no
