@@ -2,11 +2,20 @@
 """Baut aus Syfy-UI/index.html die ArcadeOS-Monitoring-Seite: gleiche Optik, echte Daten aus status.json.
 
     tools/build-monitor-page.py <Syfy-UI/index.html> br-external/board/arcadeos/overlay/usr/share/arcadeos/monitor/index.html
+
+Zuletzt kommt tools/monitor-page.patch dazu: alles, was seit 2026-11-12 direkt an der Seite auf dem Geraet geaendert wurde
+(Chains-Kacheln, Kotia-Staking, BTC/KOT, Dienste drei je Reihe, ohne Akku/Temperatur, ...). Ergebnis = die Seite, die
+laeuft, Byte fuer Byte. Aendert sich die Seite wieder direkt, das Patch neu erzeugen:
+    python3 tools/build-monitor-page.py <Syfy-UI/index.html> /tmp/a.html --no-patch
+    diff -u /tmp/a.html <neue index.html> > tools/monitor-page.patch   (Kopfzeilen a.html / b.html)
 """
+import os
 import re
+import subprocess
 import sys
 
 src, dst = sys.argv[1], sys.argv[2]
+no_patch = "--no-patch" in sys.argv[3:]
 s = open(src, encoding="utf-8").read()
 
 
@@ -542,4 +551,9 @@ for left in ["dialLoop", "prefillLog", "nextLog", "jitter", "TEXT[", "sWorld", "
     if left in s:
         sys.exit(f"Rest gefunden: {left}")
 open(dst, "w", encoding="utf-8").write(s)
-print("ok", len(s.encode()))
+patch = os.path.join(os.path.dirname(os.path.abspath(__file__)), "monitor-page.patch")
+if not no_patch and os.path.exists(patch):
+    r = subprocess.run(["patch", "-s", "--no-backup-if-mismatch", "-r", "-", dst, patch], capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.exit(f"monitor-page.patch passt nicht mehr auf die Syfy-UI-Fassung (Syfy-UI geaendert?): {r.stdout}{r.stderr}")
+print("ok", os.path.getsize(dst))
