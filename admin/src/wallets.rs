@@ -550,7 +550,9 @@ fn fee_policy(net: &str) -> (u64, u64) {
     match net {
         "ltc" | "ltctest" | "bel" | "btctest" => (1_000, 1_000),
         "dgb" | "dgbtest" => (100_000, 5_460),
-        "test" | "main" | "doge" | "flop" | "wjk" | "kot" | "shic" | "lky" => (100_000, 1_000_000),
+        "test" | "main" | "doge" | "flop" | "wjk" | "shic" | "lky" => (100_000, 1_000_000),
+        // Kotia: 10 sat/vByte reichen (Nutzer 2026-12-01; chaind kotia chain.conf min_fee_per_kb=10000)
+        "kot" => (10_000, 1_000_000),
         "jkc" => (10_000, 5_460),
         // ARCADE: Mindest 0.001 ARC/kB, die v1-Wallet nimmt 0.002; Staub 0.001 ARC (arcade-arc params, coinsend.rs)
         "arctest" => (200_000, 100_000),
