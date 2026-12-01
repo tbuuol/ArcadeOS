@@ -7,7 +7,7 @@
 // das Wichtigste in die Mitte; eigene Bestaetigungs-Karte, Meldungen oben rechts, Werteleiste ueberall, Statuslaempchen,
 // leere Zustaende fuehren weiter; Nachrichten wie ein Messenger; Handy: Panel-Reiter unten.
 import * as C from './crypto.js?v=11';
-import * as W from './wallet.js?v=3';
+import * as W from './wallet.js?v=4';
 import { qrSvg } from './qr.js?v=1';
 
 const $ = (s) => document.querySelector(s);
@@ -600,7 +600,8 @@ async function copy(text, btn, sel = $('#myaddr')) {
 // Alle Ketten (User 2026-12-01): die Adressen leitet DIESER Browser aus den 12 Woertern ab (wallet.js, wie die Standard-
 // Wallets), die Box bekommt nur die oeffentlichen Adressen. Gemerkt in diesem Browser (oeffentlich), damit die Anzeige
 // nach dem Neuladen ohne Passwort geht; beim Abmelden geloescht.
-const addrsName = (a) => `arcade-addrs:${a}`;
+// v2: Coin-Types nach SLIP-44 (2026-12-01); die frueher gemerkten Adressen (alle Mainnets mit 3) werden verworfen
+const addrsName = (a) => `arcade-addrs:v2:${a}`;
 async function loadParams() {
   if (!chainParams) chainParams = await api('/api/chainparams');
   return chainParams;
@@ -608,6 +609,7 @@ async function loadParams() {
 async function myAddrs() {
   if (!me) return {};
   await loadParams();
+  try { localStorage.removeItem(`arcade-addrs:${me.address}`); } catch { /* egal */ }
   let have = store.get(addrsName(me.address), {});
   const missing = (chainParams.chains || []).some((c) => !have[c.chain]);
   if (acct && missing) {

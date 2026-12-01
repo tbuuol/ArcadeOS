@@ -4,8 +4,11 @@
 //   Nested SegWit (P2SH-P2WPKH)  m/49'/coin'/0'/0/0   (BIP49)
 //   Native SegWit (P2WPKH)       m/84'/coin'/0'/0/0   (BIP84)
 //   Taproot (P2TR, nur Litecoin, im Hintergrund fuer spaetere Inschriften, nicht waehlbar)  m/86'/coin'/0'/0/0 (BIP86)
-// Coin-Type: Testnetze 1, Litecoin 2, Dogecoin 3, DigiByte 20; Ketten ohne eigenen Eintrag (Pepecoin, Kotia, Luckycoin,
-// Wojakcoin, Flopcoin …) 3 (Entscheidung User 2026-12-01). Pepecoin-Testnet Legacy = m/44'/1'/0'/0/0 = die Konto-Adresse.
+// Coin-Type nach SLIP-44 (satoshilabs/slips slip-0044.md, Nutzer 2026-12-01): Testnetze 1, Bitcoin 0, Litecoin 2,
+// Dogecoin 3, DigiByte 20, Pepecoin 3434 (von den Pepecoin-Entwicklern angemeldet), Luckycoin 790 (Nutzer: 790, nicht 743),
+// Bellscoin 762, Wojakcoin 20760, Shibacoin 4474, Junkcoin 2013. Ohne Eintrag (Kotia, Flopcoin): 3. Die frueheren Adressen
+// mit 3 (wie arcade-v1) gibt es nicht mehr (Nutzer: "die alten Adressen fliegen raus").
+// Pepecoin-Testnet Legacy = m/44'/1'/0'/0/0 = die Konto-Adresse.
 //
 // Signieren: Legacy wie bisher (crypto.js signTx, mit Kotias Zeitfeld); SegWit nach BIP143 (Signatur-Hash) und BIP144
 // (Serialisierung mit Witness). Die Box prueft danach, dass es die angebotene Transaktion ist; ungueltige Signaturen nimmt
@@ -15,7 +18,8 @@ import * as C from './crypto.js?v=11';
 export const TYPES = ['legacy', 'nested', 'native'];
 export const TYPE_NAMES = { legacy: 'Legacy', nested: 'Nested SegWit', native: 'Native SegWit', taproot: 'Taproot' };
 const PURPOSE = { legacy: 44, nested: 49, native: 84, taproot: 86 };
-const SLIP44 = { ltc: 2, doge: 3, dgb: 20 };
+// Schluessel = Kettenname wie in /api/chainparams ("main" = Pepecoin)
+const SLIP44 = { btc: 0, ltc: 2, doge: 3, dgb: 20, main: 3434, lky: 790, bel: 762, wjk: 20760, shic: 4474, jkc: 2013 };
 
 export function coinType(c) { return c.coin ?? (c.testnet ? 1 : SLIP44[c.chain] ?? 3); }
 /** Welche Typen eine Kette hat (c: {chain, segwit, hrp, ...} von /api/chainparams) */
