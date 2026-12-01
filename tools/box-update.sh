@@ -5,7 +5,8 @@
 #   tools/box-update.sh <dateien-dir> <versions-zusatz> [--kernel <bzImage>] [--modules <dir>] [--install] [--reboot]
 #
 # Nimmt das System des laufenden Slots, legt <dateien-dir> darueber (gleiche Pfade wie im Rootfs,
-# z.B. <dir>/usr/sbin/meshd), setzt VERSION=<datum.uhrzeit>-<git>+<versions-zusatz>, packt es neu
+# z.B. <dir>/usr/sbin/meshd; <dir>/.remove: je Zeile ein Pfad, der aus dem System entfernt wird, z.B.
+# etc/init.d/S64litecoin), setzt VERSION=<datum.uhrzeit>-<git>+<versions-zusatz>, packt es neu
 # (squashfs wie das Original: zstd, 128 KB Bloecke), nimmt den Kernel des laufenden Slots und signiert
 # das Manifest mit dem Schluessel des Geraets (/state/update/keys/box.key, minisign).
 # Ergebnis: /state/update/build/update.tar; mit --install gleich 'arcadeos-update install' (inaktiver
@@ -62,13 +63,21 @@ rm -f "$W/base.img"
 # Dateien darueberlegen: Rechte wie in <dateien-dir>, Besitzer root; neue Verzeichnisse 755
 # (sonst erben sie die umask der SSH-Sitzung, 077, und nur root kaeme hinein)
 umask 022
-(cd "$FILES" && find . -type f) | while read -r f; do
+(cd "$FILES" && find . -type f ! -path ./.remove) | while read -r f; do
 	install -D -m "$(stat -c %a "$FILES/$f")" "$FILES/$f" "$W/root/${f#./}"
 	echo "  + ${f#./}" >&2
 done
 # Verzeichnisse, die in <dateien-dir> 755 sind, auch im System 755 (repariert z.B. eins, das schon
 # mit 700 im Basis-Slot steckt); enger gestellt wird nie
 (cd "$FILES" && find . -mindepth 1 -type d -perm 755) | while read -r d; do [ -d "$W/root/${d#./}" ] && chmod 755 "$W/root/${d#./}"; done
+# Entfernen (<dateien-dir>/.remove): nur relative Pfade ohne "..", nur Dateien und Links, nie Verzeichnisse
+if [ -f "$FILES/.remove" ]; then
+	grep -v '^[[:space:]]*\(#\|$\)' "$FILES/.remove" | while read -r p; do
+		case "$p" in /*|*..*) echo "  .remove: $p ist kein erlaubter Pfad" >&2; exit 2;; esac
+		if [ -f "$W/root/$p" ] || [ -L "$W/root/$p" ]; then rm -f "$W/root/$p"; echo "  - $p" >&2
+		else echo "  .remove: $p gibt es im System nicht" >&2; exit 2; fi
+	done || exit 2
+fi
 # Neuer Kernel: Module muessen zu ihm passen
 if [ -n "$KERNEL" ]; then
 	if [ -n "$MODULES" ]; then
