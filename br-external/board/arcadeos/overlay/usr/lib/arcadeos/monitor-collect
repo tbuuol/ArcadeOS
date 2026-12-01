@@ -298,15 +298,22 @@ local function staking(now)
 		if l:match("^%s*kotia%s*=") then active = true end
 	end
 	if not active then return nil end
-	local kotia = { cli = "/state/kotia/kotia-cli" }
 	if stake_cache and now - stake_cache.t < STAKE_EVERY then return stake_cache.v end
 	local v
-	-- stakt chaind (Modus live, /state/chaind/kotia-stake), kommt der Status von dort, seine Stakes ergaenzen die Wallet-Buchungen
-	local ok, info = pcall(json.decode, sh("timeout 5 /state/chaind/kotia-chaind-cli getstakinginfo 2>/dev/null") or "")
+	-- Seit 2026-12-01 direkt beim chaind-ng (Kette "kotia"): RPC und Cookie aus ihrer chain.conf, wie die Ketten-Kacheln
+	-- (der Cookie liegt im Kettenverzeichnis "dir", seit 2026-12-01 auf der SSD). Vorher ueber /state/chaind/kotia-chaind-cli
+	-- und /state/kotia/kotia-cli, deren fester Cookie-Pfad beim Umzug auf die SSD ins Leere zeigte.
+	local conf = chain_conf("kotia")
+	if not conf.rpc or not conf.rpc:match("^[%w%.:%[%]]+$") then stake_cache = { t = now, v = nil }; return nil end
+	local cookie = (conf.cookie or ((conf.dir or (CHAIND.data .. "/kotia/data")) .. "/.cookie")):gsub("'", "")
+	local function kotia(args, secs)
+		return sh("timeout " .. secs .. " " .. CHAIND.bin .. " cli --rpc " .. conf.rpc .. " --cookie '" .. cookie .. "' " .. args .. " 2>/dev/null") or ""
+	end
+	local ok, info = pcall(json.decode, kotia("getstakinginfo", 5))
+	-- stakt chaind (Modus live), stehen seine Stakes in info.chaind.stakes; sie ergaenzen die Wallet-Buchungen
 	local cd = ok and type(info) == "table" and type(info.chaind) == "table" and info.chaind.mode == "live" and info.chaind or nil
-	if not cd then ok, info = pcall(json.decode, sh("timeout 5 " .. kotia.cli .. " getstakinginfo") or "") end
 	if ok and type(info) == "table" and info.enabled ~= nil then
-		local ok2, txs = pcall(json.decode, sh("timeout 15 " .. kotia.cli .. " listtransactions '*' 2000") or "")
+		local ok2, txs = pcall(json.decode, kotia("listtransactions '*' 2000", 15))
 		local seen, hours, n, sum, last = {}, {}, 0, 0, nil
 		for i = 1, 24 do hours[i] = 0 end
 		if ok2 and type(txs) == "table" then
