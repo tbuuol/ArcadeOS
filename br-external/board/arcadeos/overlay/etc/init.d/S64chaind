@@ -1,0 +1,30 @@
+#!/bin/sh
+#
+# chaind-ng als Dienst (eigener Vollknoten, Rust: tLTC, LTC, Kotia mit Staking, tBTC in einem Prozess), sofern
+# eingerichtet: /state/chaind-ng/start (Startskript des Geraets: Programm, Kettenliste, Nutzer; startet chaind im
+# Vordergrund und gibt 3 zurueck, wenn die Daten fehlen, z.B. HDD nicht eingebunden).
+# Abschalten: Datei /state/chaind-ng/disabled anlegen. Ueberwachung und Neustart: /usr/lib/arcadeos/node-supervise.
+# Beim Herunterfahren (rcK stoppt rueckwaerts) wird chaind sauber beendet, bevor die Platten ausgehaengt werden;
+# node-stop wartet, solange chaind noch schreibt.
+#
+
+NAME=chaind-ng PROC=chaind START=/state/chaind-ng/start
+
+start() {
+	printf "Starting %s: " $NAME
+	if [ ! -x $START ]; then echo "nicht eingerichtet ($START)"; return 0; fi
+	if [ -f /state/$NAME/disabled ]; then echo "abgeschaltet (/state/$NAME/disabled)"; return 0; fi
+	rm -f /run/$NAME.stop
+	start-stop-daemon -S -b -m -p /run/$NAME-supervise.pid -x /usr/lib/arcadeos/node-supervise -- $NAME $START && echo "OK" || echo "FAIL"
+}
+
+stop() {
+	printf "Stopping %s: " $NAME
+	/usr/lib/arcadeos/node-stop $NAME $PROC
+}
+
+case "$1" in
+	start|stop) "$1";;
+	restart|reload) stop; start;;
+	*) echo "Usage: $0 {start|stop|restart|reload}"; exit 1;;
+esac

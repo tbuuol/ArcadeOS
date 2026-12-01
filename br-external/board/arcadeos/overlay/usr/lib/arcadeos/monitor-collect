@@ -168,28 +168,17 @@ local function mesh()
 		links = links, dialing = m.dialing, addrs_known = m.addrs_known, addrs_reached = m.addrs_reached }
 end
 
+-- Systemdienste. Seit 2026-11-30: kein WLAN mehr, dafuer der chaind-Kern (ein Prozess fuer alle Ketten).
+-- Die alten Einzel-Knoten (litecoind, kotiad, pepecoind ...) stehen nicht mehr hier: die Ketten zeigt `chains` (unten).
 local SERVICES = {
-	{ "SSH", "dropbear" }, { "Mesh", "meshd" }, { "Zeit (NTP)", "ntpd" }, { "WLAN", "wpa_supplicant" },
+	{ "SSH", "dropbear" }, { "Mesh", "meshd" }, { "Zeit (NTP)", "ntpd" }, { "chaind", "chaind" },
 	{ "Watchdog", "watchdog" }, { "Syslog", "syslogd" }, { "Cron", "crond" }, { "Webserver", "httpd" }, { "Web", "caddy" },
 }
--- Chain-Knoten nur, wenn auf diesem Geraet eingerichtet (/etc/init.d/S61litecoin-test, S62dogecoin, S63pepecoin-main, S64litecoin, S65kotia, S66pepecoin): Name, Prozess,
--- Startskript, RPC-Programm (fuer den Sync-Stand)
-local NODES = {
-	{ "Dogecoin", "dogecoind", "/state/dogecoin/dogecoind", "/state/dogecoin/dogecoin-cli" },
-	{ "Pepecoin", "pepecoind-main", "/state/pepecoin-main/pepecoind", "/state/pepecoin-main/pepecoin-cli" },
-	{ "Litecoin", "litecoind", "/state/litecoin/litecoind", "/state/litecoin/litecoin-cli" },
-	{ "Litecoin Test", "litecoind-test", "/state/litecoin-test/litecoind", "/state/litecoin-test/litecoin-cli" },
-	{ "Kotia", "kotiad", "/state/kotia/kotiad", "/state/kotia/kotia-cli" },
-	{ "Pepecoin Test", "pepecoind", "/state/pepecoin/pepecoind", "/state/pepecoin/pepecoin-cli" },
-}
-for _, n in ipairs(NODES) do
-	local f = io.open(n[3]) if f then f:close(); SERVICES[#SERVICES + 1] = { n[1], n[2], cli = n[4] } end
-end
 
 -- Sync-Stand eines laufenden Knotens, alle SYNC_EVERY s per "<cli> getblockchaininfo" (hoechstens 5 s).
 -- Fortschritt = Bloecke / Blockkoepfe: verificationprogress ist bei manchen Chains unbrauchbar (Pepecoin-Testnet
 -- meldet schon bei Block 64 den Wert 1). Waehrend des ersten Syncs nie 100 %. Nur Zahlen, nichts Geheimes.
-local SYNC_EVERY = 30
+local SYNC_EVERY = 5   -- chaind answers from memory (no disk): cheap; the old Core nodes needed 30
 local sync_cache = {}
 local function node_sync(s, up, now)
 	if not s.cli or not up then sync_cache[s[2]] = nil; return nil end
@@ -215,15 +204,101 @@ local function node_sync(s, up, now)
 	return v
 end
 
+-- Ketten des chaind (eine Zeile je Kette: Kuerzel, Kachel Mainnet, Kachel Testnet). Eine Kachel ist
+-- "eingerichtet", wenn ihre Kette in der Kettenliste des chaind steht; ihr Stand kommt alle SYNC_EVERY s per
+-- "chaind cli ... getblockchaininfo" (RPC und Cookie aus der chain.conf der Kette). Nur Zahlen, nichts Geheimes.
+-- Pfade: der Testaufbau unter /state/chaind-ng (bis der neue chaind seinen endgueltigen Platz hat).
+local CHAIND = { bin = "/state/chaind-ng/bin/chaind", list = "/state/chaind-ng/chains.list", data = "/state/chaind-ng/data" }
+local CHAIN_TABS = {
+	{ tab = "LTC", nets = { { label = "Mainnet", name = "ltcmain" }, { label = "Testnet", name = "ltctest" } } },
+	-- 2026-12-01 (Nutzer: "BTC und KOT in den Monitor"): Bitcoin nur testnet4 (btctest; "btcmain" gibt es nicht, Kachel "aus"),
+	-- Kotia nur Mainnet (kotia; kein Testnet: die eine Kachel nimmt die ganze Zeile, Nutzer 2026-12-01)
+	{ tab = "BTC", nets = { { label = "Mainnet", name = "btcmain" }, { label = "Testnet", name = "btctest" } } },
+	{ tab = "KOT", nets = { { label = "Mainnet", name = "kotia" } } },
+}
+
+local function chaind_list()
+	local t = {}
+	for l in (read(CHAIND.list) or ""):gmatch("[^\n]+") do
+		local n, m = l:gsub("#.*", ""):match("^%s*([%w_%-]+)%s*=%s*([%w_%-]+)%s*$")
+		if n then t[n] = m end
+	end
+	return t
+end
+
+local function chain_conf(name)
+	local c = {}
+	for l in (read(CHAIND.data .. "/" .. name .. "/chain.conf") or ""):gmatch("[^\n]+") do
+		local k, v = l:gsub("#.*", ""):match("^%s*([%w_]+)%s*=%s*(.-)%s*$")
+		if k then c[k:lower()] = v end
+	end
+	return c
+end
+
+local chain_cache = {}
+local function chain_state(name, up, now)
+	if not up then chain_cache[name] = nil; return nil end
+	local c = chain_cache[name]
+	if c and now - c.t < SYNC_EVERY then return c.v end
+	local conf = chain_conf(name)
+	local v
+	if not conf.rpc or not conf.rpc:match("^[%w%.:%[%]]+$") then
+		v = { norpc = true }
+	else
+		local cookie = conf.cookie or ((conf.dir or (CHAIND.data .. "/" .. name .. "/data")) .. "/.cookie")
+		local ok, d = pcall(json.decode, sh("timeout 5 " .. CHAIND.bin .. " cli --rpc " .. conf.rpc .. " --cookie '" .. cookie:gsub("'", "") .. "' getblockchaininfo 2>/dev/null") or "")
+		if ok and type(d) == "table" and type(d.chaind) == "table" then
+			local x = d.chaind
+			local headers, blocks, idx = tonumber(x.headers) or 0, tonumber(x.blocks_on_disk) or 0, tonumber(x.indexed) or 0
+			-- the network's height only when chaind knows it (it needs several peers' word); never our own headers in its
+			-- place, or the tile would show 100 % while the headers are still coming
+			local known = x.network_height ~= json.null and tonumber(x.network_height) or nil
+			local net = known and math.max(known, headers) or nil
+			v = { stage = tostring(x.stage or "?"), phase = x.init_phase ~= json.null and x.init_phase or nil,
+				headers = headers, net = net, blocks = blocks, indexed = idx,
+				hpct = net and net > 0 and round(100 * headers / net, 1) or nil, bpct = round(math.max(net or 0, headers) > 0 and 100 * blocks / math.max(net or 0, headers) or 0, 1),
+				ipct = round(blocks > 0 and 100 * idx / blocks or 0, 1), slot = x.init_slot ~= json.null and x.init_slot or nil,
+				mem_mb = tonumber(x.memory_mb) }
+		elseif c and c.v and c.v.stage then
+			v = c.v   -- antwortet gerade nicht in 5 s: letzten Stand behalten
+		else
+			v = { starting = true }
+		end
+	end
+	chain_cache[name] = { t = now, v = v }
+	return v
+end
+
+local function chains(now, running)
+	local list = chaind_list()
+	local core_up = running["chaind"] == true
+	local out = {}
+	for _, t in ipairs(CHAIN_TABS) do
+		local nets = {}
+		for _, n in ipairs(t.nets) do
+			local configured = list[n.name] ~= nil
+			nets[#nets + 1] = { label = n.label, name = n.name, configured = configured, up = configured and core_up,
+				state = configured and chain_state(n.name, core_up, now) or nil }
+		end
+		out[#out + 1] = { tab = t.tab, nets = nets }
+	end
+	return out
+end
+
 -- Kotia-Staking (nur wenn der Knoten laeuft), alle STAKE_EVERY s: Status aus getstakinginfo und die Stakes der
 -- letzten 24 h aus den Wallet-Buchungen (generated mit fee > 0 = Stake-Ertrag; pro Stake mehrere Eintraege, nach
 -- txid zusammengefasst). Nur Zahlen: keine Adressen, keine txids, kein Guthaben.
 local STAKE_EVERY = 60
 local stake_cache
 local function staking(now)
-	local kotia
-	for _, s in ipairs(SERVICES) do if s[2] == "kotiad" then kotia = s end end
-	if not kotia then return nil end
+	-- seit 2026-11-30: Kotia laeuft im neuen chaind (Kette "kotia" in /state/chaind-ng/chains.list, Modul kot), nicht mehr
+	-- als eigener Dienst "kotiad"; kotia-cli spricht ihn an (RPC 44883)
+	local active = false
+	for l in (read("/state/chaind-ng/chains.list") or ""):gmatch("[^\n]+") do
+		if l:match("^%s*kotia%s*=") then active = true end
+	end
+	if not active then return nil end
+	local kotia = { cli = "/state/kotia/kotia-cli" }
 	if stake_cache and now - stake_cache.t < STAKE_EVERY then return stake_cache.v end
 	local v
 	-- stakt chaind (Modus live, /state/chaind/kotia-stake), kommt der Status von dort, seine Stakes ergaenzen die Wallet-Buchungen
@@ -397,7 +472,7 @@ local function collect()
 		mem = mem, disks = disks, drives = drives, state_mode = state_mode or "?",
 		temp_c = temp and round(temp, 1) or nil, power = power(),
 		net = net, gateway = gw, rx_bps = round(rx_rate), tx_bps = round(tx_rate),
-		services = services, stake = staking(now), mesh = mesh(), audit = audit(14), hist = hist,
+		services = services, chains = chains(now, running), stake = staking(now), mesh = mesh(), audit = audit(14), hist = hist,
 	}
 end
 

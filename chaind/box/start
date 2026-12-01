@@ -1,0 +1,6 @@
+#!/bin/sh
+# Startskript von chaind-ng fuer /etc/init.d/S64chaind (ueber node-supervise). Laeuft im Vordergrund; 3 = Daten fehlen.
+# Argumente von node-supervise (-printtoconsole=0) werden ignoriert. Nutzer 1014 (chaind), Log: /state/chaind-ng/chaind.log
+D=/state/chaind-ng
+[ -d /media/hdd/chaind ] || exit 3
+exec /usr/lib/arcadeos/runas 1014 1014 $D/bin/chaind --list $D/chains.list --data $D/data --ram-mb 800 >> $D/chaind.log 2>&1
