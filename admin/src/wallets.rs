@@ -37,7 +37,7 @@ const OWN: &[(&str, &str, &str, &str)] = &[
 const UNITS: &[(&str, &str)] = &[
     ("main", "PEP"), ("doge", "DOGE"), ("ltc", "LTC"), ("ltctest", "tLTC"), ("kot", "KOT"), ("test", "tPEP"), ("btctest", "tBTC"),
     ("dgb", "DGB"), ("bel", "BELLS"), ("lky", "LKY"), ("wjk", "WJK"), ("flop", "FLOP"),
-    ("arctest", "tARC"),
+    ("arctest", "tARC"), ("dgbtest", "tDGB"), ("jkc", "JKC"), ("shic", "SHIC"),
 ];
 const TESTNETS: &[&str] = &["test", "ltctest", "dgbtest", "btctest", "arctest"];
 /// Adresstypen, die eine Seite nennen darf (taproot: nur im Hintergrund, wird hier nicht gefuehrt)

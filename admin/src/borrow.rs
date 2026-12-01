@@ -50,6 +50,10 @@ pub fn lendable() -> &'static [Lendable] {
             Lendable { net: "lky", name: "Luckycoin", params: &LUCKYCOIN_MAIN },
             Lendable { net: "wjk", name: "Wojakcoin", params: &WOJAKCOIN_MAIN },
             Lendable { net: "flop", name: "Flopcoin", params: &FLOPCOIN_MAIN },
+            // im Mesh angeboten, Regeln in arcade-chain (Nutzer 2026-12-01: "Mach Leihen fuer DigiByte Testnet, Junkcoin und Shibacoin")
+            Lendable { net: "dgbtest", name: "DigiByte Testnet", params: &DIGIBYTE_TEST },
+            Lendable { net: "jkc", name: "Junkcoin", params: &JUNKCOIN_MAIN },
+            Lendable { net: "shic", name: "Shibacoin", params: &SHIBACOIN_MAIN },
             // ohne Arbeit: Koepfe ab Block 0 nach den Regeln der Kette (arc.rs)
             Lendable { net: crate::arc::NET, name: "ARCADE Testnet", params: crate::arc::params() },
         ]
