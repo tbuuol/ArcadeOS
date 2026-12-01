@@ -1664,9 +1664,67 @@ pub static LITECOIN_REGTEST: ChainParams = ChainParams {
     index_start: 0,
 };
 
+/// Bitcoin regtest as Bitcoin Core 0.20.1 has it (chainparams.cpp CRegTestParams), the base of Omni Core 0.12: the
+/// test bed of chaind-omni (plan 2026-12-01, stage 3 step 2) next to a real Omni Core on regtest. Not in
+/// [`ALL_CHAINS`]: local only, no arcade offers it. powLimit 0x207fffff with no retargeting, halving every 150 blocks,
+/// maturity 100; P2SH always, SegWit from 0, CSV 432, BIP34 500, DERSIG 1,251, CHECKLOCKTIMEVERIFY 1,351, no Taproot.
+pub static BITCOIN_REGTEST: ChainParams = ChainParams {
+    key: "btcregtest",
+    net: "regtest",
+    chain_no: 902,
+    name: "Bitcoin regtest",
+    magic: [0xfa, 0xbf, 0xb5, 0xda],
+    p2p_port: 18444,
+    genesis: "0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206",
+    genesis_header: "0100000000000000000000000000000000000000000000000000000000000000000000003ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4adae5494dffff7f2002000000",
+    format: Format::BITCOIN,
+    pow: PowRule::Single(PowAlgo::Sha256d),
+    max_easier: true,
+    pow_limit_bits: 0x207fffff,
+    min_difficulty_blocks: true,
+    digishield_from: None,
+    auxpow_chain_id: None,
+    auxpow_strict_chain_id: false,
+    auxpow_rules: None,
+    value_rules: Some(ValueRules {
+        subsidy: |h, _| crate::bitcoin::subsidy(h, 50 * crate::bitcoin::COIN, 150),
+        ..BITCOIN_VALUE_RULES
+    }),
+    block_rules: Some(BlockRules {
+        script_flags: |h| {
+            let mut f = SCRIPT_P2SH;
+            if h >= 1 { f |= SCRIPT_WITNESS | SCRIPT_NULLDUMMY }
+            if h >= 432 { f |= SCRIPT_CHECKSEQUENCEVERIFY }
+            if h >= 1_251 { f |= SCRIPT_DERSIG }
+            if h >= 1_351 { f |= SCRIPT_CHECKLOCKTIMEVERIFY }
+            f
+        },
+        bip34_height: 500,
+        min_version: |h| match h {
+            1_351.. => 4,
+            1_251.. => 3,
+            500.. => 2,
+            _ => 0,
+        },
+        ..BITCOIN_BLOCK_RULES
+    }),
+    bech32_hrp: Some("bcrt"),
+    p2pkh_version: 111,
+    p2sh_version: 196,
+    wif_version: 239,
+    bip44_coin_type: 1,
+    protocol_version: 70016,
+    dns_seeds: &[],
+    fixed_peers: &[],
+    checkpoints: &[(0, "0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206")],
+    coinbase_maturity: 100,
+    coinbase_script_max: 100,
+    index_start: 0,
+};
+
 /// The regtest chains of the consensus harnesses, by key.
 pub fn regtest_by_key(key: &str) -> Option<&'static ChainParams> {
-    [&PEPECOIN_REGTEST, &LITECOIN_REGTEST].into_iter().find(|p| p.key == key)
+    [&PEPECOIN_REGTEST, &LITECOIN_REGTEST, &BITCOIN_REGTEST].into_iter().find(|p| p.key == key)
 }
 
 pub static ALL_CHAINS: &[&ChainParams] =
@@ -1786,7 +1844,7 @@ mod tests {
 
     #[test]
     fn genesis_headers_hash_to_genesis() {
-        for p in ALL_CHAINS.iter().chain([&&BITCOIN_TEST4]) {
+        for p in ALL_CHAINS.iter().chain([&&BITCOIN_TEST4, &&BITCOIN_REGTEST, &&LITECOIN_REGTEST]) {
             if let Some(g) = p.genesis_header() {
                 assert_eq!(p.block_id(&g), p.genesis_hash(), "{}", p.name);
             }

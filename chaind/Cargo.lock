@@ -132,6 +132,7 @@ version = "0.2.0"
 dependencies = [
  "arcade-chain",
  "chaind-core",
+ "chaind-omni",
  "heed",
  "serde_json",
 ]
@@ -144,6 +145,7 @@ dependencies = [
  "chaind-core",
  "chaind-ltc",
  "heed",
+ "k256",
  "serde_json",
  "sha2 0.10.9",
 ]

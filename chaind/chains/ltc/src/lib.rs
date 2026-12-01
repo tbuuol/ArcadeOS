@@ -50,18 +50,30 @@ impl ChainModule for Btc {
     fn params(&self, chain: &str) -> Option<&'static ChainParams> {
         match chain {
             "btctest" => Some(&BITCOIN_TEST4),
+            // local test bed of Omni (plan 2026-12-01, stage 3 step 2): not in ALL_CHAINS, never offered
+            "btcregtest" => Some(&arcade_chain::params::BITCOIN_REGTEST),
             _ => None,
         }
     }
 
-    fn start(&self, _chain: &str, view: ChainView, _conf: &ChainConf) -> Result<ModuleRun, String> {
-        start_index(view)
+    fn start(&self, chain: &str, view: ChainView, _conf: &ChainConf) -> Result<ModuleRun, String> {
+        // Omni runs in the index pass, for now only on regtest (testnet4 and Litecoin follow in later steps of the plan)
+        let mut sinks: Vec<Arc<dyn chaind_core::sink::BlockSink>> = Vec::new();
+        if chain == "btcregtest" {
+            sinks.push(Arc::new(chaind_omni::state::OmniSink::new(&chaind_omni::params::OMNI_BTCREGTEST)));
+        }
+        start_index_with(view, sinks)
     }
 }
 
 /// The index thread and the RPC of a Litecoin or Bitcoin chain.
 fn start_index(view: ChainView) -> Result<ModuleRun, String> {
-    let idx = Arc::new(index::Index::open(&view.dir)?);
+    start_index_with(view, Vec::new())
+}
+
+/// As `start_index`, with extra indexes in the same pass (Omni)
+fn start_index_with(view: ChainView, sinks: Vec<Arc<dyn chaind_core::sink::BlockSink>>) -> Result<ModuleRun, String> {
+    let idx = Arc::new(index::Index::open_with(&view.dir, sinks)?);
     let name = format!("{}-idx", view.chain);
     let rpc = Arc::new(LtcRpc { view: view.clone(), idx: idx.clone() });
     let idx_for_coins = idx.clone();
