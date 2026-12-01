@@ -175,8 +175,8 @@ pub struct ChainParams {
     pub p2sh_version: u8,
     pub wif_version: u8,
     /// BIP44 coin type after SLIP-44 (satoshilabs/slips slip-0044.md, 2026-12-01): testnets 1, BTC 0, LTC 2, DOGE 3,
-    /// DGB 20, PEP 3434, LKY 790 (not 743), BELLS 762, WJK 20760, SHIC 4474, JKC 2013; no entry (Kotia, Flopcoin): 3.
-    /// Kotia's wallet path is not BIP44 at all: m/0'/0'/0' as the Kotia developer's web wallet (wallet.js FIXED).
+    /// DGB 20, PEP 3434, LKY 790 (not 743), BELLS 762, WJK 20760, SHIC 4474, JKC 2013; Kotia 10 (as Electrum-Kotia,
+    /// m/44'/10'/0'/0/0; 10 is Blackcoin's entry, Kotia has none); no entry (Flopcoin): 3.
     /// The same as the arcade page derives (admin/web/arcade/wallet.js); arcade-v1 used 3 for every mainnet.
     pub bip44_coin_type: u32,
     pub protocol_version: i32,
@@ -1075,7 +1075,7 @@ pub static KOTIA_MAIN: ChainParams = ChainParams {
     p2pkh_version: 46,
     p2sh_version: 45,
     wif_version: 173,
-    bip44_coin_type: 3,
+    bip44_coin_type: 10,
     protocol_version: 70013,
     // Kotia Core v2.4 (eleonoraandrea/kotiacash) lists node1, node2 and secondnode.kotia.cash;
     // node2 resolves to Cloudflare proxy addresses that carry no P2P, and node1 and secondnode

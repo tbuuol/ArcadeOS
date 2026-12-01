@@ -19,12 +19,13 @@ export const TYPES = ['legacy', 'nested', 'native'];
 export const TYPE_NAMES = { legacy: 'Legacy', nested: 'Nested SegWit', native: 'Native SegWit', taproot: 'Taproot' };
 const PURPOSE = { legacy: 44, nested: 49, native: 84, taproot: 86 };
 // Schluessel = Kettenname wie in /api/chainparams ("main" = Pepecoin)
-const SLIP44 = { btc: 0, ltc: 2, doge: 3, dgb: 20, main: 3434, lky: 790, bel: 762, wjk: 20760, shic: 4474, jkc: 2013 };
+// kot 10: wie Electrum-Kotia (BIP39-Vorgabe m/44'/10'/0', erste Adresse /0/0; die 10 stammt von Blackcoin), Nutzer 2026-12-01
+const SLIP44 = { btc: 0, ltc: 2, doge: 3, dgb: 20, main: 3434, lky: 790, bel: 762, wjk: 20760, shic: 4474, jkc: 2013, kot: 10 };
 
 export function coinType(c) { return c.coin ?? (c.testnet ? 1 : SLIP44[c.chain] ?? 3); }
-// Ketten mit eigenem, festem Pfad statt BIP44 (nur Legacy): Kotia wie das Web-Wallet des Kotia-Entwicklers
-// ("derivation": "m/0'/0'/0'", das Schema von Bitcoin Core: Konto 0', extern 0', Schluessel 0'), Nutzer 2026-12-01.
-const FIXED = { kot: "m/0'/0'/0'" };
+// Ketten mit eigenem, festem Pfad statt BIP44 (nur Legacy). Leer: Kotia nahm kurz m/0'/0'/0' (Web-Wallet des
+// Kotia-Entwicklers), seit 2026-12-01 auf Wunsch des Nutzers die Electrum-Variante m/44'/10'/0'/0/0 (SLIP44.kot).
+const FIXED = {};
 /** Der Ableitungspfad eines Typs auf einer Kette */
 export function pathOf(c, type) {
   if (!c.testnet && FIXED[c.chain]) return FIXED[c.chain];

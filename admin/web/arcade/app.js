@@ -7,7 +7,7 @@
 // das Wichtigste in die Mitte; eigene Bestaetigungs-Karte, Meldungen oben rechts, Werteleiste ueberall, Statuslaempchen,
 // leere Zustaende fuehren weiter; Nachrichten wie ein Messenger; Handy: Panel-Reiter unten.
 import * as C from './crypto.js?v=11';
-import * as W from './wallet.js?v=5';
+import * as W from './wallet.js?v=6';
 import { qrSvg } from './qr.js?v=1';
 
 const $ = (s) => document.querySelector(s);
@@ -601,8 +601,8 @@ async function copy(text, btn, sel = $('#myaddr')) {
 // Wallets), die Box bekommt nur die oeffentlichen Adressen. Gemerkt in diesem Browser (oeffentlich), damit die Anzeige
 // nach dem Neuladen ohne Passwort geht; beim Abmelden geloescht.
 // v2: Coin-Types nach SLIP-44 (2026-12-01); die frueher gemerkten Adressen (alle Mainnets mit 3) werden verworfen
-// v3: Kotia auf m/0'/0'/0' (2026-12-01)
-const addrsName = (a) => `arcade-addrs:v3:${a}`;
+// v4: Kotia auf m/44'/10'/0'/0/0 (Electrum-Kotia, 2026-12-01)
+const addrsName = (a) => `arcade-addrs:v4:${a}`;
 async function loadParams() {
   if (!chainParams) chainParams = await api('/api/chainparams');
   return chainParams;
@@ -610,7 +610,7 @@ async function loadParams() {
 async function myAddrs() {
   if (!me) return {};
   await loadParams();
-  try { for (const v of ['', 'v2:']) localStorage.removeItem(`arcade-addrs:${v}${me.address}`); } catch { /* egal */ }
+  try { for (const v of ['', 'v2:', 'v3:']) localStorage.removeItem(`arcade-addrs:${v}${me.address}`); } catch { /* egal */ }
   let have = store.get(addrsName(me.address), {});
   const missing = (chainParams.chains || []).some((c) => !have[c.chain]);
   if (acct && missing) {
