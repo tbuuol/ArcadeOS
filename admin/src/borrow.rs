@@ -602,13 +602,17 @@ pub fn status() -> Value {
     };
     // vor der Sperre: arc.rs fragt beim Folgen selbst ueber diese Datei
     let arc = crate::arc::status();
+    let own = crate::share::own_nets();
     let g = st().lock().unwrap();
     let list = |net: &str, peers: &[String]| -> Vec<Value> {
         peers.iter().take(8).map(|p| json!({"peer": &p[..16.min(p.len())], "height": g.offers.get(p).and_then(|o| o.get(net)).map(|o| o["h"].clone()),
             "rtt_ms": g.rtt.get(p), "failures": g.failures.get(p).copied().unwrap_or(0)})).collect()
     };
+    // Chains, die hier selbst laufen, nicht (Nutzer 2026-12-01: "alle Chains, die das Arcade-Netzwerk anbietet, ausser die,
+    // die wir eh selber laufen haben, dynamisch")
     let mut chains: Vec<Value> = known
         .iter()
+        .filter(|(l, _, _)| !own.contains(&l.net))
         .filter(|(l, peers, _)| !peers.is_empty() || g.borrow.get(l.net) == Some(&true))
         .map(|(l, peers, pay)| {
             json!({"net": l.net, "name": l.name, "checkable": true, "borrow": g.borrow.get(l.net).copied().unwrap_or(false),
@@ -619,7 +623,7 @@ pub fn status() -> Value {
         .collect();
     let mut rest: Vec<Value> = others
         .iter()
-        .filter(|(_, peers)| !peers.is_empty())
+        .filter(|(n, peers)| !peers.is_empty() && !own.contains(&n.as_str()))
         .map(|(n, peers)| {
             // ARCADE nennt im Angebot seinen Block 0 ("g"): eine lokale Test-Chain hat einen anderen
             let genesis = peers.iter().find_map(|p| g.offers.get(p)?.get(n)?["g"].as_str().map(str::to_string));

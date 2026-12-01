@@ -739,16 +739,16 @@ fn owner(app: &App, b: &Value) -> Resp {
 
 /// Was der Betreiber fuer eine Aenderung der Freigaben signiert:
 /// "arcadeos-chains\n<Knoten>\n<Zufallszahl>\nshare <net>=1|0 ...\nborrow <net> <net> ...|-\npayto <net>=<Adresse>|- ..."
-/// (share/payto in der Reihenfolge von share::CHAINS, fehlende = 0; borrow: NUR die eingeschalteten Chains, deren Regeln wir haben,
+/// (share/payto in der Reihenfolge von share::chains(), also nur die Chains, die hier laufen, fehlende = 0; borrow: NUR die eingeschalteten Chains, deren Regeln wir haben,
 /// nach Namen sortiert, "-" wenn keine. So haengt die Nachricht nicht davon ab, welche Chains die Seite gerade zeigt: die
 /// Leihen-Liste entsteht aus den Angeboten und aendert sich, Wunsch Nutzer 2026-11-30).
 fn chains_message(node: &str, nonce: &str, share: &serde_json::Map<String, Value>, borrow: &serde_json::Map<String, Value>, payto: &serde_json::Map<String, Value>) -> String {
     let on = |m: &serde_json::Map<String, Value>, k: &str| if m.get(k).and_then(Value::as_bool) == Some(true) { 1 } else { 0 };
-    let s: Vec<String> = share::CHAINS.iter().map(|c| format!("{}={}", c.net, on(share, c.net))).collect();
+    let s: Vec<String> = share::chains().into_iter().map(|c| format!("{}={}", c.net, on(share, c.net))).collect();
     let mut b: Vec<&str> = borrow::lendable().iter().filter(|l| on(borrow, l.net) == 1).map(|l| l.net).collect();
     b.sort_unstable();
     let b = if b.is_empty() { vec!["-"] } else { b };
-    let p: Vec<String> = share::CHAINS.iter().map(|c| format!("{}={}", c.net, payto.get(c.net).and_then(Value::as_str).filter(|a| !a.is_empty()).unwrap_or("-"))).collect();
+    let p: Vec<String> = share::chains().into_iter().map(|c| format!("{}={}", c.net, payto.get(c.net).and_then(Value::as_str).filter(|a| !a.is_empty()).unwrap_or("-"))).collect();
     format!("arcadeos-chains\n{node}\n{nonce}\nshare {}\nborrow {}\npayto {}", s.join(" "), b.join(" "), p.join(" "))
 }
 

@@ -32,19 +32,44 @@ use serde_json::{json, Map, Value};
 use crate::{log, now, App};
 
 pub struct Chain {
+    /// der Name der Kette in chaind-ng (chains.list)
+    pub node: &'static str,
     pub net: &'static str,
     pub name: &'static str,
     /// der Share-Port des Knotens (chaind CHAIND_RPC_SHARE)
     pub rpc: &'static str,
 }
 
-/// Die Chains, deren Knoten auf ArcadeOS laufen koennen, mit dem Namen, den die Arcades im Mesh benutzen
-pub const CHAINS: &[Chain] = &[
-    Chain { net: "test", name: "Pepecoin Testnet", rpc: "127.0.0.1:44874" },
-    Chain { net: "ltc", name: "Litecoin", rpc: "127.0.0.1:9334" },
-    Chain { net: "ltctest", name: "Litecoin Testnet", rpc: "127.0.0.1:19334" },
-    Chain { net: "kot", name: "Kotia", rpc: "127.0.0.1:44884" },
+/// Die Chains, deren Knoten chaind-ng auf ArcadeOS fuehren kann: Name in chaind, Name im Mesh (wie die Arcades), Anzeige,
+/// Share-Port (rpc_share der chain.conf; die chain.conf selbst darf dieser Dienst nicht lesen, sie gehoert chaind).
+pub const KNOWN: &[Chain] = &[
+    Chain { node: "ltcmain", net: "ltc", name: "Litecoin", rpc: "127.0.0.1:9334" },
+    Chain { node: "ltctest", net: "ltctest", name: "Litecoin Testnet", rpc: "127.0.0.1:19334" },
+    Chain { node: "kotia", net: "kot", name: "Kotia", rpc: "127.0.0.1:44884" },
+    Chain { node: "btctest", net: "btctest", name: "Bitcoin Testnet", rpc: "127.0.0.1:48334" },
 ];
+
+/// Die Kettenliste des chaind (eine Zeile je Kette: `name = modul`), lesbar fuer alle
+fn chain_list_path() -> String {
+    std::env::var("ADMIN_CHAIND_LIST").unwrap_or_else(|_| "/state/chaind-ng/chains.list".into())
+}
+
+/// Welche chaind-Namen in einer Kettenliste stehen
+fn listed(text: &str) -> Vec<String> {
+    text.lines().filter_map(|l| l.split('#').next()?.split_once('=').map(|(n, _)| n.trim().to_string())).filter(|n| !n.is_empty()).collect()
+}
+
+/// Die Chains, die hier WIRKLICH laufen (Nutzer 2026-12-01: "nur die Chains, die wir auch laufen haben, dynamisch"): die aus
+/// KNOWN, die in der Kettenliste des chaind stehen, in der Reihenfolge von KNOWN (die signierte Nachricht haengt daran).
+pub fn chains() -> Vec<&'static Chain> {
+    let list = listed(&std::fs::read_to_string(chain_list_path()).unwrap_or_default());
+    KNOWN.iter().filter(|c| list.iter().any(|n| n == c.node)).collect()
+}
+
+/// Die Mesh-Namen der Chains, die hier laufen (Leihen zeigt sie nicht: wir haben sie selbst)
+pub fn own_nets() -> Vec<&'static str> {
+    chains().iter().map(|c| c.net).collect()
+}
 
 /// Was beantwortet wird (wie die Arcades, ohne deren Eigenheiten verifymessage/arcade_*/Mining)
 const SERVED: &[&str] = &[
@@ -118,8 +143,8 @@ fn settings_path(app: &App) -> std::path::PathBuf {
 pub fn load(app: &App) {
     let v: Value = std::fs::read_to_string(settings_path(app)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({}));
     let mut s = st().lock().unwrap();
-    s.share = CHAINS.iter().map(|c| (c.net.to_string(), v["share"][c.net].as_bool() == Some(true))).collect();
-    s.payto = CHAINS.iter().filter_map(|c| v["payto"][c.net].as_str().filter(|a| crate::fees::valid_address(c.net, a)).map(|a| (c.net.to_string(), a.to_string()))).collect();
+    s.share = chains().into_iter().map(|c| (c.net.to_string(), v["share"][c.net].as_bool() == Some(true))).collect();
+    s.payto = chains().into_iter().filter_map(|c| v["payto"][c.net].as_str().filter(|a| crate::fees::valid_address(c.net, a)).map(|a| (c.net.to_string(), a.to_string()))).collect();
     drop(s);
     crate::borrow::set_settings(crate::borrow::settings_from(&v));
 }
@@ -136,7 +161,7 @@ pub fn set_settings(app: &App, share: &Map<String, Value>, borrow: &Map<String, 
         v = json!({});
     }
     let mut new = Map::new();
-    for c in CHAINS {
+    for c in chains() {
         new.insert(c.net.into(), json!(share.get(c.net).and_then(Value::as_bool).unwrap_or(false)));
     }
     v["share"] = Value::Object(new);
@@ -147,7 +172,7 @@ pub fn set_settings(app: &App, share: &Map<String, Value>, borrow: &Map<String, 
     v["borrow"] = Value::Object(b);
     // Zahladressen nur gueltige der jeweiligen Chain; "" oder fehlend = keine
     let mut pt = Map::new();
-    for c in CHAINS {
+    for c in chains() {
         match payto.get(c.net).and_then(Value::as_str).filter(|a| !a.is_empty()) {
             Some(a) if crate::fees::valid_address(c.net, a) => {
                 pt.insert(c.net.into(), json!(a));
@@ -183,8 +208,8 @@ fn offer_wake() -> &'static (Mutex<bool>, Condvar) {
 /// Fuer die Admin-Oberflaeche: je Chain freigeschaltet, Stand des Knotens, angeboten, beantwortet
 pub fn status() -> Value {
     let s = st().lock().unwrap();
-    let chains: Vec<Value> = CHAINS
-        .iter()
+    let chains: Vec<Value> = chains()
+        .into_iter()
         .map(|c| {
             json!({"net": c.net, "name": c.name, "share": s.share.get(c.net).copied().unwrap_or(false),
                    "node": s.node.get(c.net).cloned().unwrap_or(json!({"running": false})),
@@ -431,7 +456,7 @@ fn on_request(peer: &str, f: &Value, blob: Vec<u8>) {
 }
 
 fn answer(peer: &str, id: i64, net: &str, calls: Vec<(String, Value)>) {
-    let Some(chain) = CHAINS.iter().find(|c| c.net == net) else { return answer_err(peer, id, "unknown chain") };
+    let Some(chain) = chains().into_iter().find(|c| c.net == net) else { return answer_err(peer, id, "unknown chain") };
     // nur SERVED; der Rest bekommt eine Absage an seiner Stelle
     let asked: Vec<(String, Value)> = calls.iter().filter(|(m, _)| SERVED.contains(&m.as_str())).cloned().collect();
     // hoechstens CORE_AT_ONCE Anfragen fremder Arcades zugleich am Knoten
@@ -495,7 +520,7 @@ fn offer_loop() {
         let payto = st().lock().unwrap().payto.clone();
         let mut offer = Map::new();
         let mut info = BTreeMap::new();
-        for c in CHAINS {
+        for c in chains() {
             let (i, tip) = node_tip(c);
             info.insert(c.net.to_string(), i);
             if share.get(c.net) == Some(&true) {
@@ -566,7 +591,7 @@ fn pool_loop() {
         };
         seen.retain(|n, _| subs.iter().any(|(m, _)| m == n));
         for (net, peers) in subs {
-            let Some(chain) = CHAINS.iter().find(|c| c.net == net) else { continue };
+            let Some(chain) = chains().into_iter().find(|c| c.net == net) else { continue };
             let Ok(a) = core_ask(chain, &[("getrawmempool".into(), json!([]))]) else { continue };
             let pool: std::collections::HashSet<String> = a[0]["r"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
             let (fresh, left): (Vec<String>, Vec<String>) = match seen.get(&net) {
@@ -624,4 +649,22 @@ fn rate_wait(peer: &str, len: usize) {
         start.saturating_duration_since(Instant::now())
     };
     std::thread::sleep(wait);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_chains_in_the_chaind_list_are_shared() {
+        let text = "# Kommentar\nltctest = ltc\nkotia = kot  # Staking\n\nbtctest = btc\n";
+        assert_eq!(listed(text), vec!["ltctest", "kotia", "btctest"]);
+        let path = std::env::temp_dir().join(format!("chains-list-{}", std::process::id()));
+        std::fs::write(&path, text).unwrap();
+        std::env::set_var("ADMIN_CHAIND_LIST", &path);
+        let nets: Vec<&str> = chains().iter().map(|c| c.net).collect();
+        assert_eq!(nets, vec!["ltctest", "kot", "btctest"], "KNOWN order, LTC main not listed");
+        std::env::remove_var("ADMIN_CHAIND_LIST");
+        let _ = std::fs::remove_file(&path);
+    }
 }

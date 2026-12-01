@@ -33,6 +33,10 @@ pub fn split_with_sharer(net: &str, total: u64) -> (u64, u64) {
 }
 
 fn params(net: &str) -> Option<&'static ChainParams> {
+    // Bitcoin testnet4: nur eigener Knoten (teilbar), nicht leihbar
+    if net == "btctest" {
+        return Some(&arcade_chain::params::BITCOIN_TEST4);
+    }
     crate::borrow::lendable().iter().find(|l| l.net == net).map(|l| l.params)
 }
 
