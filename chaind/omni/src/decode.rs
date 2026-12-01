@@ -199,14 +199,19 @@ impl OmniNet {
 
 /// Die Klasse einer Transaktion (GetEncodingClass), None ohne Marke
 pub fn class(net: &OmniNet, tx: &Tx, height: u32) -> Option<Class> {
-    let (mut exodus, mut multisig, mut opreturn) = (false, false, false);
+    let (mut exodus, mut multisig, mut opreturn, mut money) = (false, false, false, false);
+    // die Kauf-Adresse zaehlt nur, wo sie nicht Exodus ist (moneyman); sonst ist sie schon "exodus"
+    let sale = net.moneyman.is_some().then(|| crate::base58::decode_check(net.sale_address(height))).flatten();
     for o in &tx.outputs {
         let Some(k) = kind(&o.script_pubkey) else { continue };
         if !net.output_allowed(&k, height) {
             continue;
         }
         match k {
-            Kind::P2pkh(_) if net.is_exodus_p2pkh(&k) => exodus = true,
+            Kind::P2pkh(h) => {
+                exodus |= net.is_exodus_p2pkh(&k);
+                money |= sale.as_ref().is_some_and(|v| v[0] == net.p2pkh && v[1..] == h[..]);
+            }
             Kind::Multisig => multisig = true,
             Kind::NullData => {
                 if let Some(p) = script_pushes(&o.script_pubkey, false) {
@@ -222,7 +227,7 @@ pub fn class(net: &OmniNet, tx: &Tx, height: u32) -> Option<Class> {
         Some(Class::C)
     } else if exodus && multisig {
         Some(Class::B)
-    } else if exodus {
+    } else if exodus || money {
         Some(Class::A)
     } else {
         None

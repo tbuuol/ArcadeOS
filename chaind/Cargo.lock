@@ -142,6 +142,7 @@ version = "0.1.0"
 dependencies = [
  "arcade-chain",
  "chaind-core",
+ "chaind-ltc",
  "heed",
  "serde_json",
  "sha2 0.10.9",

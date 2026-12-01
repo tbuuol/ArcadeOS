@@ -8,6 +8,10 @@ pub mod base58;
 pub mod decode;
 pub mod params;
 pub mod payload;
+pub mod state;
+pub mod store;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod scenarios;

@@ -35,18 +35,40 @@ pub struct OmniNet {
     pub nulldata_block: u32,
     /// ein Testnetz
     pub test: bool,
+    /// Omni Core: ab diesem Block geht der Exodus-Kauf an diese Adresse statt an Exodus (moneyman, Regtest/Testnet)
+    pub moneyman: Option<(&'static str, u32)>,
+    /// Der Exodus-Verkauf (TXExodusFundraiser): BTC an die Kauf-Adresse ergibt OMNI + TOMNI
+    pub sale: Option<ExodusSale>,
+    /// Dev-OMNI am Ende jedes Blocks an Exodus (calculate_and_update_devmsc)
+    pub dev_omni: bool,
 }
+
+/// Der Exodus-Verkauf (Omni Core rules.cpp: exodusReward, exodusBonusPerWeek, exodusDeadline, LAST_EXODUS_BLOCK)
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExodusSale {
+    pub last: u32,
+    pub reward: i64,
+    pub bonus_per_week: f64,
+    pub deadline: u32,
+}
+
+impl Eq for ExodusSale {}
 
 /// OmniLite auf Litecoin-Mainnet
 pub const OMNILITE_LTC: OmniNet = OmniNet {
     name: "omnilite", chain: "ltc", rules: Rules::OmniLite, start: 2_010_500, exodus: "LTceXoduS2cetpWJSe47M25i5oKjEccN1h",
     p2pkh: 48, p2sh: 50, p2sh_payload: 5, scripthash_block: 2_010_500, nulldata_block: 2_010_500, test: false,
+    // OmniLite: Verkauf und Dev-OMNI werden in Etappe 4 (Diff gegen omnilite-standalone) geprueft
+    moneyman: None, sale: None, dev_omni: false,
 };
 
 /// Omni Core auf Bitcoin-Mainnet (laeuft erst mit einer eigenen BTC-Mainnet-Kette)
 pub const OMNI_BTC: OmniNet = OmniNet {
     name: "omni", chain: "btc", rules: Rules::OmniCore, start: 249_498, exodus: "1EXoDusjGwvnjZUyKkxZ4UHEf77z6A5S4P",
     p2pkh: 0, p2sh: 5, p2sh_payload: 5, scripthash_block: 322_000, nulldata_block: 395_000, test: false,
+    moneyman: None,
+    sale: Some(ExodusSale { last: 255_365, reward: 100, bonus_per_week: 0.10, deadline: 1_377_993_600 }),
+    dev_omni: true,
 };
 
 /// Unser eigenes, offenes Omni auf Bitcoin testnet4 (Nutzer 2026-12-02, gilt fuer immer): ab Block 164.000, Exodus
@@ -54,9 +76,21 @@ pub const OMNI_BTC: OmniNet = OmniNet {
 pub const OMNI_BTCTEST4: OmniNet = OmniNet {
     name: "omni-testnet4", chain: "btctest", rules: Rules::OmniCore, start: 164_000, exodus: "msAELzWWnMGAAJ5PKuoYwTjyBZt4rmD7pT",
     p2pkh: 111, p2sh: 196, p2sh_payload: 196, scripthash_block: 0, nulldata_block: 0, test: true,
+    // TOMNI aus Test-BTC und der Schluessel zu msAELz...: erst bei testnet4 live (Plan, Schritt 3) entschieden
+    moneyman: None, sale: None, dev_omni: false,
 };
 
-pub const ALL: &[OmniNet] = &[OMNILITE_LTC, OMNI_BTC, OMNI_BTCTEST4];
+/// Omni Core regtest (rules.cpp CRegTestConsensusParams, omnicore.cpp): der Pruefstand von Etappe 3, Schritt 1+2.
+/// Werte wie Omni Core, damit ein echtes Omni Core auf Regtest daneben verglichen werden kann.
+pub const OMNI_BTCREGTEST: OmniNet = OmniNet {
+    name: "omni-regtest", chain: "btcregtest", rules: Rules::OmniCore, start: 101, exodus: "mpexoDuSkGGqvqrkrjiFng38QPkJQVFyqv",
+    p2pkh: 111, p2sh: 196, p2sh_payload: 196, scripthash_block: 0, nulldata_block: 0, test: true,
+    moneyman: Some(("moneyqMan7uh8FqdCA2BV5yZ8qVrc9ikLP", 101)),
+    sale: Some(ExodusSale { last: i32::MAX as u32, reward: 100, bonus_per_week: 0.0, deadline: 1_377_993_600 }),
+    dev_omni: true,
+};
+
+pub const ALL: &[OmniNet] = &[OMNILITE_LTC, OMNI_BTC, OMNI_BTCTEST4, OMNI_BTCREGTEST];
 
 /// Das Omni-Netz einer Kette (nach ihrem Schluessel in arcade-chain), falls es eins gibt
 pub fn for_chain(chain_key: &str) -> Option<&'static OmniNet> {
@@ -64,6 +98,14 @@ pub fn for_chain(chain_key: &str) -> Option<&'static OmniNet> {
 }
 
 impl OmniNet {
+    /// Die Adresse, an die BTC einen Exodus-Kauf macht (ExodusCrowdsaleAddress)
+    pub fn sale_address(&self, height: u32) -> &'static str {
+        match self.moneyman {
+            Some((m, from)) if height >= from => m,
+            _ => self.exodus,
+        }
+    }
+
     /// (Version, hash160) der Exodus-Adresse
     pub fn exodus_hash(&self) -> (u8, [u8; 20]) {
         let v = crate::base58::decode_check(self.exodus).expect("exodus address");

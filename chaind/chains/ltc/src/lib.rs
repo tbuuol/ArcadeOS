@@ -7,6 +7,7 @@
 //! disk, and it indexes only from stage Live on.
 
 mod index;
+pub use index::Index;
 mod owner;
 
 use arcade_chain::params::{ChainParams, BITCOIN_TEST4, LITECOIN_MAIN, LITECOIN_TEST};
