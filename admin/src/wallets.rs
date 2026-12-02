@@ -508,7 +508,19 @@ pub fn list(app: &App, account: &str, addrs: &Value) -> Value {
             }
             Src::Own(port) => match own_stage(port) {
                 Err(e) => items.extend(ns.iter().map(|(t, a, _)| json!({"type": t, "address": a, "ready": false, "error": e}))),
-                Ok(Err((h, tip))) => items.extend(ns.iter().map(|(t, a, _)| json!({"type": t, "address": a, "ready": false, "height": h, "tip": tip}))),
+                // Index zieht nach (User 2026-12-02): den Kontostand bis zur indizierten Hoehe trotzdem zeigen; "ready"
+                // bleibt false (Senden erst, wenn synchron). Liefert der Knoten keine Muenzen: nur der Fortschritt.
+                Ok(Err((h, tip))) => {
+                    for (t, a, _) in &ns {
+                        match own_coins(port, a) {
+                            Ok(cs) => {
+                                let sum = |conf: bool| cs.iter().filter(|x| (x["confirmations"].as_u64().unwrap_or(0) > 0) == conf).map(|x| x["sats"].as_u64().unwrap_or(0)).sum::<u64>();
+                                items.push(json!({"type": t, "address": a, "ready": false, "height": h, "tip": tip, "confirmed": sum(true), "unconfirmed": sum(false), "coins": cs.len()}));
+                            }
+                            Err(_) => items.push(json!({"type": t, "address": a, "ready": false, "height": h, "tip": tip})),
+                        }
+                    }
+                }
                 Ok(Ok(())) => {
                     for (t, a, _) in &ns {
                         match own_coins(port, a) {

@@ -483,7 +483,7 @@ function drawChainSelect() {
   if (!sel) return;
   const list = wallets?.wallets?.length ? wallets.wallets : [{ chain: 'test', name: 'Pepecoin Testnet', unit: 'tPEP', ready: true, total: me.confirmed }];
   const label = (w) => {
-    const bal = w.needs_unlock ? 'entsperren' : w.total != null && (w.ready || w.total) ? `${pep(w.total)} ${w.unit}` : w.source === 'borrowed' ? 'wird gelesen …' : '…';
+    const bal = w.needs_unlock ? 'entsperren' : w.total != null && (w.ready || w.total || (w.addresses || []).some((x) => x.confirmed != null)) ? `${pep(w.total)} ${w.unit}` : w.source === 'borrowed' ? 'wird gelesen …' : '…';
     return `${w.name} – ${bal}${w.source === 'borrowed' ? ' · geliehen' : w.chain !== 'test' ? ' · eigener Knoten' : ''}`;
   };
   sel.innerHTML = list.map((w) => `<option value="${esc(w.chain)}" ${w.chain === curChain ? 'selected' : ''}>${esc(label(w))}</option>`).join('');
@@ -531,14 +531,18 @@ function drawKonto() {
   } else if (w.source === 'borrowed') {
     body = `<p class="msg wait">${esc(a.status || 'wird gelesen …')}</p>`;
   } else {
+    // Index zieht nach (User 2026-12-02): der Kontostand bleibt immer stehen, die Info darunter
     const pct = a.tip ? Math.min(100, Math.floor((100 * (a.height || 0)) / a.tip)) : 0;
-    body = `<p class="muted">Index baut auf … ${pct}%</p><progress max="100" value="${pct}"></progress><p class="muted small">Block ${esc((a.height || 0).toLocaleString('de-DE'))} von ${esc((a.tip || 0).toLocaleString('de-DE'))}</p>`;
+    const at = esc((a.height || 0).toLocaleString('de-DE'));
+    const bal = a.confirmed != null ? `<p class="big">${pep(a.confirmed)} <span class="unit">${esc(w.unit)}</span></p>
+      <p class="muted">verfügbar auf dieser Adresse${a.unconfirmed ? ` · +${pep(a.unconfirmed)} unterwegs` : ''}</p>` : '';
+    body = `${bal}<p class="muted small">Index zieht nach … ${pct}% · Block ${at} von ${esc((a.tip || 0).toLocaleString('de-DE'))}</p><progress max="100" value="${pct}"></progress>${a.confirmed != null ? `<p class="muted small">Stand bis Block ${at}, kann sich noch ändern. Senden geht wieder, sobald der Index synchron ist.</p>` : ''}`;
   }
   const multi = (w.addresses || []).length > 1;
   const total = multi && w.total != null ? `<div class="kv total"><b>Total</b><span>${pep(w.total)} ${esc(w.unit)}${w.total_unconfirmed ? ` · +${pep(w.total_unconfirmed)}` : ''} <span class="muted small">(alle Adresstypen)</span></span></div>` : '';
   el.innerHTML = `<p class="cname">${esc(w.name)} ${src} ${real}</p>${body}${total}${w.source === 'borrowed' && a?.ready ? '<p class="muted small">Geliehen: der Teiler nennt die Münzen, jede wird hier in ihrem Block geprüft; ob sie noch unverbraucht ist, sagt der Teiler.</p>' : ''}`;
   if ($('#unl')) $('#unl').onclick = async () => { busyNow = true; const ok = await unlock($('#acctbox'), 'Passwort, um deine Adressen auf allen Ketten abzuleiten:'); busyNow = false; if (ok) { await loadWallets(); walletArea(); } };
-  stats([['Verfügbar', a?.ready ? pep(a.confirmed) : '–', w.unit], ['Total', w.total != null ? pep(w.total) : '–', w.unit], ['Herkunft', w.source === 'borrowed' ? 'geliehen' : 'eigener Knoten', ''], ['Netz', TESTNETS.has(w.chain) ? 'Testnet' : 'Mainnet', '']]);
+  stats([['Verfügbar', a?.confirmed != null ? pep(a.confirmed) : '–', w.unit], ['Total', w.total != null ? pep(w.total) : '–', w.unit], ['Herkunft', w.source === 'borrowed' ? 'geliehen' : 'eigener Knoten', ''], ['Netz', TESTNETS.has(w.chain) ? 'Testnet' : 'Mainnet', '']]);
 }
 
 // Empfangen: die gewaehlte Adresse + QR
@@ -632,7 +636,7 @@ async function loadWallets() {
   drawTypes();
   if (!isAccount()) {
     const before = $('#kbody')?.dataset.sig, w = cw(), a = curAddr();
-    const sig = JSON.stringify([w?.total, w?.needs_unlock, a?.ready, a?.confirmed, a?.status, a?.address, a?.error]);
+    const sig = JSON.stringify([w?.total, w?.needs_unlock, a?.ready, a?.confirmed, a?.status, a?.address, a?.error, a?.tip ? Math.floor((100 * (a.height || 0)) / a.tip) : 0]);
     if (before !== sig) {
       drawKonto(); drawRecv();
       if ($('#kbody')) $('#kbody').dataset.sig = sig;
@@ -688,7 +692,7 @@ function sendFormChain() {
     <label for="cfee">Gebühr (sat/vByte)</label><div class="inrow"><input id="cfee" inputmode="decimal" value=""><button type="button" class="link hidden" id="cfeeuse">Vorschlag übernehmen</button></div>
     <p class="muted small" id="cfeehint">Lade Gebührenstand …</p>
     <div class="row"><button type="button" id="csend" ${can ? '' : 'disabled'}>Weiter</button></div>
-    ${can ? '' : '<p class="muted small">Senden geht, sobald auf dieser Adresse Guthaben steht.</p>'}`;
+    ${can ? '' : `<p class="muted small">${a && !a.ready && a.confirmed ? 'Senden geht, sobald der Index synchron ist.' : 'Senden geht, sobald auf dieser Adresse Guthaben steht.'}</p>`}`;
   let min = 1;
   api(`/api/feehint?chain=${encodeURIComponent(curChain)}`).then((h) => {
     if (!$('#cfee')) return;
