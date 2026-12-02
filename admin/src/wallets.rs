@@ -225,6 +225,10 @@ fn share_rpc(port: &str, method: &str, params: Value) -> Result<Value, String> {
     Ok(v["result"].clone())
 }
 
+/// Senden auch, wenn der eigene Index hoechstens so viele Bloecke zurueckliegt (User 2026-12-02: "mit 6 Bloecken und
+/// Hinweis"); eine inzwischen ausgegebene Muenze lehnt das Netz ab, verloren geht nichts.
+const SEND_LAG: u64 = 6;
+
 /// Stand eines eigenen Knotens: Ok(()) wenn synchron, sonst Err((indexed, tip))
 fn own_stage(port: &str) -> Result<Result<(), (u64, u64)>, String> {
     let st = share_rpc(port, "getchainstage", json!([]))?;
@@ -515,7 +519,8 @@ pub fn list(app: &App, account: &str, addrs: &Value) -> Value {
                         match own_coins(port, a) {
                             Ok(cs) => {
                                 let sum = |conf: bool| cs.iter().filter(|x| (x["confirmations"].as_u64().unwrap_or(0) > 0) == conf).map(|x| x["sats"].as_u64().unwrap_or(0)).sum::<u64>();
-                                items.push(json!({"type": t, "address": a, "ready": false, "height": h, "tip": tip, "confirmed": sum(true), "unconfirmed": sum(false), "coins": cs.len()}));
+                                items.push(json!({"type": t, "address": a, "ready": false, "height": h, "tip": tip, "confirmed": sum(true), "unconfirmed": sum(false), "coins": cs.len(),
+                                    "sendable": tip.saturating_sub(h) <= SEND_LAG}));
                             }
                             Err(_) => items.push(json!({"type": t, "address": a, "ready": false, "height": h, "tip": tip})),
                         }
@@ -653,6 +658,7 @@ pub fn coins_on(app: &App, net: &str, address: &str) -> Result<Vec<Value>, Strin
             "confirmations": c["confirmations"], "height": Value::Null, "coinbase": false})).collect()),
         Src::Own(port) => match own_stage(port)? {
             Ok(()) => own_coins(port, address),
+            Err((h, tip)) if tip.saturating_sub(h) <= SEND_LAG => own_coins(port, address),
             Err(_) => Err("Der Index dieser Kette baut noch auf.".into()),
         },
         Src::Borrowed => {

@@ -536,7 +536,7 @@ function drawKonto() {
     const at = esc((a.height || 0).toLocaleString('de-DE'));
     const bal = a.confirmed != null ? `<p class="big">${pep(a.confirmed)} <span class="unit">${esc(w.unit)}</span></p>
       <p class="muted">verfügbar auf dieser Adresse${a.unconfirmed ? ` · +${pep(a.unconfirmed)} unterwegs` : ''}</p>` : '';
-    body = `${bal}<p class="muted small">Index zieht nach … ${pct}% · Block ${at} von ${esc((a.tip || 0).toLocaleString('de-DE'))}</p><progress max="100" value="${pct}"></progress>${a.confirmed != null ? `<p class="muted small">Stand bis Block ${at}, kann sich noch ändern. Senden geht wieder, sobald der Index synchron ist.</p>` : ''}`;
+    body = `${bal}<p class="muted small">Index zieht nach … ${pct}% · Block ${at} von ${esc((a.tip || 0).toLocaleString('de-DE'))}</p><progress max="100" value="${pct}"></progress>${a.confirmed != null ? `<p class="muted small">Stand bis Block ${at}, kann sich noch ändern.${a.sendable ? ' Münzen der letzten Blöcke fehlen evtl.; ist eine schon ausgegeben, lehnt das Netz ab, verloren geht nichts.' : ' Senden geht wieder, sobald der Index höchstens 6 Blöcke zurückliegt.'}</p>` : ''}`;
   }
   const multi = (w.addresses || []).length > 1;
   const total = multi && w.total != null ? `<div class="kv total"><b>Total</b><span>${pep(w.total)} ${esc(w.unit)}${w.total_unconfirmed ? ` · +${pep(w.total_unconfirmed)}` : ''} <span class="muted small">(alle Adresstypen)</span></span></div>` : '';
@@ -636,12 +636,12 @@ async function loadWallets() {
   drawTypes();
   if (!isAccount()) {
     const before = $('#kbody')?.dataset.sig, w = cw(), a = curAddr();
-    const sig = JSON.stringify([w?.total, w?.needs_unlock, a?.ready, a?.confirmed, a?.status, a?.address, a?.error, a?.tip ? Math.floor((100 * (a.height || 0)) / a.tip) : 0]);
+    const sig = JSON.stringify([w?.total, w?.needs_unlock, a?.ready, a?.confirmed, a?.status, a?.address, a?.error, a?.sendable, a?.tip ? Math.floor((100 * (a.height || 0)) / a.tip) : 0]);
     if (before !== sig) {
       drawKonto(); drawRecv();
       if ($('#kbody')) $('#kbody').dataset.sig = sig;
       if (!$('#cto')?.value && !$('#cam')?.value) sendFormChain();
-      if (a?.ready) loadCoins();
+      if (a?.ready || a?.sendable) loadCoins();
     }
   }
   const pending = (wallets.wallets || []).some((c) => (c.addresses || []).some((a) => (!a.ready && !a.error) || a.busy));
@@ -654,7 +654,7 @@ async function loadCoins() {
   if (!el) return;
   const w = cw(), a = curAddr();
   if (!a) { el.innerHTML = `<p class="muted">${w?.needs_unlock ? 'Erst entsperren (links im Konto).' : 'Lade …'}</p>`; return; }
-  if (!a.ready) { el.innerHTML = `<p class="muted">${esc(a.status || a.error || 'Lade …')}</p>`; return; }
+  if (!a.ready && !a.sendable) { el.innerHTML = `<p class="muted">${esc(a.status || a.error || 'Lade …')}</p>`; return; }
   let r;
   try { r = await api(`/api/coins?chain=${encodeURIComponent(curChain)}&addr=${encodeURIComponent(a.address)}`); } catch (e) { el.innerHTML = `<p class="msg wait">${esc(e.message)}</p>`; return; }
   if (!el.isConnected) return;
@@ -684,15 +684,15 @@ function txLink(chain, txid) {
 function sendFormChain() {
   const el = $('#sendform'), w = cw(), a = curAddr();
   const unit = curUnit(), name = w?.name || cp()?.name || curChain, mainnet = !TESTNETS.has(curChain);
-  const can = a?.ready && a.confirmed > 0;
+  const can = (a?.ready || a?.sendable) && a.confirmed > 0;
   let all = false;
   el.innerHTML = `<p class="muted">${esc(unit)} von deiner ${esc(W.TYPE_NAMES[curType()])}-Adresse an eine ${esc(name)}-Adresse.${mainnet ? ' <span class="tag warnt">echtes Geld</span>' : ''}</p>
     <label for="cto">An (${esc(name)}-Adresse)</label><input id="cto" autocapitalize="none" spellcheck="false" placeholder="Adresse">
     <label for="cam">Betrag (${esc(unit)})</label><div class="inrow"><input id="cam" inputmode="decimal" placeholder="z. B. 0.5"><button type="button" class="alt sm" id="call" ${can ? '' : 'disabled'}>Alles</button></div>
     <label for="cfee">Gebühr (sat/vByte)</label><div class="inrow"><input id="cfee" inputmode="decimal" value=""><button type="button" class="link hidden" id="cfeeuse">Vorschlag übernehmen</button></div>
-    <p class="muted small" id="cfeehint">Lade Gebührenstand …</p>
+    <p class="muted small feebox" id="cfeehint">Lade Gebührenstand …</p>
     <div class="row"><button type="button" id="csend" ${can ? '' : 'disabled'}>Weiter</button></div>
-    ${can ? '' : `<p class="muted small">${a && !a.ready && a.confirmed ? 'Senden geht, sobald der Index synchron ist.' : 'Senden geht, sobald auf dieser Adresse Guthaben steht.'}</p>`}`;
+    ${can ? '' : `<p class="muted small">${a && !a.ready && a.confirmed ? 'Senden geht wieder, sobald der Index höchstens 6 Blöcke zurückliegt.' : 'Senden geht, sobald auf dieser Adresse Guthaben steht.'}</p>`}`;
   let min = 1;
   api(`/api/feehint?chain=${encodeURIComponent(curChain)}`).then((h) => {
     if (!$('#cfee')) return;

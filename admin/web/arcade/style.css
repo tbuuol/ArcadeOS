@@ -294,7 +294,9 @@ a.btnlink { color:var(--pri); font-size:.9rem; }
 .big { font:var(--head-weight) 2.2rem var(--head); margin:6px 0 0; letter-spacing:.04em; text-shadow:0 0 14px rgba(var(--pri-rgb), .55); }
 .unit { font-size:1rem; color:var(--muted); font-weight:500; }
 .hidden { display:none !important; }
-.small { font-size:.9rem; } .mono { font-family:var(--mono); } .brk { word-break:break-all; }
+.small { font-size:.9rem; }
+/* Gebuehren-Hinweis: feste Hoehe (3 Zeilen), damit das Formular bei jedem Block nicht springt (User 2026-12-02) */
+.feebox { height:4.2em; overflow:hidden; margin-bottom:.4em; } .mono { font-family:var(--mono); } .brk { word-break:break-all; }
 /* A1: Bestaetigungs-Karte und Passwort-Abfrage im selben Stil (statt Browser-Fenster) */
 .ask { position:relative; border:1px solid var(--edge); border-left:3px solid var(--acc); padding:12px 14px; margin:0 0 14px;
   background:linear-gradient(160deg, rgba(var(--acc-rgb), .1), rgba(var(--pri-rgb), .06)); box-shadow:0 0 18px rgba(var(--acc-rgb), .18);
