@@ -20,6 +20,17 @@ use k256::ecdsa::{Signature, VerifyingKey};
 pub const V2_TIME: u32 = 1_635_954_625;
 pub const V3_TIME: u32 = 1_635_954_626;
 pub const LAST_POW_BLOCK: u32 = 1_000_000;
+/// Kotia 1.1.0 (powpos2027): Scrypt proof of work is back above LAST_POW_BLOCK once the median time past of the
+/// parent reaches this (nScryptReactivationTime, 2027-01-01 00:01:00 UTC); proof of work and stake then mix again.
+pub const SCRYPT_REACTIVATION_TIME: u32 = 1_798_761_660;
+/// From the reactivation a proof-of-work block carries this version bit and a staked one does not
+/// (SCRYPT_POW_VERSION_BIT, bad-proof-type).
+pub const SCRYPT_POW_VERSION_BIT: i32 = 1 << 27;
+
+/// IsScryptReactivationEnabled for the block at `height` whose parent has median time past `prev_mtp`.
+pub fn scrypt_reactivated(height: u32, prev_mtp: u32) -> bool {
+    height > LAST_POW_BLOCK && prev_mtp >= SCRYPT_REACTIVATION_TIME
+}
 /// FutureDrift: a coinbase may be at most 15 s younger than its block
 const FUTURE_DRIFT: u32 = 15;
 /// a staked coin must be this deep
@@ -96,10 +107,18 @@ impl PosState {
     }
 
     /// Kotia's rules for block `b` at `height` on top of this state (before its coins move; `kernel` for a staked
-    /// block). Does not change the state.
-    pub fn check(&self, p: &ChainParams, b: &Block, height: u32, kernel: Option<Kernel>) -> Result<(), String> {
+    /// block; `reactivated`: [`scrypt_reactivated`] for this block). Does not change the state.
+    pub fn check(&self, p: &ChainParams, b: &Block, height: u32, kernel: Option<Kernel>, reactivated: bool) -> Result<(), String> {
         let is_pos = b.is_proof_of_stake();
         let time = b.header.time;
+        // which kinds may come (ContextualCheckBlock: bad-pow-height, bad-proof-type)
+        if !is_pos && height > LAST_POW_BLOCK && !reactivated {
+            return Err(format!("proof-of-work block at height {height} (bad-pow-height)"));
+        }
+        let marked_pow = b.header.version & SCRYPT_POW_VERSION_BIT != 0;
+        if reactivated && marked_pow == is_pos {
+            return Err(format!("version {:08x} does not match the {} block (bad-proof-type)", b.header.version, if is_pos { "staked" } else { "proof-of-work" }));
+        }
         // time stamps (CheckBlock)
         if let Some(cbt) = b.txs[0].time {
             if time > cbt.saturating_add(FUTURE_DRIFT) {
@@ -124,15 +143,24 @@ impl PosState {
             if b.txs.iter().skip(2).any(|t| t.is_coinstake()) {
                 return Err("more than one coinstake (bad-cs-multiple)".into());
             }
-        } else if height > LAST_POW_BLOCK {
-            return Err(format!("proof-of-work block at height {height} (bad-pow-height)"));
         }
-        if height > LAST_POW_BLOCK && time & STAKE_TIMESTAMP_MASK != 0 && time >= V2_TIME {
+        // the header's time on a block its header calls staked (ContextualCheckBlockHeader: above the last PoW height,
+        // and once reactivated only without the PoW bit)
+        let header_pos = height > LAST_POW_BLOCK && (!reactivated || !marked_pow);
+        if header_pos && time & STAKE_TIMESTAMP_MASK != 0 && time >= V2_TIME {
             return Err("incorrect pos block timestamp (bad-pos-time)".into());
         }
         // the work: proof of work meets its target; the signature: none on a PoW block, the staker's on a PoS block
         if !is_pos {
-            arcade_chain::params::check_block_work(p, b, height).map_err(|e| e.to_string())?;
+            if height > LAST_POW_BLOCK {
+                // the params know no algorithm above the last PoW height: Scrypt, as before it (CheckProofOfWork)
+                let ph = arcade_chain::pow::try_pow_hash(arcade_chain::pow::PowAlgo::Scrypt, &b.header.encode()).ok_or("no Scrypt hash (high-hash)")?;
+                if !arcade_chain::pow::meets_target(&ph, b.header.bits) {
+                    return Err("proof of work failed (high-hash)".into());
+                }
+            } else {
+                arcade_chain::params::check_block_work(p, b, height).map_err(|e| e.to_string())?;
+            }
             if b.sig.as_ref().is_some_and(|s| !s.is_empty()) {
                 return Err("proof-of-work block with a block signature (bad-block-signature)".into());
             }
@@ -200,5 +228,97 @@ mod tests {
         assert_eq!(s.pow, [Some(Seen { bits: 6, time: 60 }), Some(Seen { bits: 3, time: 30 })]);
         assert_eq!(s.pos, [Some(Seen { bits: 5, time: 50 }), Some(Seen { bits: 4, time: 40 })]);
         assert_eq!(PosState::load(0, at).unwrap(), PosState::genesis());
+    }
+
+    use arcade_chain::hash::{merkle_root, sha256d};
+    use arcade_chain::params::KOTIA_MAIN;
+    use arcade_chain::Header;
+
+    const H: u32 = LAST_POW_BLOCK + 551_000;
+    /// a time after the reactivation, on the stake mask
+    const T: u32 = SCRYPT_REACTIVATION_TIME + 3_600 - (SCRYPT_REACTIVATION_TIME + 3_600) % 16;
+
+    /// A proof-of-work block (coinbase only, no signature); with `easy` its nonce is searched until Scrypt meets
+    /// `bits`.
+    fn pow_block(version: i32, time: u32, bits: u32, easy: bool) -> Block {
+        let cb = crate::stake::coinbase(H, time);
+        let mut header = Header { version, prev: Hash256([7; 32]), merkle_root: merkle_root(&[sha256d(&cb)]), time, bits, nonce: 0 };
+        while easy && !arcade_chain::pow::meets_target(&arcade_chain::pow::try_pow_hash(arcade_chain::pow::PowAlgo::Scrypt, &header.encode()).unwrap(), bits) {
+            header.nonce += 1;
+        }
+        let mut raw = header.encode().to_vec();
+        raw.push(1);
+        raw.extend_from_slice(&cb);
+        raw.push(0);
+        Block::parse_with(&raw, &KOTIA_MAIN.format).unwrap()
+    }
+
+    /// A signed staked block on a made-up coin.
+    fn pos_block(version: i32) -> Block {
+        let sk = k256::ecdsa::SigningKey::from_slice(&[0x11; 32]).unwrap();
+        let pk = sk.verifying_key().to_encoded_point(true).as_bytes().to_vec();
+        let script = crate::wallet::p2pk(&pk);
+        let bits = PosState::genesis().expected_bits(true);
+        let b = crate::stake::build(&KOTIA_MAIN, version, Hash256([7; 32]), H, T, bits, &Hash256([9; 32]), 0, 1_000_000_000_000, &script, Some((&sk, &pk))).unwrap();
+        Block::parse_with(&b.raw, &KOTIA_MAIN.format).unwrap()
+    }
+
+    fn why(r: Result<(), String>) -> String {
+        r.unwrap_err()
+    }
+
+    #[test]
+    fn scrypt_comes_back_by_the_parents_median_time_above_the_last_pow_height() {
+        assert!(!scrypt_reactivated(LAST_POW_BLOCK, SCRYPT_REACTIVATION_TIME + 1_000));
+        assert!(!scrypt_reactivated(LAST_POW_BLOCK + 1, SCRYPT_REACTIVATION_TIME - 1));
+        assert!(scrypt_reactivated(LAST_POW_BLOCK + 1, SCRYPT_REACTIVATION_TIME));
+        assert!(scrypt_reactivated(H, SCRYPT_REACTIVATION_TIME + 1));
+    }
+
+    #[test]
+    fn proof_of_work_above_the_last_pow_height_only_after_the_reactivation() {
+        let s = PosState::genesis();
+        let b = pow_block(0x2800_0000, T, 0x1e0f_ffff, false);
+        assert!(why(s.check(&KOTIA_MAIN, &b, H, None, false)).contains("bad-pow-height"));
+        // reactivated: on to the work, which nonce 0 does not meet at the limit
+        assert!(why(s.check(&KOTIA_MAIN, &b, H, None, true)).contains("high-hash"));
+    }
+
+    #[test]
+    fn after_the_reactivation_bit_27_marks_proof_of_work_and_never_a_stake() {
+        let s = PosState::genesis();
+        let b = pow_block(0x2000_0000, T, 0x1e0f_ffff, false);
+        assert!(why(s.check(&KOTIA_MAIN, &b, H, None, true)).contains("bad-proof-type"));
+        let p = pos_block(0x2800_0000);
+        assert!(why(s.check(&KOTIA_MAIN, &p, H, None, true)).contains("bad-proof-type"));
+        // without the bit the stake passes type, times and signature and only lacks its kernel here
+        let p = pos_block(0x2000_0000);
+        assert!(why(s.check(&KOTIA_MAIN, &p, H, None, true)).contains("bad-cs-kernel"));
+        // before the reactivation the bit says nothing (the stake goes as far)
+        let p = pos_block(0x2800_0000);
+        assert!(why(s.check(&KOTIA_MAIN, &p, H, None, false)).contains("bad-cs-kernel"));
+    }
+
+    #[test]
+    fn a_proof_of_work_block_needs_no_stake_mask_but_its_scrypt_and_its_own_difficulty() {
+        let s = PosState::genesis();
+        // easy bits so the nonce is found: time off the mask, Scrypt met, no signature; then the PoW difficulty
+        let b = pow_block(0x2800_0000, T + 3, 0x207f_ffff, true);
+        let e = why(s.check(&KOTIA_MAIN, &b, H, None, true));
+        assert!(e.contains("bad-diffbits") && e.contains("expected 1e0fffff"), "{e}");
+    }
+
+    #[test]
+    fn the_pow_difficulty_goes_on_from_the_last_two_pow_blocks() {
+        let mut s = PosState::genesis();
+        s.pow = [Some(Seen { bits: 0x1d0f_ffff, time: 1_000_120 }), Some(Seen { bits: 0x1d0f_ffff, time: 1_000_000 })];
+        s.pos = [Some(Seen { bits: 0x1c00_ffff, time: 2_000_000 }), Some(Seen { bits: 0x1c00_ffff, time: 1_999_000 })];
+        assert_eq!(s.expected_bits(false), kotia_pos::next_bits(0x1d0f_ffff, 1_000_120, 1_000_000));
+        // a PoW block moves only the PoW slots
+        let b = pow_block(0x2800_0000, T, 0x1d0f_ffff, false);
+        let before = s.pos;
+        assert!(!s.step(&b));
+        assert_eq!(s.pos, before);
+        assert_eq!(s.pow[0], Some(Seen { bits: 0x1d0f_ffff, time: T }));
     }
 }

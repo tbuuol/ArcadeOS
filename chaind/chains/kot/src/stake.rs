@@ -539,7 +539,8 @@ impl Staker {
                 }
                 n_hits += 1;
                 let key = if keyed { self.wallet.as_ref().and_then(|w| w.key_for_script(&c.script)) } else { None };
-                let built = build(p, tiph.version, tipid, height, slot, bits, &txid, vout, c.value, &c.script, key);
+                // a staked block never carries the Scrypt PoW bit, also on top of a proof-of-work block (bad-proof-type)
+                let built = build(p, tiph.version & !crate::kotia::SCRYPT_POW_VERSION_BIT, tipid, height, slot, bits, &txid, vout, c.value, &c.script, key);
                 let checked = match (&built, key) {
                     (Ok(b), Some((_, pk))) => match verify(p, &b.raw, tipid, height, slot, bits, Some(&modifier), &txid, vout, c.value, &c.script, c.time, pk) {
                         Ok(_) => true,

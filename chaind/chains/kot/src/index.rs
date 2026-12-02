@@ -422,7 +422,10 @@ pub fn index_block(idx: &Index, w: &mut RwTxn, view_params: &'static arcade_chai
         } else {
             None
         };
-        state.check(view_params, b, height, kernel)?;
+        // the parent's median time past decides whether Scrypt is back (only asked above the last PoW height)
+        let reactivated = height > crate::kotia::LAST_POW_BLOCK
+            && crate::kotia::scrypt_reactivated(height, mtp(height - 1).ok_or_else(|| format!("no median time past at {}", height - 1))?);
+        state.check(view_params, b, height, kernel, reactivated)?;
     }
     let spent: Vec<Vec<Spent>> = coins
         .iter()
