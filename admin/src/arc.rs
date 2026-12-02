@@ -324,7 +324,13 @@ pub fn block0_hex() -> String {
 
 /// Die Kennung des Blocks an `height` auf dem gefolgten Zweig
 pub fn id_at(height: u64) -> Option<Hash256> {
-    let g = st().lock().unwrap();
+    let mut g = st().lock().unwrap();
+    // Nach einem Neustart ist der Zweig erst mit der ersten Runde des Folgers geladen; bis dahin lehnte check_block jeden
+    // Block ab und die Wallet zaehlte die Muenzen nicht (User 2026-12-02): den gespeicherten Zweig hier laden
+    if g.light.is_none() {
+        let dir = g.dir.clone();
+        g.light = Some(load(&dir));
+    }
     if let Some(e) = g.light.as_ref().and_then(|l| l.at(height)) {
         return Some(e.id);
     }
@@ -460,6 +466,20 @@ mod tests {
         fn id_at(&self, _: u64) -> Result<Hash256, String> {
             Err("none".into())
         }
+    }
+
+    #[test]
+    fn after_a_restart_the_stored_branch_answers_before_the_first_follow_round() {
+        // nur dieser Test beruehrt den Zustand st(): sein Verzeichnis kommt aus ADMIN_STATE
+        let dir = std::env::temp_dir().join(format!("arc-restart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::env::set_var("ADMIN_STATE", &dir);
+        // nichts geladen, kein Folger gelaufen (wie nach einem Neustart): Block 0 ist trotzdem bekannt
+        assert!(st().lock().unwrap().light.is_none());
+        let zero = id_at(0);
+        assert_eq!(zero, Some(Headers::new(def().net, &def().genesis, Clock).tip().id));
+        assert!(st().lock().unwrap().light.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

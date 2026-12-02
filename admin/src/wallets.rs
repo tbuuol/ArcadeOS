@@ -364,6 +364,8 @@ fn scan(net: &str, addrs: &[(String, Vec<u8>)]) -> Vec<Entry> {
             by_h.entry(c.3).or_default().push(c);
         }
         let mut good: Vec<&(String, u32, u64, u64)> = Vec::new();
+        // Muenzen, deren Block der Teiler nicht (geprueft) lieferte: der Stand gilt, aber in RETRY nochmal (User 2026-12-02)
+        let mut failed = 0usize;
         for (h, cs) in by_h {
             let known = { let g = checked().lock().unwrap(); cs.iter().all(|c| g.contains(&(net.to_string(), c.0.clone(), c.1))) };
             if known {
@@ -373,9 +375,9 @@ fn scan(net: &str, addrs: &[(String, Vec<u8>)]) -> Vec<Entry> {
             let hash = match crate::borrow::call(net, &[("getblockhash".into(), json!([h]))]) {
                 Ok((_, a)) => match a.first().map(answer) {
                     Some(Ok(r)) => r.as_str().unwrap_or("").to_string(),
-                    _ => { e.unchecked += cs.len(); continue; }
+                    _ => { e.unchecked += cs.len(); failed += cs.len(); continue; }
                 },
-                Err(_) => { e.unchecked += cs.len(); continue; }
+                Err(_) => { e.unchecked += cs.len(); failed += cs.len(); continue; }
             };
             let raw = match crate::borrow::call(net, &[("getblock".into(), json!([hash, 0]))]) {
                 Ok((_, a)) => match a.first().map(answer) {
@@ -387,7 +389,7 @@ fn scan(net: &str, addrs: &[(String, Vec<u8>)]) -> Vec<Entry> {
             // ARCADE: der Block ist schon auf dem gefolgten Zweig geprueft (borrow.rs -> arc::check_block), hier nur in der
             // Form der anderen Ketten gelesen
             let block = |r: Vec<u8>| if net == crate::arc::NET { crate::arc::stored(&r).ok() } else { Block::parse_with(&r, &p.format).ok() };
-            let Some(b) = raw.and_then(block) else { e.unchecked += cs.len(); continue };
+            let Some(b) = raw.and_then(block) else { e.unchecked += cs.len(); failed += cs.len(); continue };
             for c in cs {
                 let ok = Hash256::from_hex(&c.0).ok().and_then(|t| b.txs.iter().find(|x| x.txid == t))
                     .and_then(|t| t.outputs.get(c.1 as usize))
@@ -411,7 +413,7 @@ fn scan(net: &str, addrs: &[(String, Vec<u8>)]) -> Vec<Entry> {
                                 e.list.push((*c).clone());
                             }
                             Ok(_) => {}
-                            Err(_) => e.unchecked += 1,
+                            Err(_) => { e.unchecked += 1; failed += 1; }
                         }
                     }
                 }
@@ -424,6 +426,9 @@ fn scan(net: &str, addrs: &[(String, Vec<u8>)]) -> Vec<Entry> {
         }
         e.ok = true;
         e.status = "geprüft".into();
+        if failed > 0 {
+            e.at = e.at.saturating_sub(RESCAN) + RETRY;
+        }
         out.push(e);
     }
     out
