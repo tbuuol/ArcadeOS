@@ -486,6 +486,19 @@ impl Chain {
         self.cv.notify_all();
     }
 
+    /// A block that came for `height` with `id`, which the best chain no longer has there (a reorg while it was asked
+    /// for): the height is asked again with the id it has now, unless the right block already waits in `pending`.
+    fn ask_again_if_stale(&self, height: u32, id: Hash256, pending: &BTreeMap<u32, (Hash256, Vec<u8>)>) {
+        let now = self.store.id_at(height);
+        if height <= self.stored() || now.is_none() || now == Some(id) {
+            return;
+        }
+        if pending.get(&height).is_some_and(|(p, _)| Some(*p) == now) {
+            return;
+        }
+        self.requeue(vec![(height, id)]);
+    }
+
     /// The best chain changed from `from` up: what was scheduled there belonged to the old chain.
     fn reset_from(&self, from: u32) {
         let mut s = self.sched.lock().unwrap();
@@ -562,7 +575,6 @@ impl Chain {
             if fork < self.stored() {
                 self.progress.stored.store(fork, Ordering::SeqCst);
             }
-            self.reset_from(fork + 1);
             for h in fork + 1..=htip {
                 if let Some(id) = st.id_at(h) {
                     st.unindex_id(&id);
@@ -574,6 +586,12 @@ impl Chain {
             height += 1;
             st.put_header(height, id, h)?;
             st.index_id(id, height);
+        }
+        if fork < htip {
+            // only now, with the new headers in place: reset before them, a downloader could take the height again with
+            // the OLD id, get that block, and the writer dropped it -> the height was never asked again (tLTC 5077552
+            // and Kotia 1551450, 2026-12-02)
+            self.reset_from(fork + 1);
         }
         self.progress.htip.store(height, Ordering::SeqCst);
         // the state (and with it the fsync of the files) at most every 10 s while headers stream in, not after every batch:
@@ -879,7 +897,12 @@ impl Chain {
                                 self.mem.give_back(&self.name, old.len() as u64);
                             }
                         }
-                        Ok(()) => self.mem.give_back(&self.name, len), // late or double
+                        Ok(()) => {
+                            // late or double; or a block of the old branch, asked before a reorg: then the height needs
+                            // the block of the best chain, and nobody else asks for it (stuck forever, 2026-12-02)
+                            self.mem.give_back(&self.name, len);
+                            self.ask_again_if_stale(height, id, &pending);
+                        }
                         Err(why) => {
                             self.mem.give_back(&self.name, len);
                             let n = retries.entry(height).or_insert(0);
@@ -1080,6 +1103,34 @@ mod tests {
         c.requeue(asked);
         let t = c.next_task(16, Duration::from_millis(10)).unwrap();
         assert_eq!(t, vec![(3, b[0].0), (4, b[1].0), (5, b[2].0)]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_block_of_the_old_branch_arriving_after_a_reorg_gets_its_height_asked_again() {
+        let d = tmp("stalearrival");
+        let c = chain(&d, Arc::new(InitSlot::new()));
+        c.progress.live.store(true, Ordering::SeqCst); // Live: the schedule follows the headers
+        let a = branch(&c, 0, 3, 1);
+        c.apply_headers(clone_batch(&a)).unwrap();
+        c.progress.stored.store(2, Ordering::SeqCst);
+        // height 3 of branch a is handed out; a branch from 2 with more work wins meanwhile
+        assert_eq!(c.next_task(16, Duration::from_millis(10)).unwrap(), vec![(3, a[2].0)]);
+        let b = branch(&c, 2, 2, 2);
+        assert_eq!(c.apply_headers(b.clone()).unwrap(), 4);
+        // after the reorg the schedule starts at 3 again, with b's ids
+        assert_eq!(c.next_task(16, Duration::from_millis(10)).unwrap(), vec![(3, b[0].0), (4, b[1].0)]);
+        assert!(c.next_task(16, Duration::from_millis(10)).unwrap().is_empty());
+        // a's block 3 comes late: the writer drops it, and height 3 is asked again with b's id
+        c.ask_again_if_stale(3, a[2].0, &BTreeMap::new());
+        assert_eq!(c.next_task(16, Duration::from_millis(10)).unwrap(), vec![(3, b[0].0)]);
+        // not again when b's block already waits, nor for a current id, nor at or below what is stored
+        let mut pending = BTreeMap::new();
+        pending.insert(3, (b[0].0, Vec::new()));
+        c.ask_again_if_stale(3, a[2].0, &pending);
+        c.ask_again_if_stale(4, b[1].0, &BTreeMap::new());
+        c.ask_again_if_stale(2, a[1].0, &BTreeMap::new());
+        assert!(c.next_task(16, Duration::from_millis(10)).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&d);
     }
 
