@@ -39,6 +39,10 @@ impl Ctx<'_, '_, '_> {
 
     /// NotifyTotalTokensChanged (omnicore.cpp 591-597): UpdateDistributionThresholds, dann EvalCache nur mit FEES
     pub(crate) fn notify(&mut self, prop: u32) -> R<()> {
+        // OmniLite: NotifyTotalTokensChanged gibt es nicht, keine Schwellen (D10)
+        if self.lite() {
+            return Ok(());
+        }
         let t = (self.total_tokens(prop)? / FEE_THRESHOLD).max(1);
         // live ohne Rueckweg (Omni Core haelt sie nur im Speicher; clear_all_state loescht sie nicht)
         self.b.put_raw(&k_prop(b'T', prop, &[]), &t.to_be_bytes())?;

@@ -173,6 +173,8 @@ pub(crate) enum Rule {
     FreezeNotice,
     AnyData,
     Bet,
+    /// OmniLite: NONFUNGIBLETOKEN_ISSUER_DATA (Feature 18)
+    NftIssuer,
 }
 
 /// Was eine Transaktion mitbringt
@@ -197,6 +199,16 @@ pub(crate) struct Ctx<'a, 'b, 't> {
 pub(crate) type R<T> = Result<T, String>;
 
 impl Ctx<'_, '_, '_> {
+    /// Rechnet dieses Netz nach OmniLite 0.18.1 (Spezifikation omni-omnilite-spec.md)?
+    pub(crate) fn lite(&self) -> bool {
+        self.net.rules == crate::params::Rules::OmniLite
+    }
+
+    /// Der Code, wenn eine NFT-Property abgelehnt wird: Omni Core -82027, OmniLite -85021 (D7)
+    pub(crate) fn nft_reject(&self) -> i32 {
+        if self.lite() { -85021 } else { -82027 }
+    }
+
     pub(crate) fn tally(&self, addr: &str, prop: u32) -> R<[i64; 4]> {
         Ok(self.b.get(&k_addr(b'b', addr, prop))?.map(|v| tally_decode(&v)).unwrap_or([0; 4]))
     }
@@ -278,7 +290,7 @@ impl Ctx<'_, '_, '_> {
     }
 
     /// Herausgeber (getIssuer am laufenden Block = das Feld; 1 und 2: Exodus)
-    fn issuer(&self, id: u32) -> R<Option<String>> {
+    pub(crate) fn issuer(&self, id: u32) -> R<Option<String>> {
         if id == OMNI || id == TOMNI {
             return Ok(Some(self.net.exodus.to_string()));
         }
@@ -465,7 +477,7 @@ impl Ctx<'_, '_, '_> {
             return Ok(-60022);
         }
         if self.is_nft(property)? {
-            return Ok(-82027);
+            return Ok(self.nft_reject());
         }
         if amount == 0 || amount > MAX_AMOUNT {
             return Ok(-60023);
@@ -490,7 +502,7 @@ impl Ctx<'_, '_, '_> {
             return Ok(Some(-50022));
         }
         if self.is_nft(property)? {
-            return Ok(Some(-82027));
+            return Ok(Some(self.nft_reject()));
         }
         if amount == 0 || amount > MAX_AMOUNT {
             return Ok(Some(-50023));
@@ -521,7 +533,8 @@ impl Ctx<'_, '_, '_> {
         // Gebuehr: v0 verbrannt, v1 in den Gebuehren-Topf (der dabei gleich ausschuetten kann); dann die Anteile
         // (groesster Betrag zuerst, bei gleichem die kleinere Adresse)
         self.add(t.sender, fee_property, -fee)?;
-        if t.version > 0 {
+        // OmniLite: kein Gebuehren-Topf, auch v1 verbrennt (D10)
+        if t.version > 0 && !self.lite() {
             if let Some(d) = self.add_fee(fee_property, fee)? {
                 rec["fee_distribution"] = d;
             }
@@ -579,8 +592,10 @@ impl Ctx<'_, '_, '_> {
         if !self.type_allowed(self.height, property, 4, t.version)? {
             return Ok((-83022, vec![]));
         }
-        if self.is_nft(property)? {
-            return Ok((-82027, vec![]));
+        // OmniLite ab Feature 18: diese Pruefung entfaellt, NFT-Properties werden unten uebersprungen (D8)
+        let skip_nft = self.lite() && self.feature(Rule::NftIssuer, self.height)?;
+        if !skip_nft && self.is_nft(property)? {
+            return Ok((self.nft_reject(), vec![]));
         }
         let props = self.props_of(t.sender)?;
         if props.is_empty() {
@@ -589,6 +604,9 @@ impl Ctx<'_, '_, '_> {
         let mut sent = Vec::new();
         for (id, _) in props {
             if (ecosystem == 1 && is_test_eco(id)) || (ecosystem == 2 && is_main_eco(id)) || self.frozen(t.sender, id)? {
+                continue;
+            }
+            if skip_nft && self.is_nft(id)? {
                 continue;
             }
             // der Stand jetzt (bei Absender == Empfaenger hat sich nichts verschoben)
@@ -703,7 +721,7 @@ impl Ctx<'_, '_, '_> {
             return Ok((-40022, 0));
         }
         if self.is_nft(property)? {
-            return Ok((-82027, 0));
+            return Ok((self.nft_reject(), 0));
         }
         if !self.id_valid(property) {
             return Ok((-40024, 0));
@@ -728,7 +746,7 @@ impl Ctx<'_, '_, '_> {
             return Ok((-40036, None));
         }
         if sp.prop_type == 5 && !self.feature(Rule::NonFungible, self.height)? {
-            return Ok((-40022, None));
+            return Ok((if self.lite() { -85020 } else { -40022 }, None));
         }
         if sp.name.is_empty() {
             return Ok((-40037, None));
@@ -741,8 +759,13 @@ impl Ctx<'_, '_, '_> {
         self.put_property(id, &e)?;
         self.b.put(&k_id(b'i', t.txid.as_bytes()), &id.to_be_bytes())?;
         if sp.prop_type == 5 {
-            // putSP: UE-<id>, bei einer normalen Reorg nie zurueckgenommen (live ohne Rueckweg)
-            self.b.put_raw(&k_prop(b'U', id, &[]), &[])?;
+            if self.lite() {
+                // OmniLite: "unique" gehoert zum SP-Eintrag und geht mit ihm ueber den Rueckweg (D15)
+                self.b.put(&k_prop(b'U', id, &[]), &[])?;
+            } else {
+                // putSP: UE-<id>, bei einer normalen Reorg nie zurueckgenommen (live ohne Rueckweg)
+                self.b.put_raw(&k_prop(b'U', id, &[]), &[])?;
+            }
         }
         Ok((0, Some(id)))
     }
@@ -796,7 +819,7 @@ impl Ctx<'_, '_, '_> {
             return Ok(-82022);
         }
         if self.is_nft(property)? {
-            return Ok(-82027);
+            return Ok(self.nft_reject());
         }
         if amount == 0 || amount > MAX_AMOUNT {
             return Ok(-82023);
@@ -823,7 +846,7 @@ impl Ctx<'_, '_, '_> {
             return Ok(-82022);
         }
         if self.is_nft(property)? {
-            return Ok(-82027);
+            return Ok(self.nft_reject());
         }
         if !self.id_valid(property) {
             return Ok(-82024);
@@ -1419,7 +1442,12 @@ impl OmniSink {
                 let z = k.len() - 5;
                 let addr = std::str::from_utf8(&k[1..z]).map_err(|e| e.to_string())?;
                 let prop = u32::from_be_bytes(k[z + 1..].try_into().unwrap());
-                h.update(format!("{addr}|{prop}|{}|{}|{}|{}", t[0], t[1], t[2], t[3]).as_bytes());
+                // OmniLite: ohne metadex_reserve (D16)
+                if net.rules == crate::params::Rules::OmniLite {
+                    h.update(format!("{addr}|{prop}|{}|{}|{}", t[0], t[1], t[2]).as_bytes());
+                } else {
+                    h.update(format!("{addr}|{prop}|{}|{}|{}|{}", t[0], t[1], t[2], t[3]).as_bytes());
+                }
             }
             // DEx-Angebote nach txid; der "Verkaeufer" ist der Schluessel "Adresse-Property" ohne seine letzten 2 Zeichen
             // (consensushash.cpp 182, so in Omni Core)

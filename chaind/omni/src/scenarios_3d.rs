@@ -20,7 +20,7 @@ fn hx(s: &str) -> Vec<u8> {
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
 }
 
-fn p_nsend(prop: u32, s: u64, e: u64) -> Vec<u8> {
+pub(super) fn p_nsend(prop: u32, s: u64, e: u64) -> Vec<u8> {
     let mut p = hdr(0, 5);
     p.extend(prop.to_be_bytes());
     p.extend(s.to_be_bytes());
@@ -28,7 +28,7 @@ fn p_nsend(prop: u32, s: u64, e: u64) -> Vec<u8> {
     p
 }
 
-fn p_ndata(version: u16, prop: u32, s: u64, e: u64, ty: u8, data: &str) -> Vec<u8> {
+pub(super) fn p_ndata(version: u16, prop: u32, s: u64, e: u64, ty: u8, data: &str) -> Vec<u8> {
     let mut p = hdr(version, 201);
     p.extend(prop.to_be_bytes());
     p.extend(s.to_be_bytes());
@@ -39,14 +39,14 @@ fn p_ndata(version: u16, prop: u32, s: u64, e: u64, ty: u8, data: &str) -> Vec<u
     p
 }
 
-fn p_grant(prop: u32, amount: u64, data: &str) -> Vec<u8> {
+pub(super) fn p_grant(prop: u32, amount: u64, data: &str) -> Vec<u8> {
     let mut p = p_amount(0, 55, prop, amount);
     p.extend(data.as_bytes());
     p.push(0);
     p
 }
 
-fn p_freeze(tx_type: u16, prop: u32, amount: u64, version_byte: u8, h: H) -> Vec<u8> {
+pub(super) fn p_freeze(tx_type: u16, prop: u32, amount: u64, version_byte: u8, h: H) -> Vec<u8> {
     let mut p = hdr(0, tx_type);
     p.extend(prop.to_be_bytes());
     p.extend(amount.to_be_bytes());
@@ -55,7 +55,7 @@ fn p_freeze(tx_type: u16, prop: u32, amount: u64, version_byte: u8, h: H) -> Vec
     p
 }
 
-fn p_act(version: u16, feature: u16, block: u32, min_version: u32) -> Vec<u8> {
+pub(super) fn p_act(version: u16, feature: u16, block: u32, min_version: u32) -> Vec<u8> {
     let mut p = hdr(version, 65534);
     p.extend(feature.to_be_bytes());
     p.extend(block.to_be_bytes());
@@ -63,13 +63,13 @@ fn p_act(version: u16, feature: u16, block: u32, min_version: u32) -> Vec<u8> {
     p
 }
 
-fn p_deact(feature: u16) -> Vec<u8> {
+pub(super) fn p_deact(feature: u16) -> Vec<u8> {
     let mut p = hdr(65535, 65533);
     p.extend(feature.to_be_bytes());
     p
 }
 
-fn p_alert(alert_type: u16, expiry: u32, text: &str) -> Vec<u8> {
+pub(super) fn p_alert(alert_type: u16, expiry: u32, text: &str) -> Vec<u8> {
     let mut p = hdr(65535, 65535);
     p.extend(alert_type.to_be_bytes());
     p.extend(expiry.to_be_bytes());
@@ -95,29 +95,29 @@ impl Chain {
     }
 
     /// 65534 von A, im naechsten Block, mit dem Aktivierungsblock +7 wie die Funktionstests: (Code, Aktivierungsblock)
-    fn act(&mut self, feature: u16, min_version: u32) -> (Option<i64>, u32) {
+    pub(super) fn act(&mut self, feature: u16, min_version: u32) -> (Option<i64>, u32) {
         let ab = self.height + 1 + 7;
         let (_, code) = self.one(A, &p_act(65535, feature, ab, min_version), None);
         (code, ab)
     }
 
     /// Feature aktivieren und bis zum Aktivierungsblock weiterbauen
-    fn activate(&mut self, feature: u16) {
+    pub(super) fn activate(&mut self, feature: u16) {
         let (code, ab) = self.act(feature, 999);
         assert_eq!(code, Some(0), "Aktivierung {feature}");
         self.mine_to(ab);
     }
 
-    fn acts(&self) -> Value {
+    pub(super) fn acts(&self) -> Value {
         self.omni.activations().unwrap()
     }
 
-    fn owners(&self, prop: u32) -> Vec<(i64, i64, String)> {
+    pub(super) fn owners(&self, prop: u32) -> Vec<(i64, i64, String)> {
         self.omni.nft_ranges(prop, b'R').unwrap()
     }
 
     /// Der Wert des ersten Bereichs (Schluessel-Reihenfolge), der den Token enthaelt
-    fn nval(&self, prop: u32, id: i64, ty: u8) -> String {
+    pub(super) fn nval(&self, prop: u32, id: i64, ty: u8) -> String {
         self.omni.nft_ranges(prop, ty).unwrap().into_iter().find(|(s, e, _)| id >= *s && id <= *e).map(|x| x.2).unwrap_or_default()
     }
 

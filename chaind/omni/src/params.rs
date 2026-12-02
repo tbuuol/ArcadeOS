@@ -79,11 +79,34 @@ impl Eq for ExodusSale {}
 pub const OMNILITE_LTC: OmniNet = OmniNet {
     name: "omnilite", chain: "ltc", rules: Rules::OmniLite, start: 2_010_500, exodus: "LTceXoduS2cetpWJSe47M25i5oKjEccN1h",
     p2pkh: 48, p2sh: 50, p2sh_payload: 5, scripthash_block: 2_010_500, nulldata_block: 2_010_500, test: false,
-    // OmniLite: Verkauf und Dev-OMNI werden in Etappe 4 (Diff gegen omnilite-standalone) geprueft; ebenso die
-    // Aktivierungen (bis dahin darf niemand)
+    // OmniLite hat keinen Exodus-Verkauf und kein Dev-OMNI (omni-omnilite-spec.md D13)
     moneyman: None, sale: None, dev_omni: false,
-    min_activation: 0, max_activation: 0, freeze_wait: 0,
+    min_activation: 8192, max_activation: 49152, freeze_wait: 4096,
+    activation_senders: OMNILITE_AUTH, deactivation_senders: OMNILITE_AUTH, alert_senders: OMNILITE_AUTH,
+};
+
+/// OmniLite, eingebaut (activation.cpp 141-220, notifications.cpp 86-105): nur diese Mainnet-Adresse (D6)
+const OMNILITE_AUTH: &[&str] = &["MJDAXHQMxdRfKS2b3hECsSCf4iyx1G8CCT"];
+
+/// OmniLite 0.18.1 auf Litecoin testnet4 (tLTC, omni-omnilite-spec.md §3): Start 101, Exodus P2SH (also nur Class C).
+/// Aktivieren, deaktivieren und Hinweise: niemand, wie die offiziellen Knoten ohne -omni...allowsender (Nutzer
+/// 2026-12-02)
+pub const OMNILITE_LTCTEST: OmniNet = OmniNet {
+    name: "omnilite-testnet", chain: "ltctest", rules: Rules::OmniLite, start: 101, exodus: "QeVAq4mudsSSvyM6mBkd7cUuPsgBBrLq83",
+    p2pkh: 111, p2sh: 58, p2sh_payload: 196, scripthash_block: 0, nulldata_block: 0, test: true,
+    moneyman: None, sale: None, dev_omni: false,
+    min_activation: 0, max_activation: 9_999_999, freeze_wait: 0,
     activation_senders: &[], deactivation_senders: &[], alert_senders: &[],
+};
+
+/// OmniLite 0.18.1 auf Litecoin regtest: der Pruefstand des OmniLite-Regelsatzes. Aktivieren, deaktivieren und
+/// Hinweise: jeder (wie btcregtest, allowsender=any; Nutzer 2026-12-02)
+pub const OMNILITE_LTCREGTEST: OmniNet = OmniNet {
+    name: "omnilite-regtest", chain: "ltcregtest", rules: Rules::OmniLite, start: 101, exodus: "QMSH3Dp8raecReSw7hBbbCCfDpUGXQUz1m",
+    p2pkh: 111, p2sh: 58, p2sh_payload: 196, scripthash_block: 0, nulldata_block: 0, test: true,
+    moneyman: None, sale: None, dev_omni: false,
+    min_activation: 5, max_activation: 10, freeze_wait: 10,
+    activation_senders: &["any"], deactivation_senders: &["any"], alert_senders: &["any"],
 };
 
 /// Omni Core auf Bitcoin-Mainnet (laeuft erst mit einer eigenen BTC-Mainnet-Kette)
@@ -123,7 +146,7 @@ pub const OMNI_BTCREGTEST: OmniNet = OmniNet {
     activation_senders: &["any"], deactivation_senders: &["any"], alert_senders: &["any"],
 };
 
-pub const ALL: &[OmniNet] = &[OMNILITE_LTC, OMNI_BTC, OMNI_BTCTEST4, OMNI_BTCREGTEST];
+pub const ALL: &[OmniNet] = &[OMNILITE_LTC, OMNILITE_LTCTEST, OMNILITE_LTCREGTEST, OMNI_BTC, OMNI_BTCTEST4, OMNI_BTCREGTEST];
 
 /// Das Omni-Netz einer Kette (nach ihrem Schluessel in arcade-chain), falls es eins gibt
 pub fn for_chain(chain_key: &str) -> Option<&'static OmniNet> {
@@ -156,7 +179,9 @@ mod tests {
         assert_eq!(for_chain("btctest").unwrap().exodus, "msAELzWWnMGAAJ5PKuoYwTjyBZt4rmD7pT");
         assert_eq!(for_chain("ltc").unwrap().start, 2_010_500);
         assert_eq!(for_chain("btc").unwrap().start, 249_498);
-        assert!(for_chain("ltctest").is_none());
+        assert_eq!(for_chain("ltctest").unwrap().start, 101);
+        assert_eq!(for_chain("ltctest").unwrap().exodus, "QeVAq4mudsSSvyM6mBkd7cUuPsgBBrLq83");
+        assert_eq!(for_chain("ltcregtest").unwrap().exodus, "QMSH3Dp8raecReSw7hBbbCCfDpUGXQUz1m");
         let mut keys: Vec<_> = ALL.iter().map(|n| n.chain).collect();
         keys.dedup();
         assert_eq!(keys.len(), ALL.len());
@@ -169,6 +194,9 @@ mod tests {
         let (v, h) = OMNI_BTC.exodus_hash();
         assert_eq!((v, h.to_vec()), (0, hex("946cb2e08075bcbaf157e47bcb67eb2b2339d242")));
         assert_eq!(OMNI_BTCTEST4.exodus_hash().0, 111);
+        // die Hashes aus omni-decoder-spec.md §6
+        assert_eq!(OMNILITE_LTCTEST.exodus_hash(), (58, hex("c4284d13af388833be3e5b87b5cc1edee57e8976").try_into().unwrap()));
+        assert_eq!(OMNILITE_LTCREGTEST.exodus_hash(), (58, hex("0922192eda61246ca4d2dd56dad90e034dd5a78f").try_into().unwrap()));
     }
 
     fn hex(s: &str) -> Vec<u8> {

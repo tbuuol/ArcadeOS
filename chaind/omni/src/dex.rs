@@ -162,7 +162,7 @@ impl Ctx<'_, '_, '_> {
             return Ok(-70022);
         }
         if self.is_nft(prop)? {
-            return Ok(-82027);
+            return Ok(self.nft_reject());
         }
         if amount > MAX_AMOUNT {
             return Ok(-70023);
@@ -227,7 +227,7 @@ impl Ctx<'_, '_, '_> {
             return Ok(-20022);
         }
         if self.is_nft(prop)? {
-            return Ok(-82027);
+            return Ok(self.nft_reject());
         }
         if amount == 0 || amount > MAX_AMOUNT {
             return Ok(-20023);

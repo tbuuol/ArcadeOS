@@ -28,12 +28,20 @@ impl ChainModule for Ltc {
         match chain {
             "ltcmain" => Some(&LITECOIN_MAIN),
             "ltctest" => Some(&LITECOIN_TEST),
+            // local test bed of the OmniLite rule set (Omni plan 2026-12-02, step 7): not in ALL_CHAINS, never offered
+            "ltcregtest" => Some(&arcade_chain::params::LITECOIN_REGTEST),
             _ => None,
         }
     }
 
-    fn start(&self, _chain: &str, view: ChainView, _conf: &ChainConf) -> Result<ModuleRun, String> {
-        start_index(view)
+    fn start(&self, chain: &str, view: ChainView, _conf: &ChainConf) -> Result<ModuleRun, String> {
+        // Omni (OmniLite 0.18.1 rules) runs in the index pass, for now only on regtest; ltctest follows with the live
+        // comparison (plan step 8)
+        let mut sinks: Vec<Arc<dyn chaind_core::sink::BlockSink>> = Vec::new();
+        if chain == "ltcregtest" {
+            sinks.push(Arc::new(chaind_omni::state::OmniSink::new(&chaind_omni::params::OMNILITE_LTCREGTEST)));
+        }
+        start_index_with(view, sinks)
     }
 }
 
@@ -64,11 +72,6 @@ impl ChainModule for Btc {
         }
         start_index_with(view, sinks)
     }
-}
-
-/// The index thread and the RPC of a Litecoin or Bitcoin chain.
-fn start_index(view: ChainView) -> Result<ModuleRun, String> {
-    start_index_with(view, Vec::new())
 }
 
 /// As `start_index`, with extra indexes in the same pass (Omni)

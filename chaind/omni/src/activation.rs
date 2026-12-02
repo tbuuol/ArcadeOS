@@ -8,17 +8,39 @@
 //! Nutzers 2026-12-02 ("genau wie Omni Core", ein Knoten, der nie neu startet).
 //! OMNICORE_VERSION und min_client_version werden vermerkt, halten den Index aber nie an (Entscheidung 4).
 
+use crate::params::{OmniNet, Rules};
 use crate::state::{is_test_eco, Ctx, Rule, TxIn, R};
 use serde_json::{json, Value};
 
 /// OMNICORE_VERSION auf master (0.11.0.0, version.h)
 pub const OMNICORE_VERSION: u32 = 110_000_000;
+/// OMNICORE_VERSION von OmniLite 0.18.1 (0.9.1.0, version.h; Spezifikation omni-omnilite-spec.md D5)
+pub const OMNILITE_VERSION: u32 = 90_001_000;
+
+/// Die Versionsnummer, mit der ein Regelsatz rechnet
+fn version(net: &OmniNet) -> u32 {
+    match net.rules {
+        Rules::OmniCore => OMNICORE_VERSION,
+        Rules::OmniLite => OMNILITE_VERSION,
+    }
+}
 
 /// Der Schluessel des Aktivierungs-Stands
 pub(crate) const K_ACT: &[u8] = b"A";
 
-/// Die Feature-Nummer eines Parameters (rules.h FEATURE_*); ohne Nummer: fest
-fn feature_id(r: Rule) -> Option<u16> {
+/// Die Feature-Nummer eines Parameters (rules.h FEATURE_*); ohne Nummer: fest. OmniLite kennt nur 10, 14, 15, 16 und
+/// 18 (D2).
+fn feature_id(rules: Rules, r: Rule) -> Option<u16> {
+    if rules == Rules::OmniLite {
+        return Some(match r {
+            Rule::StoV1 => 10,
+            Rule::FreezeNotice => 14,
+            Rule::FreeDex => 15,
+            Rule::NonFungible => 16,
+            Rule::NftIssuer => 18,
+            _ => return None,
+        });
+    }
     Some(match r {
         Rule::ClassC => 1,
         Rule::MetaDex => 2,
@@ -38,7 +60,17 @@ fn feature_id(r: Rule) -> Option<u16> {
     })
 }
 
-fn rule_of(id: u16) -> Option<Rule> {
+fn rule_of(rules: Rules, id: u16) -> Option<Rule> {
+    if rules == Rules::OmniLite {
+        return Some(match id {
+            10 => Rule::StoV1,
+            14 => Rule::FreezeNotice,
+            15 => Rule::FreeDex,
+            16 => Rule::NonFungible,
+            18 => Rule::NftIssuer,
+            _ => return None,
+        });
+    }
     Some(match id {
         1 => Rule::ClassC,
         2 => Rule::MetaDex,
@@ -59,7 +91,17 @@ fn rule_of(id: u16) -> Option<Rule> {
 }
 
 /// GetFeatureName
-pub fn feature_name(id: u16) -> &'static str {
+pub fn feature_name(rules: Rules, id: u16) -> &'static str {
+    if rules == Rules::OmniLite {
+        return match id {
+            10 => "Cross-property Send To Owners",
+            14 => "Activate the waiting period for enabling freezing",
+            15 => "Activate trading of any token on the distributed exchange",
+            16 => "Uniquely identifiable tokens",
+            18 => "NFT issuer data update by issuers only",
+            _ => "Unknown feature",
+        };
+    }
     match id {
         1 => "Class C transaction encoding",
         2 => "Distributed Meta Token Exchange",
@@ -85,6 +127,12 @@ fn default_param(net: &crate::params::OmniNet, r: Rule) -> i64 {
     if r == Rule::ClassC {
         return net.nulldata_block as i64;
     }
+    if net.rules == Rules::OmniLite {
+        return omnilite_param(net, r);
+    }
+    if r == Rule::NftIssuer {
+        return i32::MAX as i64;
+    }
     if net.test {
         return match r {
             Rule::Bet | Rule::StoV1 | Rule::GrantEffects | Rule::Crossover | Rule::DexMath | Rule::TradeAllPairs | Rule::Fees | Rule::FreezeNotice | Rule::FreeDex => 999_999,
@@ -105,6 +153,29 @@ fn default_param(net: &crate::params::OmniNet, r: Rule) -> i64 {
         ("btc", Rule::Crossover) => 395_000,
         ("btc", Rule::TradeAllPairs) => 438_500,
         ("btc", Rule::Bet | Rule::StoV1 | Rule::NonFungible | Rule::Delegated | Rule::Fees | Rule::FreezeNotice | Rule::FreeDex) => 999_999,
+        _ => i32::MAX as i64,
+    }
+}
+
+/// Wert eines Features, das in OmniLite "nicht aktiv" ist (rules.cpp 117-215, 397-414)
+pub(crate) const OMNILITE_OFF: i64 = 100_000_000;
+
+/// OmniLite 0.18.1 (rules.cpp C*ConsensusParams, Spezifikation omni-omnilite-spec.md §3). Was OmniLite nicht mehr als
+/// Hoehe kennt, rechnet es wie Omni Core danach (DEXMATH, SPCROWDCROSSOVER, GRANTEFFECTS: 0, D2a) oder gar nicht
+/// (MetaDEx, Wetten, Delegierte, Gebuehren, alle Paare: nie).
+fn omnilite_param(net: &crate::params::OmniNet, r: Rule) -> i64 {
+    match r {
+        Rule::DexMath | Rule::Crossover | Rule::GrantEffects => return 0,
+        Rule::MetaDex | Rule::Bet | Rule::Delegated | Rule::Fees | Rule::TradeAllPairs => return i32::MAX as i64,
+        _ => {}
+    }
+    match (net.chain, r) {
+        (_, Rule::Alert | Rule::AnyData) => 0,
+        ("ltc", Rule::Send | Rule::Dex | Rule::Sp | Rule::ManualSp | Rule::Sto | Rule::SendAll | Rule::FreeDex) => net.start as i64,
+        ("ltc", Rule::NonFungible) => 2_262_000,
+        ("ltc", Rule::StoV1 | Rule::FreezeNotice | Rule::NftIssuer) => OMNILITE_OFF,
+        ("ltcregtest", Rule::StoV1 | Rule::FreezeNotice | Rule::FreeDex | Rule::NftIssuer) => OMNILITE_OFF,
+        ("ltctest" | "ltcregtest", _) => 0,
         _ => i32::MAX as i64,
     }
 }
@@ -166,7 +237,7 @@ impl Ctx<'_, '_, '_> {
 
     /// Ein Parameter, wie er gerade gilt (C++ int)
     pub(crate) fn param(&self, r: Rule) -> R<i64> {
-        if let Some(id) = feature_id(r) {
+        if let Some(id) = feature_id(self.net.rules, r) {
             if let Some(v) = self.act()?["params"][id.to_string()].as_i64() {
                 return Ok(v);
             }
@@ -181,7 +252,7 @@ impl Ctx<'_, '_, '_> {
 
     /// IsFeatureActivated(id, block): eine unbekannte Nummer ist nie aktiv
     fn feature_id_active(&self, id: u16, height: u32) -> R<bool> {
-        match rule_of(id) {
+        match rule_of(self.net.rules, id) {
             Some(r) => self.feature(r, height),
             None => Ok(false),
         }
@@ -192,6 +263,10 @@ impl Ctx<'_, '_, '_> {
     pub(crate) fn type_allowed(&self, height: u32, property: u32, tx_type: u16, version: u16) -> R<bool> {
         for (ty, ver, wildcard, rule) in RESTRICTIONS {
             if *ty != tx_type || *ver != version {
+                continue;
+            }
+            // OmniLite: diese Zeilen gibt es nicht (rules.cpp, D1)
+            if self.net.rules == Rules::OmniLite && matches!(rule, Rule::MetaDex | Rule::Delegated | Rule::Bet) {
                 continue;
             }
             if property == 0 && !wildcard {
@@ -233,10 +308,10 @@ impl Ctx<'_, '_, '_> {
         if self.feature_id_active(feature, self.height)? {
             return Ok(-9054);
         }
-        let name = feature_name(feature);
+        let name = feature_name(self.net.rules, feature);
         let mut a = self.act()?;
-        let mut supported = OMNICORE_VERSION >= min_version;
-        if rule_of(feature).is_some() {
+        let mut supported = version(self.net) >= min_version;
+        if rule_of(self.net.rules, feature).is_some() {
             a["params"][feature.to_string()] = json!(ab);
         } else {
             supported = false;
@@ -254,7 +329,8 @@ impl Ctx<'_, '_, '_> {
         Ok(0)
     }
 
-    /// Typ 65533 (logicMath_Deactivation, DeactivateFeature): sofort 999999; MetaDEx bzw. alle Paare werden geschlossen
+    /// Typ 65533 (logicMath_Deactivation, DeactivateFeature): sofort 999999; MetaDEx bzw. alle Paare werden geschlossen.
+    /// OmniLite: 100000000, fuer Feature 18 aber 999999 (rules.cpp 397-414, D3)
     pub(crate) fn deactivation(&mut self, t: &TxIn, feature: u16) -> R<i32> {
         if !self.type_allowed(self.height, 0, 65533, t.version)? {
             return Ok(-9022);
@@ -262,12 +338,16 @@ impl Ctx<'_, '_, '_> {
         if !authorized(self.net.deactivation_senders, t.sender) {
             return Ok(-9051);
         }
-        if !self.feature_id_active(feature, self.height)? || rule_of(feature).is_none() {
+        if !self.feature_id_active(feature, self.height)? || rule_of(self.net.rules, feature).is_none() {
             return Ok(-9054);
         }
         let mut a = self.act()?;
-        a["params"][feature.to_string()] = json!(999_999);
-        let text = format!("An emergency deactivation of feature ID {feature} ({}) has occurred.", feature_name(feature));
+        let off = match (self.net.rules, feature) {
+            (Rules::OmniCore, _) | (Rules::OmniLite, 18) => 999_999,
+            (Rules::OmniLite, _) => OMNILITE_OFF,
+        };
+        a["params"][feature.to_string()] = json!(off);
+        let text = format!("An emergency deactivation of feature ID {feature} ({}) has occurred.", feature_name(self.net.rules, feature));
         Self::add_alert(&mut a, "omnicore", 1, self.height + 1024, &text);
         self.put_act(&a)?;
         if feature == 2 {
@@ -288,7 +368,7 @@ impl Ctx<'_, '_, '_> {
         if !authorized(self.net.alert_senders, t.sender) {
             return Ok(-9051);
         }
-        if alert_type == 3 && OMNICORE_VERSION < expiry && (t.sender == "34kwkVRSvFVEoUwcQSgpQ4ZUasuZ54DJLD" || self.net.test) {
+        if alert_type == 3 && version(self.net) < expiry && (t.sender == "34kwkVRSvFVEoUwcQSgpQ4ZUasuZ54DJLD" || self.net.test) {
             rec["omnicore_would_stop"] = json!(true);
         }
         let mut a = self.act()?;
@@ -312,7 +392,7 @@ impl Ctx<'_, '_, '_> {
                 continue;
             }
             let mut done = p.clone();
-            if (OMNICORE_VERSION as u64) < p["min_version"].as_u64().unwrap_or(0) {
+            if (version(self.net) as u64) < p["min_version"].as_u64().unwrap_or(0) {
                 done["omnicore_would_stop"] = json!(true);
             }
             let id = p["feature"].as_u64();
@@ -338,7 +418,7 @@ impl Ctx<'_, '_, '_> {
                 match x["type"].as_u64() {
                     Some(1) => height < expiry,
                     Some(2) => time <= expiry,
-                    Some(3) => (OMNICORE_VERSION as u64) <= expiry,
+                    Some(3) => (version(self.net) as u64) <= expiry,
                     _ => false,
                 }
             })

@@ -52,6 +52,10 @@ impl Ctx<'_, '_, '_> {
 
     /// Wer 55/185/186 darf: der Delegierte, wenn es einen gibt, sonst der Herausgeber (tx.cpp 2195-2210)
     pub(crate) fn may_issue(&self, prop: u32, issuer: Option<&str>, sender: &str) -> R<bool> {
+        // OmniLite: nur der Herausgeber (D9)
+        if self.lite() {
+            return Ok(issuer == Some(sender));
+        }
         let delegate = self.delegate_at(prop, self.height)?;
         Ok(if delegate.is_empty() { issuer == Some(sender) } else { delegate == sender })
     }

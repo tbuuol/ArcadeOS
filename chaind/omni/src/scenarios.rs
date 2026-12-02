@@ -125,15 +125,21 @@ fn test_params() -> &'static ChainParams {
     P.get_or_init(|| ChainParams { value_rules: None, block_rules: None, ..arcade_chain::params::BITCOIN_REGTEST.clone() })
 }
 
+/// Dasselbe fuer Litecoin-Regtest (die Szenarien des OmniLite-Regelsatzes)
+fn ltc_test_params() -> &'static ChainParams {
+    static P: OnceLock<ChainParams> = OnceLock::new();
+    P.get_or_init(|| ChainParams { value_rules: None, block_rules: None, ..arcade_chain::params::LITECOIN_REGTEST.clone() })
+}
+
 /// Die Bloecke im Store, fuer einen Trockenlauf des Neu-Einlesens (try_mine)
-struct StoreBlocks<'a>(&'a ChainStore, u32);
+struct StoreBlocks<'a>(&'a ChainStore, u32, &'static ChainParams);
 
 impl BlockSource for StoreBlocks<'_> {
     fn block(&self, height: u32) -> Option<Block> {
         if height > self.1 {
             return None;
         }
-        Block::parse_with(&self.0.block(height)?, &test_params().format).ok()
+        Block::parse_with(&self.0.block(height)?, &self.2.format).ok()
     }
 }
 
@@ -146,6 +152,7 @@ struct Chain {
     store: Arc<ChainStore>,
     progress: Arc<Progress>,
     run: Option<std::thread::JoinHandle<()>>,
+    params: &'static ChainParams,
     height: u32,
     time: u32,
     /// eine ausgebbare Muenze je Adresse (Hash), mit ihrem Skript
@@ -159,6 +166,11 @@ impl Chain {
     }
 
     fn start(tag: &str, sink: OmniSink) -> Chain {
+        Chain::start_on(tag, sink, test_params())
+    }
+
+    /// Auf einer anderen Kette (Litecoin-Regtest fuer OmniLite)
+    fn start_on(tag: &str, sink: OmniSink, params: &'static ChainParams) -> Chain {
         let dir = std::env::temp_dir().join(format!("chaind-omni-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let omni = Arc::new(sink);
@@ -170,10 +182,10 @@ impl Chain {
         progress.live_at.store(u32::MAX, Ordering::SeqCst);
         let pool = Arc::new(Pool::new(1 << 30));
         let mempool = Arc::new(Mutex::new(Mempool::new(tag, pool.clone(), 1000)));
-        let view = ChainView { chain: tag.into(), params: test_params(), dir: dir.clone(), store: store.clone(), progress: progress.clone(), mem: pool, mempool, blocks_out: Default::default() };
+        let view = ChainView { chain: tag.into(), params, dir: dir.clone(), store: store.clone(), progress: progress.clone(), mem: pool, mempool, blocks_out: Default::default() };
         let idx = i.clone();
         let run = Some(std::thread::spawn(move || chaind_ltc::run(view, idx)));
-        Chain { i, omni, dir, store, progress, run, height: 0, time: T0, utxo: HashMap::new() }
+        Chain { i, omni, dir, store, progress, run, params, height: 0, time: T0, utxo: HashMap::new() }
     }
 
     /// Bis zur Hoehe `h` leere Bloecke
@@ -226,7 +238,7 @@ impl Chain {
         for t in &b.txs {
             raw.extend(&t.raw);
         }
-        let b = Block::parse_with(&raw, &test_params().format).unwrap();
+        let b = Block::parse_with(&raw, &self.params.format).unwrap();
         self.store.put_header(h, &b.id, &b.header).unwrap();
         self.store.put_block(h, &raw).unwrap();
         self.progress.htip.store(h, Ordering::SeqCst);
@@ -254,7 +266,7 @@ impl Chain {
     }
 
     fn dry_run(&self, h: u32, b: &Block) -> String {
-        match self.i.sink_work(&StoreBlocks(&self.store, h - 1), h - 1) {
+        match self.i.sink_work(&StoreBlocks(&self.store, h - 1, self.params), h - 1) {
             Err(e) => return e,
             Ok(true) => return "Neu-Einlesen nicht fertig".into(),
             Ok(false) => {}
@@ -1206,3 +1218,6 @@ mod s3c;
 
 #[path = "scenarios_3d.rs"]
 mod s3d;
+
+#[path = "scenarios_lite.rs"]
+mod slite;

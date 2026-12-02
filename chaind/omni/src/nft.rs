@@ -9,7 +9,7 @@
 //! Ids sind im C++ int64; s-1 und e+1 werden wie dort gerechnet (bei 2^63-1 laeuft e+1 ueber: hier umlaufend, ein
 //! negativer Id hat nie einen Bereich; Entscheidung 3).
 
-use crate::state::{text, Ctx, TxIn, R};
+use crate::state::{text, Ctx, Rule, TxIn, R};
 
 pub(crate) const GRANT: u8 = b'G';
 pub(crate) const HOLDER: u8 = b'H';
@@ -164,30 +164,46 @@ impl Ctx<'_, '_, '_> {
         self.nft_add(prop, s, e, data, ty)
     }
 
-    /// Die Bereichs-Pruefungen von 5 und 201 (Schritte 3-6): -60023
-    fn nft_bad_range(start: u64, end: u64) -> bool {
+    /// Die Bereichs-Pruefungen von 5 und 201 (Schritte 3-6): Omni Core -60023 fuer alle, OmniLite einzeln -85025 (Anfang),
+    /// -85026 (Ende), -85027 (Anfang > Ende); -85028 (Anzahl <= 0) kann danach nicht mehr eintreten (D7)
+    fn nft_range_code(&self, start: u64, end: u64) -> Option<i32> {
         let max = i64::MAX as u64;
-        start == 0 || start > max || end == 0 || end > max || start > end
+        let lite = self.lite();
+        if start == 0 || start > max {
+            Some(if lite { -85025 } else { -60023 })
+        } else if end == 0 || end > max {
+            Some(if lite { -85026 } else { -60023 })
+        } else if start > end {
+            Some(if lite { -85027 } else { -60023 })
+        } else {
+            None
+        }
+    }
+
+    /// Codes von 5 und 201 je Regelsatz: (Typ nicht erlaubt, keine NFT-Property)
+    fn nft_codes(&self) -> (i32, i32) {
+        if self.lite() { (-85023, -85024) } else { (-60022, -82027) }
     }
 
     /// Typ 5 (logicMath_SendNonFungible, tx.cpp 1425-1503). Verfuegbar ist BALANCE (ein Knoten ohne Wallet: PENDING 0)
     pub(crate) fn send_nft(&mut self, t: &TxIn, prop: u32, start: u64, end: u64) -> R<i32> {
+        let (bad_type, not_nft) = self.nft_codes();
         if !self.type_allowed(self.height, prop, 5, t.version)? {
-            return Ok(-60022);
+            return Ok(bad_type);
         }
         if !self.is_nft(prop)? {
-            return Ok(-82027);
+            return Ok(not_nft);
         }
-        if Self::nft_bad_range(start, end) {
-            return Ok(-60023);
+        if let Some(c) = self.nft_range_code(start, end) {
+            return Ok(c);
         }
         let (s, e) = (start as i64, end as i64);
         let amount = e - s + 1;
         if self.balance(t.sender, prop)? < amount {
-            return Ok(-60025);
+            return Ok(if self.lite() { -85032 } else { -60025 });
         }
         if self.nft_owner(prop, s)? != t.sender || self.nft_owner(prop, e)? != t.sender || !self.nft_contiguous(prop, s, e)? {
-            return Ok(-60026);
+            return Ok(if self.lite() { -85033 } else { -60026 });
         }
         let to = if t.receiver.is_empty() { t.sender } else { t.receiver };
         self.add(t.sender, prop, -amount)?;
@@ -199,20 +215,25 @@ impl Ctx<'_, '_, '_> {
     }
 
     /// Typ 201 (logicMath_NonFungibleData, tx.cpp 2751-2825): Herausgeber-Daten ohne Pruefung des Absenders (so im C++),
-    /// Halter-Daten nur vom Eigentuemer des ganzen Bereichs
+    /// Halter-Daten nur vom Eigentuemer des ganzen Bereichs. OmniLite ab Feature 18: Herausgeber-Daten nur vom
+    /// Herausgeber (getIssuer am Block), sonst -85031 (tx.cpp 2264-2279, D8a)
     pub(crate) fn set_nft_data(&mut self, t: &TxIn, prop: u32, start: u64, end: u64, issuer_data: bool, data: &[u8]) -> R<i32> {
+        let (bad_type, not_nft) = self.nft_codes();
         if !self.type_allowed(self.height, prop, 201, t.version)? {
-            return Ok(-60022);
+            return Ok(bad_type);
         }
         if !self.is_nft(prop)? {
-            return Ok(-82027);
+            return Ok(not_nft);
         }
-        if Self::nft_bad_range(start, end) {
-            return Ok(-60023);
+        if let Some(c) = self.nft_range_code(start, end) {
+            return Ok(c);
         }
         let (s, e) = (start as i64, end as i64);
         if !issuer_data && (self.nft_owner(prop, s)? != t.sender || self.nft_owner(prop, e)? != t.sender || !self.nft_contiguous(prop, s, e)?) {
-            return Ok(-60026);
+            return Ok(if self.lite() { -85030 } else { -60026 });
+        }
+        if issuer_data && self.lite() && self.feature(Rule::NftIssuer, self.height)? && self.issuer(prop)?.as_deref() != Some(t.sender) {
+            return Ok(-85031);
         }
         self.nft_change_data(prop, s, e, data, if issuer_data { ISSUER } else { HOLDER })?;
         Ok(0)
