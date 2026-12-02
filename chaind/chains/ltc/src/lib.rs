@@ -35,11 +35,16 @@ impl ChainModule for Ltc {
     }
 
     fn start(&self, chain: &str, view: ChainView, _conf: &ChainConf) -> Result<ModuleRun, String> {
-        // Omni (OmniLite 0.18.1 rules) runs in the index pass, for now only on regtest; ltctest follows with the live
-        // comparison (plan step 8)
+        // Omni (OmniLite 0.18.1 rules) runs in the index pass: on tLTC (plan step 8, live comparison with omnilited;
+        // user 2026-12-02: one full index rebuild) and on the local regtest. Not on ltcmain.
         let mut sinks: Vec<Arc<dyn chaind_core::sink::BlockSink>> = Vec::new();
-        if chain == "ltcregtest" {
-            sinks.push(Arc::new(chaind_omni::state::OmniSink::new(&chaind_omni::params::OMNILITE_LTCREGTEST)));
+        let omni = match chain {
+            "ltctest" => Some(&chaind_omni::params::OMNILITE_LTCTEST),
+            "ltcregtest" => Some(&chaind_omni::params::OMNILITE_LTCREGTEST),
+            _ => None,
+        };
+        if let Some(net) = omni {
+            sinks.push(Arc::new(chaind_omni::state::OmniSink::new(net)));
         }
         start_index_with(view, sinks)
     }

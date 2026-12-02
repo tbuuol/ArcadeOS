@@ -22,6 +22,13 @@ impl Store {
         Ok(Store { kv, undo })
     }
 
+    /// Nur lesend an bestehende Tabellen haengen (Vergleichswerkzeug): legt nichts an
+    pub fn open_ro(env: &Env, r: &RoTxn) -> Result<Store, String> {
+        let kv = env.open_database(r, Some("omni")).map_err(e)?.ok_or("omni: Tabelle fehlt")?;
+        let undo = env.open_database(r, Some("omni_undo")).map_err(e)?.ok_or("omni_undo: Tabelle fehlt")?;
+        Ok(Store { kv, undo })
+    }
+
     pub fn get(&self, r: &RoTxn, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
         Ok(self.kv.get(r, key).map_err(e)?.map(|v| v.to_vec()))
     }

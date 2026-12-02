@@ -106,7 +106,7 @@ pub(crate) fn k_prop(pre: u8, prop: u32, rest: &[u8]) -> Vec<u8> {
     k
 }
 
-pub(crate) fn tally_decode(v: &[u8]) -> [i64; 4] {
+pub fn tally_decode(v: &[u8]) -> [i64; 4] {
     let mut t = [0i64; 4];
     for (i, x) in t.iter_mut().enumerate() {
         *x = v.get(i * 8..i * 8 + 8).map(|b| i64::from_be_bytes(b.try_into().unwrap())).unwrap_or(0);
@@ -994,6 +994,15 @@ pub struct OmniSink {
 impl OmniSink {
     pub fn new(net: &'static OmniNet) -> OmniSink {
         OmniSink { net, dev_omni: net.dev_omni, db: OnceLock::new() }
+    }
+
+    /// Nur lesend an eine bestehende Index-Umgebung haengen (Vergleichswerkzeug; schreibt nie)
+    pub fn attach_ro(&self, env: &Env) -> R<()> {
+        let r = env.read_txn().map_err(|e| e.to_string())?;
+        let s = Store::open_ro(env, &r)?;
+        r.commit().map_err(|e| e.to_string())?;
+        let _ = self.db.set((env.clone(), s));
+        Ok(())
     }
 
     /// Ohne Dev-OMNI (wie Omni Core -disabledevmsc=1, nur fuer Regtest-Vergleiche)
