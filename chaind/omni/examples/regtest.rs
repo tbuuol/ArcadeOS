@@ -384,6 +384,46 @@ fn p_pair(prop: u32, dprop: u32) -> Vec<u8> {
     p
 }
 
+fn p_grant(prop: u32, amount: u64, data: &str) -> Vec<u8> {
+    let mut p = p_amount(55, prop, amount);
+    p.extend(data.as_bytes());
+    p.push(0);
+    p
+}
+
+fn p_nsend(prop: u32, s: u64, e: u64) -> Vec<u8> {
+    let mut p = p_prop(5, prop);
+    p.extend(s.to_be_bytes());
+    p.extend(e.to_be_bytes());
+    p
+}
+
+fn p_ndata(prop: u32, s: u64, e: u64, issuer: u8, data: &str) -> Vec<u8> {
+    let mut p = p_prop(201, prop);
+    p.extend(s.to_be_bytes());
+    p.extend(e.to_be_bytes());
+    p.push(issuer);
+    p.extend(data.as_bytes());
+    p.push(0);
+    p
+}
+
+/// 185 (Einfrieren): Property, Betrag (unbenutzt), Adresse (Versions-Byte 111 + Hash160)
+fn p_freeze(prop: u32, h: &[u8; 20]) -> Vec<u8> {
+    let mut p = p_amount(185, prop, 0);
+    p.push(111);
+    p.extend(h);
+    p
+}
+
+fn p_act(feature: u16, block: u32, min_version: u32) -> Vec<u8> {
+    let mut p = vec![0xff, 0xff, 0xff, 0xfe];
+    p.extend(feature.to_be_bytes());
+    p.extend(block.to_be_bytes());
+    p.extend(min_version.to_be_bytes());
+    p
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let (chaind, work) = (PathBuf::from(&a[1]), PathBuf::from(&a[2]));
@@ -590,7 +630,53 @@ fn main() {
         let (h, id) = mine(&[(cp_id, cp)], 122, next_time());
         wait_index(rpc_port, &cookie, h, &id);
         ids3.push(("27 Storno", cp_id));
-        (create_id, s1_id, s2_id, all_id, x_id, buy_id, ids, g2_id, ids3, md_id, p1_id, p2_id)
+
+        // ---- Etappe 3d: eindeutige Tokens, Delegierter, Einfrieren (mit Reorg darueber), Aktivierung
+        let mut ids4: Vec<(&'static str, Hash256)> = Vec::new();
+        // 123: A legt die verwaltete eindeutige #6 an, aktiviert Feature 8 fuer Block 130 und gibt D 1 BTC (D's letzte
+        // Muenze lag auf der weggenommenen Abzweigung)
+        let (u_id, u, _) = omni_tx(&mut a_coin, &p_sp(54, 1, 5, "Unique"), None);
+        let (ak_id, ak, _) = omni_tx(&mut a_coin, &p_act(8, 130, 0), None);
+        let d_outs = vec![(COIN, p2pkh(&keys[kd].hash)), (a_coin.value - COIN - FEE, p2pkh(&keys[ka].hash))];
+        let (df_id, df) = sign(&keys, &[a_coin.clone()], &d_outs);
+        a_coin = Coin { txid: df_id, vout: 1, value: a_coin.value - COIN - FEE, owner: ka };
+        let mut d_coin = Coin { txid: df_id, vout: 0, value: COIN, owner: kd };
+        let (h, id) = mine(&[(u_id, u), (ak_id, ak), (df_id, df)], 123, next_time());
+        wait_index(rpc_port, &cookie, h, &id);
+        ids4.extend([("54 eindeutige #6", u_id), ("65534 Aktivierung 8", ak_id)]);
+        // 124: A teilt sich 10 Tokens zu (Zuteilungsdaten "E2E") und erlaubt das Einfrieren von #6
+        let (ng_id, ng, _) = omni_tx(&mut a_coin, &p_grant(6, 10, "E2E"), None);
+        let (ef_id, ef, _) = omni_tx(&mut a_coin, &p_prop(71, 6), None);
+        let (h, id) = mine(&[(ng_id, ng), (ef_id, ef)], 124, next_time());
+        wait_index(rpc_port, &cookie, h, &id);
+        ids4.extend([("55 NFT-Zuteilung", ng_id), ("71 Einfrieren an", ef_id)]);
+        // 125: A schickt C die Tokens 3-5, setzt Herausgeber-Daten fuer 1-10 und macht D zum Delegierten
+        let (ns_id, ns, _) = omni_tx(&mut a_coin, &p_nsend(6, 3, 5), Some(kc));
+        let (nd_id, nd, _) = omni_tx(&mut a_coin, &p_ndata(6, 1, 10, 1, "iss"), None);
+        let (dl_id, dl, _) = omni_tx(&mut a_coin, &p_prop(73, 6), Some(kd));
+        let (h, id) = mine(&[(ns_id, ns), (nd_id, nd), (dl_id, dl)], 125, next_time());
+        wait_index(rpc_port, &cookie, h, &id);
+        ids4.extend([("5 NFT an C", ns_id), ("201 Herausgeber-Daten", nd_id), ("73 Delegierter D", dl_id)]);
+        // 126: D friert C ein ... und eine laengere Abzweigung ab 125 nimmt das zurueck (in Omni Core volles Neu-Einlesen)
+        let d_before_fz = d_coin.clone();
+        let (fz1_id, fz1, _) = omni_tx(&mut d_coin, &p_freeze(6, &keys[kc].hash), None);
+        let (h, id) = mine(&[(fz1_id, fz1)], 126, next_time());
+        wait_index(rpc_port, &cookie, h, &id);
+        node.lock().unwrap().fork_at(125);
+        mine(&[], 1126, next_time());
+        let (h, id) = mine(&[], 1127, next_time());
+        wait_index(rpc_port, &cookie, h, &id);
+        println!("chaind: vierte Reorg (ueber ein Einfrieren), Index an {h}");
+        d_coin = d_before_fz;
+        // 128: D friert C noch einmal ein (dieselbe Transaktion); bis 130 (die Aktivierung von Feature 8)
+        let (fz2_id, fz2, _) = omni_tx(&mut d_coin, &p_freeze(6, &keys[kc].hash), None);
+        let (h, id) = mine(&[(fz2_id, fz2)], 128, next_time());
+        wait_index(rpc_port, &cookie, h, &id);
+        ids4.push(("185 Einfrieren", fz2_id));
+        mine(&[], 129, next_time());
+        let (h, id) = mine(&[], 130, next_time());
+        wait_index(rpc_port, &cookie, h, &id);
+        (create_id, s1_id, s2_id, all_id, x_id, buy_id, ids, g2_id, ids3, md_id, p1_id, p2_id, ids4, fz1_id)
     }));
     // chaind beenden (wie die Box: TERM, dann warten)
     let _ = std::process::Command::new("kill").arg(child.id().to_string()).status();
@@ -601,7 +687,7 @@ fn main() {
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    let (create_id, s1_id, s2_id, all_id, x_id, buy_id, ids, g2_id, ids3, md_id, p1_id, p2_id) = match result {
+    let (create_id, s1_id, s2_id, all_id, x_id, buy_id, ids, g2_id, ids3, md_id, p1_id, p2_id, ids4, fz1_id) = match result {
         Ok(r) => r,
         Err(_) => {
             eprintln!("FEHLER, chaind.log: {}", work.join("chaind.log").display());
@@ -670,6 +756,22 @@ fn main() {
     check("D #3", bal(kd, 3), json!(500_000_000));
     check("C #3 Plaetze (Order storniert)", tal(kc, 3), json!([10_500_000_000i64, 0, 0, 0]));
     check("MetaDEx-Buch leer", json!(omni.orders().unwrap().len()), json!(0));
+    // 3d
+    for (what, id) in &ids4 {
+        check(what, code(id), json!(0));
+    }
+    let ranges = |p: u32, ty: u8| json!(omni.nft_ranges(p, ty).unwrap());
+    check("#6 Eigentuemer-Bereiche", ranges(6, b'R'), json!([[1, 2, ad(ka)], [3, 5, ad(kc)], [6, 10, ad(ka)]]));
+    check("#6 Zuteilungsdaten", ranges(6, b'G'), json!([[1, 10, "E2E"]]));
+    check("#6 Herausgeber-Daten", ranges(6, b'I'), json!([[1, 10, "iss"]]));
+    check("A #6, C #6", json!([bal(ka, 6), bal(kc, 6)]), json!([7, 3]));
+    check("#6 Delegierter", omni.property(6).unwrap().map(|p| p["delegate"].clone()).unwrap_or(Value::Null), json!(ad(kd)));
+    // dieselbe Transaktion (D's Muenze von vor der Reorg) steht jetzt in 128; der Eintrag aus 126 ist weg
+    check("Einfrieren nach der Reorg in 128", omni.transaction(&fz1_id.to_hex()).unwrap().map(|r| r["block"].clone()).unwrap_or(Value::Null), json!(128));
+    check("C #6 eingefroren", json!(omni.frozen(&ad(kc), 6).unwrap()), json!(true));
+    check("#6 Einfrieren erlaubt ab", json!(omni.freezing(6).unwrap()), json!([124]));
+    let acts = omni.activations().unwrap();
+    check("Feature 8 aktiv ab 130", json!([acts["params"]["8"].clone(), acts["completed"].as_array().map(|c| c.iter().any(|x| x["feature"] == 8))]), json!([130, true]));
     // Dev-OMNI: an Exodus, so viel wie die spaeteste Blockzeit hergibt (calculate_and_update_devmsc)
     let latest = node.lock().unwrap().active.iter().map(|(_, h)| h.time).max().unwrap();
     let years = (latest - 1_377_993_874) as f64 / 31_556_926.0;

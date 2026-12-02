@@ -268,7 +268,7 @@ pub fn interpret(net: &OmniNet, payload: &[u8]) -> Option<Packet> {
             need(25)?;
             r.at = 25;
             let data = r.cstring();
-            Body::SetNonFungibleData { property: r.u32_at(4), token_start: r.u64_at(8), token_end: r.u64_at(16), issuer_data: r.u8_at(24) == 1, data }
+            Body::SetNonFungibleData { property: r.u32_at(4), token_start: r.u64_at(8), token_end: r.u64_at(16), issuer_data: r.u8_at(24) != 0, data }
         }
         65533 => {
             need(6)?;

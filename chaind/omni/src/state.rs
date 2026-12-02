@@ -2,11 +2,16 @@
 //! 3a: Guthaben (tally), Properties, der Exodus-Kauf (moneyman auf Regtest), Dev-OMNI, Typ 0 (Simple Send), 4 (Send All),
 //! 50 (feste Property). 3b: Crowdsales (51, 53, Teilnahme per Versand, Ablauf am Blockbeginn), Send To Owners (3, v0),
 //! verwaltete Properties (54, 55, 56) und Herausgeberwechsel (70). 3c (dex.rs, mdex.rs, fees.rs; -3c-spec.md): DEx 20/22
-//! mit BTC-Zahlung und Ablauf der Annahmen, MetaDEx 25-28, Gebuehren-Topf, STO v1. Andere Typen (und NFT-Zuteilungen)
-//! werden als "noch nicht umgesetzt" verbucht, ohne den Stand zu aendern.
+//! mit BTC-Zahlung und Ablauf der Annahmen, MetaDEx 25-28, Gebuehren-Topf, STO v1. 3d (activation.rs, nft.rs, freeze.rs;
+//! -3d-spec.md): Aktivierungen 65533-65535 (die Hoehen kommen aus dem Stand), eindeutige Tokens 5/201 und ihre
+//! Zuteilung, Einfrieren 71/72/185/186, Delegierte 73/74, Typ 200.
 //!
-//! Laeuft als BlockSink im Durchlauf des Index (selbe LMDB-Transaktion); jede Aenderung geht ueber den Rueckweg
-//! (store.rs), eine Reorg nimmt also alles genau zurueck.
+//! Laeuft als BlockSink im Durchlauf des Index (selbe LMDB-Transaktion). Reorgs wie Omni Core (Entscheidung des Nutzers
+//! 2026-12-02): was Omni Core aus dem Stand am Abzweig laedt, geht ueber den Rueckweg (store.rs); was es bei einer
+//! normalen Reorg stehen laesst (Schwellen, Buch-Eintraege, NFT-Bereiche, DE-/UE-, Aktivierungen), liegt live ohne
+//! Rueckweg. Eine Reorg ueber 71/72/185/186 ist in Omni Core ein volles Neu-Einlesen (clear_all_state, dann ab dem
+//! Omni-Start neu): hier Weg 2 (pending_work), in Stuecken, aus den rohen Bloecken und den gemerkten Eingaengen (`I`);
+//! der Index traegt so lange keine neuen Bloecke ein (Plan /state/log/omni-index-plan-2026-12-02.md).
 //!
 //! Schluessel in der Tabelle `omni`:
 //!   b + Adresse + 0 + Property u32 BE  -> [Guthaben, Verkaufs-Reserve, Annahme-Reserve, MetaDEx-Reserve] je i64 BE
@@ -26,7 +31,15 @@
 //!   F + Property u32 BE                -> Gebuehren-Topf, i64 BE
 //!   T + Property u32 BE                -> Ausschuettungs-Schwelle, i64 BE (OHNE Rueckweg: Omni Core haelt sie im Speicher)
 //!   E + Property u32 BE                -> die Property hat einen Eintrag im MetaDEx-Buch (OHNE Rueckweg, nach Reorg neu)
-
+//!   A                                  -> Aktivierungs-Stand (JSON: Parameter, ausstehend, erledigt, Hinweise), live
+//!   N + Property + Art + Anfang + Ende -> NFT-Bereich (nft.rs), live
+//!   U + Property u32 BE                -> (leer) Property ist eindeutig ("UE-<id>"), live
+//!   D + Property u32 BE                -> Delegierter + Geschichte ("DE-<id>", freeze.rs), live
+//!   z + Property u32 BE + liveBlock    -> Einfrieren erlaubt ab liveBlock (freeze.rs)
+//!   I + txid                           -> die Eingaenge (Skript, Betrag) einer Transaktion mit Omni-Klasse (Weg 1 merkt sie,
+//!                                         Weg 2 liest sie; ohne Rueckweg, bleiben beim Neu-Einlesen)
+//!   !r                                 -> eine Reorg ueber 71/72/185/186: Neu-Einlesen steht an (ohne Rueckweg)
+//!   !p                                 -> Neu-Einlesen laeuft: der naechste Block, u32 BE (ohne Rueckweg)
 use crate::crowd;
 use crate::decode::{self, Kind, Parsed};
 use crate::params::OmniNet;
@@ -34,7 +47,9 @@ use crate::payload::{interpret, Body, Sp};
 use crate::store::{Batch, Store};
 use arcade_chain::{Block, Tx};
 use chaind_core::mempool::Coin;
+use chaind_core::sink::BlockSource;
 use heed::{Env, RoTxn, RwTxn};
+use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use std::sync::OnceLock;
 
@@ -133,11 +148,12 @@ pub(crate) fn text(b: &[u8]) -> String {
 
 // ------------------------------------------------------------------ Regeln
 
-/// Aktivierungshoehen (rules.cpp: MSC_*_BLOCK und Features) je Netz. Regtest und unser testnet4: alles ab 0 ausser
-/// STO v1, Grant-Effekte und Oekosystem-Kreuzung (999999 wie Omni Core Regtest). Bitcoin: Omni Core Mainnet. Litecoin:
-/// erst mit dem Diff in Etappe 4 (bis dahin nichts).
-#[derive(Clone, Copy)]
+/// Die Parameter von rules.h (MSC_*_BLOCK, *_FEATURE_BLOCK); welche Werte gelten, steht in activation.rs (je Netz, und was
+/// 65534/65533 daraus machen)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Rule {
+    ClassC,
+    Alert,
     Send,
     SendAll,
     Sp,
@@ -147,60 +163,16 @@ pub(crate) enum Rule {
     GrantEffects,
     Crossover,
     NonFungible,
+    Delegated,
     Dex,
     MetaDex,
     DexMath,
     TradeAllPairs,
     Fees,
     FreeDex,
-}
-
-fn activation(net: &OmniNet, r: Rule) -> u32 {
-    if net.test {
-        return match r {
-            Rule::StoV1 | Rule::GrantEffects | Rule::Crossover | Rule::DexMath | Rule::TradeAllPairs | Rule::Fees | Rule::FreeDex => 999_999,
-            _ => 0,
-        };
-    }
-    match (net.chain, r) {
-        ("btc", Rule::Send) => 249_498,
-        ("btc", Rule::SendAll) => 395_000,
-        ("btc", Rule::Sp) => 297_110,
-        ("btc", Rule::ManualSp) => 323_230,
-        ("btc", Rule::Sto) => 342_650,
-        ("btc", Rule::GrantEffects) => 394_500,
-        ("btc", Rule::Crossover) => 395_000,
-        ("btc", Rule::Dex) => 290_630,
-        ("btc", Rule::MetaDex) => 400_000,
-        ("btc", Rule::DexMath) => 395_000,
-        ("btc", Rule::TradeAllPairs) => 438_500,
-        ("btc", Rule::StoV1 | Rule::Fees | Rule::FreeDex) => 999_999,
-        _ => u32::MAX,
-    }
-}
-
-pub(crate) fn feature(net: &OmniNet, height: u32, r: Rule) -> bool {
-    height >= activation(net, r)
-}
-
-/// IsTransactionTypeAllowed (rules.cpp 716-740, Tabelle 34-88): nur die Zeilen der Tabelle, nie Property 0, das
-/// Test-Oekosystem immer
-pub(crate) fn type_allowed(net: &OmniNet, height: u32, property: u32, tx_type: u16, version: u16) -> bool {
-    let rule = match (tx_type, version) {
-        (0, 0) => Rule::Send,
-        (3, 0) => Rule::Sto,
-        (3, 1) => Rule::StoV1,
-        (4, 0) => Rule::SendAll,
-        (50, 0) | (51, 0) | (51, 1) | (53, 0) => Rule::Sp,
-        (54, 0) | (55, 0) | (56, 0) | (70, 0) => Rule::ManualSp,
-        (20, 0) | (20, 1) | (22, 0) => Rule::Dex,
-        (25, 0) | (26, 0) | (27, 0) | (28, 0) => Rule::MetaDex,
-        _ => return false,
-    };
-    if property == 0 {
-        return false;
-    }
-    is_test_eco(property) || feature(net, height, rule)
+    FreezeNotice,
+    AnyData,
+    Bet,
 }
 
 /// Was eine Transaktion mitbringt
@@ -287,11 +259,21 @@ impl Ctx<'_, '_, '_> {
         Ok(self.b.prefix(&pre)?.into_iter().map(|(k, _)| text(&k[pre.len()..])).collect())
     }
 
+    /// getSP: der Eintrag, dazu "unique" aus UE- und der Delegierte aus DE- (dbspinfo.cpp 330-396)
     pub(crate) fn property(&self, id: u32) -> R<Option<Value>> {
-        Ok(self.b.get(&k_id(b'p', &id.to_be_bytes()))?.and_then(|v| serde_json::from_slice(&v).ok()))
+        let Some(mut p) = self.b.get(&k_id(b'p', &id.to_be_bytes()))?.and_then(|v| serde_json::from_slice::<Value>(&v).ok()) else { return Ok(None) };
+        overlay(&mut p, self.b.get(&k_prop(b'U', id, &[]))?.is_some(), self.delegate_entry(id)?);
+        Ok(Some(p))
     }
 
+    /// updateSP: der Eintrag ohne das, was in UE-/DE- steht
     fn put_property(&mut self, id: u32, p: &Value) -> R<()> {
+        let mut p = p.clone();
+        if let Some(o) = p.as_object_mut() {
+            for k in ["unique", "delegate", "historical_delegates"] {
+                o.remove(k);
+            }
+        }
         self.b.put(&k_id(b'p', &id.to_be_bytes()), p.to_string().as_bytes())
     }
 
@@ -479,7 +461,7 @@ impl Ctx<'_, '_, '_> {
 
     /// Typ 0 (logicMath_SimpleSend), danach die Crowdsale-Teilnahme
     fn simple_send(&mut self, t: &TxIn, property: u32, amount: u64, rec: &mut Value) -> R<i32> {
-        if !type_allowed(self.net, self.height, property, 0, t.version) {
+        if !self.type_allowed(self.height, property, 0, t.version)? {
             return Ok(-60022);
         }
         if self.is_nft(property)? {
@@ -504,7 +486,7 @@ impl Ctx<'_, '_, '_> {
 
     /// Typ 3 (logicMath_SendToOwners), Version 0 und 1 (Gebuehr in den Gebuehren-Topf)
     fn send_to_owners(&mut self, t: &TxIn, property: u32, amount: u64, distribution: Option<u32>, rec: &mut Value) -> R<Option<i32>> {
-        if !type_allowed(self.net, self.height, property, 3, t.version) {
+        if !self.type_allowed(self.height, property, 3, t.version)? {
             return Ok(Some(-50022));
         }
         if self.is_nft(property)? {
@@ -594,7 +576,7 @@ impl Ctx<'_, '_, '_> {
     /// Typ 4 (logicMath_SendAll); gibt den Code und die gesendeten (Property, Betrag)
     fn send_all(&mut self, t: &TxIn, ecosystem: u8) -> R<(i32, Vec<(u32, i64)>)> {
         let property = ecosystem as u32;
-        if !type_allowed(self.net, self.height, property, 4, t.version) {
+        if !self.type_allowed(self.height, property, 4, t.version)? {
             return Ok((-83022, vec![]));
         }
         if self.is_nft(property)? {
@@ -639,7 +621,7 @@ impl Ctx<'_, '_, '_> {
         if sp.ecosystem != 1 && sp.ecosystem != 2 {
             return Ok((-40021, None));
         }
-        if !type_allowed(self.net, self.height, sp.ecosystem as u32, 50, t.version) {
+        if !self.type_allowed(self.height, sp.ecosystem as u32, 50, t.version)? {
             return Ok((-40022, None));
         }
         if amount == 0 || amount > MAX_AMOUNT {
@@ -669,10 +651,10 @@ impl Ctx<'_, '_, '_> {
         if sp.ecosystem != 1 && sp.ecosystem != 2 {
             return Ok((-40021, None));
         }
-        if feature(self.net, self.height, Rule::Crossover) && is_test_eco(sp.ecosystem as u32) != is_test_eco(desired) {
+        if self.feature(Rule::Crossover, self.height)? && is_test_eco(sp.ecosystem as u32) != is_test_eco(desired) {
             return Ok((-40050, None));
         }
-        if !type_allowed(self.net, self.height, sp.ecosystem as u32, 51, t.version) {
+        if !self.type_allowed(self.height, sp.ecosystem as u32, 51, t.version)? {
             return Ok((-40022, None));
         }
         if per_unit == 0 || per_unit > MAX_AMOUNT {
@@ -717,7 +699,7 @@ impl Ctx<'_, '_, '_> {
 
     /// Typ 53 (logicMath_CloseCrowdsale): gibt Code und verpassten Bonus
     fn close_crowd(&mut self, t: &TxIn, property: u32) -> R<(i32, i64)> {
-        if !type_allowed(self.net, self.height, property, 53, t.version) {
+        if !self.type_allowed(self.height, property, 53, t.version)? {
             return Ok((-40022, 0));
         }
         if self.is_nft(property)? {
@@ -739,13 +721,13 @@ impl Ctx<'_, '_, '_> {
         if sp.ecosystem != 1 && sp.ecosystem != 2 {
             return Ok((-40021, None));
         }
-        if !type_allowed(self.net, self.height, sp.ecosystem as u32, 54, t.version) {
+        if !self.type_allowed(self.height, sp.ecosystem as u32, 54, t.version)? {
             return Ok((-40022, None));
         }
         if !matches!(sp.prop_type, 1 | 2 | 5) {
             return Ok((-40036, None));
         }
-        if sp.prop_type == 5 && !feature(self.net, self.height, Rule::NonFungible) {
+        if sp.prop_type == 5 && !self.feature(Rule::NonFungible, self.height)? {
             return Ok((-40022, None));
         }
         if sp.name.is_empty() {
@@ -756,15 +738,18 @@ impl Ctx<'_, '_, '_> {
         e["num_tokens"] = json!(0);
         e["fixed"] = json!(false);
         e["manual"] = json!(true);
-        e["unique"] = json!(sp.prop_type == 5);
         self.put_property(id, &e)?;
         self.b.put(&k_id(b'i', t.txid.as_bytes()), &id.to_be_bytes())?;
+        if sp.prop_type == 5 {
+            // putSP: UE-<id>, bei einer normalen Reorg nie zurueckgenommen (live ohne Rueckweg)
+            self.b.put_raw(&k_prop(b'U', id, &[]), &[])?;
+        }
         Ok((0, Some(id)))
     }
 
-    /// Typ 55 (logicMath_GrantTokens); None: eine NFT-Zuteilung, die erst Etappe 3d bucht
-    fn grant(&mut self, t: &TxIn, property: u32, amount: u64, rec: &mut Value) -> R<Option<i32>> {
-        if !type_allowed(self.net, self.height, property, 55, t.version) {
+    /// Typ 55 (logicMath_GrantTokens, tx.cpp 2158-2257); bei einer eindeutigen Property auch die NFT-Bereiche
+    fn grant(&mut self, t: &TxIn, property: u32, amount: u64, data: &[u8], rec: &mut Value) -> R<Option<i32>> {
+        if !self.type_allowed(self.height, property, 55, t.version)? {
             return Ok(Some(-82022));
         }
         if amount == 0 || amount > MAX_AMOUNT {
@@ -778,21 +763,25 @@ impl Ctx<'_, '_, '_> {
             return Ok(Some(-82042));
         }
         let sp = sp.unwrap();
-        // Delegierte (73/74) kommen in Etappe 3d: dann darf nur der Delegierte
-        let delegate = sp["delegate"].as_str().unwrap_or("");
-        let allowed = if delegate.is_empty() { sp["issuer"].as_str() == Some(t.sender) } else { delegate == t.sender };
-        if !allowed {
+        // mit Delegiertem darf nur er, sonst der Herausgeber
+        if !self.may_issue(property, sp["issuer"].as_str(), t.sender)? {
             return Ok(Some(-82043));
         }
         if amount as i64 > i64::MAX - self.total_tokens(property)? {
             return Ok(Some(-82044));
         }
-        if sp["unique"].as_bool() == Some(true) {
-            return Ok(None);
-        }
         self.b.put(&k_prop(b'x', property, t.txid.as_bytes()), json!([amount, 0]).to_string().as_bytes())?;
+        if sp["unique"].as_bool() == Some(true) {
+            let (s, e) = self.nft_create(property, amount as i64, t.receiver, data)?;
+            if !(s > 0 && e > 0 && e >= s) {
+                return Err(format!("omni: NFT-Zuteilung #{property} {s}-{e} (assert im C++)"));
+            }
+            rec["tokenstart"] = json!(s);
+            rec["tokenend"] = json!(e);
+            rec["grantdata"] = json!(text(data));
+        }
         self.add(t.receiver, property, amount as i64)?;
-        if !feature(self.net, self.height, Rule::GrantEffects) {
+        if !self.feature(Rule::GrantEffects, self.height)? {
             if let Some(p) = self.participate(t, property, amount as i64)? {
                 rec["crowdsale"] = p;
             }
@@ -803,7 +792,7 @@ impl Ctx<'_, '_, '_> {
 
     /// Typ 56 (logicMath_RevokeTokens): jeder Inhaber kann eigene Einheiten verbrennen
     fn revoke(&mut self, t: &TxIn, property: u32, amount: u64) -> R<i32> {
-        if !type_allowed(self.net, self.height, property, 56, t.version) {
+        if !self.type_allowed(self.height, property, 56, t.version)? {
             return Ok(-82022);
         }
         if self.is_nft(property)? {
@@ -830,7 +819,7 @@ impl Ctx<'_, '_, '_> {
     /// Typ 70 (logicMath_ChangeIssuer): auch feste und Crowdsale-Properties; der Empfaenger ist die Referenz (ohne
     /// Vorgabe)
     fn change_issuer(&mut self, t: &TxIn, property: u32, reference: &str) -> R<i32> {
-        if !type_allowed(self.net, self.height, property, 70, t.version) {
+        if !self.type_allowed(self.height, property, 70, t.version)? {
             return Ok(-82022);
         }
         if self.is_nft(property)? {
@@ -869,7 +858,13 @@ pub fn reason(code: i32) -> &'static str {
     match code {
         0 => "",
         -9003 => "Sender is frozen for the property",
-        -60022 | -83022 | -40022 | -50022 | -82022 => "Transaction type or version not permitted",
+        -9022 | -60022 | -83022 | -40022 | -50022 | -82022 => "Transaction type or version not permitted",
+        -9051 => "Sender is not authorized",
+        -9054 => "Activation failed",
+        -82047 => "Freezing is not enabled for the property",
+        -82048 => "Address is not frozen",
+        -82049 => "Freezing is already enabled for the property",
+        -82050 => "Address is already frozen",
         -60023 | -40023 | -50023 | -82023 => "Value out of range or zero",
         -60024 | -50024 | -82024 => "Property does not exist",
         -60025 | -50025 | -82025 => "Sender has insufficient balance",
@@ -918,6 +913,53 @@ pub fn reason(code: i32) -> &'static str {
     }
 }
 
+/// getSP: "unique" aus UE-, der Delegierte und seine Geschichte aus DE-
+fn overlay(p: &mut Value, unique: bool, d: Option<Value>) {
+    p["unique"] = json!(unique);
+    let d = d.unwrap_or_else(|| json!({"delegate": "", "historical_delegates": []}));
+    p["delegate"] = d["delegate"].clone();
+    p["historical_delegates"] = d["historical_delegates"].clone();
+}
+
+
+/// Die Typen, deren Eintrag (gueltig oder nicht) eine Reorg zum vollen Neu-Einlesen macht (CheckForFreezeTxs)
+const FREEZE_TYPES: [u64; 4] = [71, 72, 185, 186];
+
+/// Weg 2 in Stuecken: hoechstens so viele Bloecke bzw. so lange je Schreib-Transaktion
+/// (in den Tests klein, damit das Neu-Einlesen in mehreren Stuecken laeuft)
+const REPARSE_BLOCKS: u32 = if cfg!(test) { 7 } else { 2000 };
+const REPARSE_TIME: Duration = Duration::from_secs(5);
+
+/// Woher die Eingaenge kommen: aus dem gemeinsamen Indexlauf (Weg 1, werden gemerkt) oder aus dem Gemerkten (Weg 2)
+enum Inputs<'a> {
+    Live(&'a [Vec<Coin>]),
+    Stored,
+}
+
+/// I-Eintrag: Anzahl u32 BE, je Eingang Betrag u64 BE, Skriptlaenge u32 BE, Skript
+fn encode_inputs(coins: &[(Vec<u8>, u64)]) -> Vec<u8> {
+    let mut v = (coins.len() as u32).to_be_bytes().to_vec();
+    for (script, value) in coins {
+        v.extend(value.to_be_bytes());
+        v.extend((script.len() as u32).to_be_bytes());
+        v.extend(script);
+    }
+    v
+}
+
+fn decode_inputs(v: &[u8]) -> Option<Vec<(Vec<u8>, u64)>> {
+    let n = u32::from_be_bytes(v.get(..4)?.try_into().ok()?) as usize;
+    let mut p = 4;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let value = u64::from_be_bytes(v.get(p..p + 8)?.try_into().ok()?);
+        let len = u32::from_be_bytes(v.get(p + 8..p + 12)?.try_into().ok()?) as usize;
+        out.push((v.get(p + 12..p + 12 + len)?.to_vec(), value));
+        p += 12 + len;
+    }
+    (p == v.len()).then_some(out)
+}
+
 // ------------------------------------------------------------------ Der Zusatz-Index
 
 pub struct OmniSink {
@@ -937,6 +979,290 @@ impl OmniSink {
         self
     }
 
+    /// Ein Block (mastercore_handler_block_begin, _tx, _block_end); die Eingaenge aus dem Indexlauf oder dem Gemerkten
+    fn apply(&self, w: &mut RwTxn, block: &Block, height: u32, inputs: Inputs) -> R<()> {
+        let (_, store) = self.db()?;
+        if height > UNDO_KEEP {
+            store.forget_block(w, height - UNDO_KEEP)?;
+        }
+        // ein Neu-Einlesen muss fertig sein, bevor der Indexlauf einen neuen Block bringt (pending_work)
+        if matches!(inputs, Inputs::Live(_)) && (store.get(w, b"!r")?.is_some() || store.get(w, b"!p")?.is_some()) {
+            return Err("omni: ein Neu-Einlesen steht aus, der Index haette warten muessen".into());
+        }
+        let mut b = store.batch(w, height);
+        let g = globals_from(b.get(b"g")?);
+        let mut c = Ctx { b: &mut b, net: self.net, g, height, time: block.header.time, block_hash: block.id.to_hex() };
+        // Blockbeginn: Aktivierungen, die jetzt gelten; abgelaufene Crowdsales (im Rueckweg dieses Blocks)
+        c.check_live_activations()?;
+        c.expire_crowds()?;
+        let mut found = Vec::new();
+        if height >= self.net.start {
+            for (idx, tx) in block.txs.iter().enumerate() {
+                // NULLDATA_BLOCK, wie er vor dieser Transaktion gilt (Feature 1)
+                let nulldata = c.param(Rule::ClassC)?;
+                // die Eingaenge liest Omni nur bei einer Omni-Klasse: genau dann merkt Weg 1 sie, und Weg 2 nimmt sie von dort
+                if decode::class_at(self.net, tx, height, nulldata).is_none() {
+                    continue;
+                }
+                let ik = k_id(b'I', tx.txid.to_hex().as_bytes());
+                let coins: Vec<(Vec<u8>, u64)> = match inputs {
+                    Inputs::Live(spent) => {
+                        let coins: Vec<(Vec<u8>, u64)> = spent.get(idx).map(|v| v.iter().map(|c| (c.script.clone(), c.value)).collect()).unwrap_or_default();
+                        c.b.put_raw(&ik, &encode_inputs(&coins))?;
+                        coins
+                    }
+                    Inputs::Stored => {
+                        let v = c.b.get(&ik)?.ok_or_else(|| format!("omni: Neu-Einlesen: die Eingaenge von {} (Block {height}) fehlen", tx.txid.to_hex()))?;
+                        decode_inputs(&v).ok_or_else(|| format!("omni: gemerkte Eingaenge von {} unlesbar", tx.txid.to_hex()))?
+                    }
+                };
+                let Some(p) = decode::parse_at(self.net, tx, &coins, height, nulldata) else { continue };
+                let sender = match &p {
+                    Parsed::Omni(f) => f.sender.clone(),
+                    Parsed::DexPayment { sender, .. } => sender.clone(),
+                };
+                c.purchase(tx, &sender)?;
+                let txid = tx.txid.to_hex();
+                // rc 1 (Class A ohne Paket): moegliche DEx-Zahlungen (HandleDExPayments)
+                let f = match p {
+                    Parsed::Omni(f) => f,
+                    Parsed::DexPayment { .. } => {
+                        let purchases = c.dex_payments(tx, &sender)?;
+                        if !purchases.is_empty() {
+                            let rec = json!({"txid": txid, "block": height, "idx": idx, "type": "dex_payment", "sender": sender, "purchases": purchases});
+                            c.b.put(&k_id(b't', txid.as_bytes()), rec.to_string().as_bytes())?;
+                            found.push(txid);
+                        }
+                        continue;
+                    }
+                };
+                // -9002: nicht lesbar, wird nicht verbucht
+                let Some(pk) = interpret(self.net, &f.payload) else { continue };
+                // 0, 4, 5, 55: ohne Referenz an sich selbst; 22, 70, 73, 74 nehmen die Referenz, wie sie ist
+                let raw_ref = matches!(pk.body, Body::DexAccept { .. } | Body::AddDelegate { .. } | Body::RemoveDelegate { .. });
+                let receiver = if f.reference.is_empty() && !raw_ref { sender.clone() } else { f.reference.clone() };
+                let t = TxIn { txid: &txid, idx, version: pk.version, sender: &sender, receiver: &receiver };
+                let mut rec = json!({
+                    "txid": txid, "block": height, "idx": idx, "type": pk.tx_type, "version": pk.version,
+                    "sender": sender, "reference": f.reference, "class": format!("{:?}", f.class), "fee": f.fee,
+                });
+                let code: Option<i32> = match (&pk.body, frozen_property(&pk.body)) {
+                    (_, Some(fp)) if c.frozen(&sender, fp)? => Some(-9003),
+                    (Body::SimpleSend { property, amount }, _) => {
+                        rec["receiver"] = json!(receiver);
+                        rec["property"] = json!(property);
+                        rec["amount"] = json!(amount);
+                        Some(c.simple_send(&t, *property, *amount, &mut rec)?)
+                    }
+                    (Body::SendToOwners { property, amount, distribution_property }, _) => {
+                        rec["property"] = json!(property);
+                        rec["amount"] = json!(amount);
+                        if let Some(d) = distribution_property {
+                            rec["distribution_property"] = json!(d);
+                        }
+                        c.send_to_owners(&t, *property, *amount, *distribution_property, &mut rec)?
+                    }
+                    (Body::SendAll { ecosystem }, _) => {
+                        rec["receiver"] = json!(receiver);
+                        rec["ecosystem"] = json!(ecosystem);
+                        let (code, sent) = c.send_all(&t, *ecosystem)?;
+                        rec["subsends"] = json!(sent.iter().map(|(p, a)| json!({"property": p, "amount": a})).collect::<Vec<_>>());
+                        rec["amount"] = json!(sent.len());
+                        Some(code)
+                    }
+                    (Body::CreateFixed { sp, amount }, _) => {
+                        rec["amount"] = json!(amount);
+                        rec["ecosystem"] = json!(sp.ecosystem);
+                        let (code, id) = c.create_fixed(&t, sp, *amount)?;
+                        if let Some(id) = id {
+                            rec["property"] = json!(id);
+                        }
+                        Some(code)
+                    }
+                    (Body::CreateCrowdsale { sp, property_desired, tokens_per_unit, deadline, early_bird, issuer_percentage }, _) => {
+                        rec["amount"] = json!(tokens_per_unit);
+                        rec["ecosystem"] = json!(sp.ecosystem);
+                        rec["property_desired"] = json!(property_desired);
+                        rec["tokens_per_unit"] = json!(tokens_per_unit);
+                        rec["deadline"] = json!(deadline);
+                        rec["early_bird"] = json!(early_bird);
+                        rec["issuer_percentage"] = json!(issuer_percentage);
+                        let (code, id) = c.create_crowd(&t, sp, *property_desired, *tokens_per_unit, *deadline, *early_bird, *issuer_percentage)?;
+                        if let Some(id) = id {
+                            rec["property"] = json!(id);
+                        }
+                        Some(code)
+                    }
+                    (Body::CloseCrowdsale { property }, _) => {
+                        rec["property"] = json!(property);
+                        rec["amount"] = json!(0);
+                        let (code, missed) = c.close_crowd(&t, *property)?;
+                        if code == 0 {
+                            rec["missed_tokens"] = json!(missed);
+                        }
+                        Some(code)
+                    }
+                    (Body::CreateManaged { sp }, _) => {
+                        rec["amount"] = json!(0);
+                        rec["ecosystem"] = json!(sp.ecosystem);
+                        let (code, id) = c.create_managed(&t, sp)?;
+                        if let Some(id) = id {
+                            rec["property"] = json!(id);
+                        }
+                        Some(code)
+                    }
+                    (Body::Grant { property, amount, data }, _) => {
+                        rec["receiver"] = json!(receiver);
+                        rec["property"] = json!(property);
+                        rec["amount"] = json!(amount);
+                        c.grant(&t, *property, *amount, data, &mut rec)?
+                    }
+                    (Body::Revoke { property, amount }, _) => {
+                        rec["property"] = json!(property);
+                        rec["amount"] = json!(amount);
+                        Some(c.revoke(&t, *property, *amount)?)
+                    }
+                    (Body::ChangeIssuer { property }, _) => {
+                        rec["receiver"] = json!(f.reference);
+                        rec["property"] = json!(property);
+                        rec["amount"] = json!(0);
+                        Some(c.change_issuer(&t, *property, &f.reference)?)
+                    }
+                    (Body::DexSellOffer { property, amount_for_sale, amount_desired, block_time_limit, min_fee, subaction }, _) => {
+                        rec["property"] = json!(property);
+                        rec["amount"] = json!(amount_for_sale);
+                        rec["bitcoin_desired"] = json!(*amount_desired as i64);
+                        rec["time_limit"] = json!(block_time_limit);
+                        rec["fee_required"] = json!(*min_fee as i64);
+                        Some(c.trade_offer(&t, *property, *amount_for_sale, *amount_desired, *block_time_limit, *min_fee, subaction.unwrap_or(0), &mut rec)?)
+                    }
+                    (Body::DexAccept { property, amount }, _) => {
+                        rec["receiver"] = json!(f.reference);
+                        rec["property"] = json!(property);
+                        rec["amount"] = json!(amount);
+                        Some(c.accept_offer(&t, *property, *amount, f.fee as i64, &mut rec)?)
+                    }
+                    (Body::MetaDexTrade { property, amount, desired_property, desired_amount }, _) => {
+                        rec["property"] = json!(property);
+                        rec["amount"] = json!(amount);
+                        rec["desired_property"] = json!(desired_property);
+                        rec["desired_amount"] = json!(desired_amount);
+                        Some(c.metadex_trade(&t, *property, *amount, *desired_property, *desired_amount, &mut rec)?)
+                    }
+                    (Body::MetaDexCancelPrice { property, amount, desired_property, desired_amount }, _) => {
+                        rec["property"] = json!(property);
+                        rec["amount"] = json!(amount);
+                        rec["desired_property"] = json!(desired_property);
+                        rec["desired_amount"] = json!(desired_amount);
+                        Some(c.metadex_cancel_price(&t, *property, *amount, *desired_property, *desired_amount, &mut rec)?)
+                    }
+                    (Body::MetaDexCancelPair { property, desired_property }, _) => {
+                        rec["property"] = json!(property);
+                        rec["desired_property"] = json!(desired_property);
+                        rec["amount"] = json!(0);
+                        Some(c.metadex_cancel_pair(&t, *property, *desired_property, &mut rec)?)
+                    }
+                    (Body::MetaDexCancelEcosystem { ecosystem }, _) => {
+                        rec["ecosystem"] = json!(ecosystem);
+                        rec["amount"] = json!(0);
+                        Some(c.metadex_cancel_all(&t, *ecosystem, &mut rec)?)
+                    }
+                    (Body::SendNonFungible { property, token_start, token_end }, _) => {
+                        rec["receiver"] = json!(receiver);
+                        rec["property"] = json!(property);
+                        rec["tokenstart"] = json!(token_start);
+                        rec["tokenend"] = json!(token_end);
+                        Some(c.send_nft(&t, *property, *token_start, *token_end)?)
+                    }
+                    (Body::SetNonFungibleData { property, token_start, token_end, issuer_data, data }, _) => {
+                        rec["property"] = json!(property);
+                        rec["tokenstart"] = json!(token_start);
+                        rec["tokenend"] = json!(token_end);
+                        rec["issuer_data"] = json!(issuer_data);
+                        rec["data"] = json!(text(data));
+                        rec["amount"] = json!(0);
+                        Some(c.set_nft_data(&t, *property, *token_start, *token_end, *issuer_data, data)?)
+                    }
+                    (Body::EnableFreezing { property }, _) => {
+                        rec["property"] = json!(property);
+                        rec["amount"] = json!(0);
+                        Some(c.enable_freezing(&t, *property)?)
+                    }
+                    (Body::DisableFreezing { property }, _) => {
+                        rec["property"] = json!(property);
+                        rec["amount"] = json!(0);
+                        Some(c.disable_freezing(&t, *property)?)
+                    }
+                    (Body::Freeze { property, amount, address }, _) | (Body::Unfreeze { property, amount, address }, _) => {
+                        let freeze = matches!(pk.body, Body::Freeze { .. });
+                        rec["receiver"] = json!(address);
+                        rec["property"] = json!(property);
+                        rec["amount"] = json!(amount);
+                        Some(c.freeze_tokens(&t, *property, address, freeze)?)
+                    }
+                    (Body::AddDelegate { property }, _) | (Body::RemoveDelegate { property }, _) => {
+                        rec["receiver"] = json!(f.reference);
+                        rec["property"] = json!(property);
+                        rec["amount"] = json!(0);
+                        Some(if matches!(pk.body, Body::AddDelegate { .. }) { c.add_delegate(&t, *property)? } else { c.remove_delegate(&t, *property)? })
+                    }
+                    (Body::AnyData { .. }, _) => {
+                        rec["amount"] = json!(0);
+                        Some(if c.type_allowed(height, 0, 200, pk.version)? { 0 } else { -84022 })
+                    }
+                    (Body::Activation { feature, activation_block, min_client_version }, _) => {
+                        rec["feature_id"] = json!(feature);
+                        rec["activation_block"] = json!(activation_block);
+                        rec["min_client_version"] = json!(min_client_version);
+                        rec["amount"] = json!(0);
+                        Some(c.activation(&t, *feature, *activation_block, *min_client_version, &mut rec)?)
+                    }
+                    (Body::Deactivation { feature }, _) => {
+                        rec["feature_id"] = json!(feature);
+                        rec["amount"] = json!(0);
+                        Some(c.deactivation(&t, *feature)?)
+                    }
+                    (Body::Alert { alert_type, expiry, message }, _) => {
+                        rec["alert_type"] = json!(alert_type);
+                        rec["alert_expiry"] = json!(expiry);
+                        rec["alert_message"] = json!(text(message));
+                        rec["amount"] = json!(0);
+                        Some(c.alert(&t, *alert_type, *expiry, &text(message), &mut rec)?)
+                    }
+                };
+                match code {
+                    Some(code) => {
+                        rec["valid"] = json!(code == 0);
+                        rec["code"] = json!(code);
+                        if code != 0 {
+                            rec["invalidreason"] = json!(reason(code));
+                        }
+                    }
+                    // seit 3d hat jeder Typ ein Urteil
+                    None => return Err(format!("omni: kein Urteil fuer {txid} (Typ {})", pk.tx_type)),
+                }
+                c.b.put(&k_id(b't', txid.as_bytes()), rec.to_string().as_bytes())?;
+                found.push(txid);
+            }
+        }
+        // Blockende (mastercore_handler_block_end): abgelaufene Annahmen, Dev-OMNI, abgelaufene Hinweise, die NFT-Pruefung
+        c.expire_accepts()?;
+        if self.dev_omni && self.net.dev_omni {
+            c.dev_omni()?;
+        }
+        c.expire_alerts()?;
+        c.nft_sanity()?;
+        let g = c.g;
+        if g != globals_from(b.get(b"g")?) {
+            let j = json!({"next_main": g.next_main, "next_test": g.next_test, "exodus_prev": g.exodus_prev});
+            b.put(b"g", j.to_string().as_bytes())?;
+        }
+        if !found.is_empty() {
+            b.put(&k_id(b'h', &height.to_be_bytes()), serde_json::to_string(&found).unwrap().as_bytes())?;
+        }
+        Ok(())
+    }
+
     fn db(&self) -> R<&(Env, Store)> {
         self.db.get().ok_or_else(|| "omni: nicht geoeffnet".to_string())
     }
@@ -946,6 +1272,17 @@ impl OmniSink {
         let (env, s) = self.db()?;
         let r = env.read_txn().map_err(|e| e.to_string())?;
         f(s, &r)
+    }
+
+    /// Alle Eintraege (fuer den Vergleich Weg 1 = Weg 2 in den Tests)
+    #[cfg(test)]
+    pub(crate) fn dump(&self) -> R<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.read(|s, r| s.all(r))
+    }
+
+    /// Steht ein Neu-Einlesen an oder laeuft es (Weg 2)?
+    pub fn reparse_pending(&self) -> R<bool> {
+        self.read(|s, r| Ok(s.get(r, b"!r")?.is_some() || s.get(r, b"!p")?.is_some()))
     }
 
     pub fn balance(&self, addr: &str, prop: u32) -> R<i64> {
@@ -967,7 +1304,37 @@ impl OmniSink {
     }
 
     pub fn property(&self, id: u32) -> R<Option<Value>> {
-        self.read(|s, r| Ok(s.get(r, &k_id(b'p', &id.to_be_bytes()))?.and_then(|v| serde_json::from_slice(&v).ok())))
+        self.read(|s, r| {
+            let Some(mut p) = s.get(r, &k_id(b'p', &id.to_be_bytes()))?.and_then(|v| serde_json::from_slice::<Value>(&v).ok()) else { return Ok(None) };
+            let d = s.get(r, &crate::freeze::k_delegate(id))?.and_then(|v| serde_json::from_slice(&v).ok());
+            overlay(&mut p, s.get(r, &k_prop(b'U', id, &[]))?.is_some(), d);
+            Ok(Some(p))
+        })
+    }
+
+    /// Der Aktivierungs-Stand: {"params": {Feature: Block}, "pending", "completed", "alerts"}
+    pub fn activations(&self) -> R<Value> {
+        Ok(self.json_at(crate::activation::K_ACT)?.unwrap_or_else(|| json!({"params": {}, "pending": [], "completed": [], "alerts": []})))
+    }
+
+    /// Die NFT-Bereiche einer Property und Art (b'R' Eigentuemer, b'G' Zuteilung, b'I' Herausgeber, b'H' Halter) in
+    /// Schluessel-Reihenfolge: (Anfang, Ende, Wert)
+    pub fn nft_ranges(&self, prop: u32, ty: u8) -> R<Vec<(i64, i64, String)>> {
+        self.read(|s, r| Ok(s.prefix(r, &crate::nft::k_nft_pre(prop, ty))?.into_iter().map(|(k, v)| {
+            let (a, b) = crate::nft::nft_bounds(&k);
+            (a, b, text(&v))
+        }).collect()))
+    }
+
+    /// (Adresse, Property) eingefroren
+    pub fn frozen(&self, addr: &str, prop: u32) -> R<bool> {
+        self.read(|s, r| Ok(s.get(r, &k_addr(b'f', addr, prop))?.is_some()))
+    }
+
+    /// Die liveBlocks, ab denen Einfrieren fuer die Property erlaubt ist
+    pub fn freezing(&self, prop: u32) -> R<Vec<u32>> {
+        let pre = k_prop(b'z', prop, &[]);
+        self.read(|s, r| Ok(s.prefix(r, &pre)?.into_iter().map(|(k, _)| u32::from_be_bytes(k[5..9].try_into().unwrap())).collect()))
     }
 
     /// Der laufende Crowdsale einer Adresse
@@ -1129,6 +1496,8 @@ fn frozen_property(body: &Body) -> Option<u32> {
         Body::CloseCrowdsale { property } | Body::Grant { property, .. } | Body::Revoke { property, .. } | Body::ChangeIssuer { property } => *property,
         Body::DexSellOffer { property, .. } | Body::DexAccept { property, .. } | Body::MetaDexTrade { property, .. } | Body::MetaDexCancelPrice { property, .. } | Body::MetaDexCancelPair { property, .. } => *property,
         Body::MetaDexCancelEcosystem { ecosystem } => *ecosystem as u32,
+        Body::SendNonFungible { property, .. } | Body::SetNonFungibleData { property, .. } | Body::EnableFreezing { property } | Body::DisableFreezing { property } | Body::AddDelegate { property } | Body::RemoveDelegate { property } | Body::Freeze { property, .. } | Body::Unfreeze { property, .. } => *property,
+        // 200, 65533-65535: Property 0, nie eingefroren
         _ => return None,
     })
 }
@@ -1145,205 +1514,47 @@ impl chaind_core::sink::BlockSink for OmniSink {
     }
 
     fn connect(&self, w: &mut RwTxn, block: &Block, height: u32, spent: &[Vec<Coin>]) -> R<()> {
+        self.apply(w, block, height, Inputs::Live(spent))
+    }
+
+    /// Weg 2 (RewindDBsAndState nach einer Reorg ueber 71/72/185/186): clear_all_state (stehen bleiben die Schwellen T,
+    /// die Omni Core nicht loescht, und die gemerkten Eingaenge I), dann msc_initial_scan ab dem Omni-Start bis zum Block,
+    /// den der Index haelt; in Stuecken
+    fn pending_work(&self, w: &mut RwTxn, blocks: &dyn BlockSource, indexed: u32) -> R<bool> {
         let (_, store) = self.db()?;
-        if height > UNDO_KEEP {
-            store.forget_block(w, height - UNDO_KEEP)?;
+        if store.get(w, b"!r")?.is_some() {
+            store.clear_except(w, &[&b"T"[..], b"I"])?;
+            store.put_raw(w, b"!p", &self.net.start.max(1).to_be_bytes())?;
         }
-        let mut b = store.batch(w, height);
-        let g = globals_from(b.get(b"g")?);
-        let mut c = Ctx { b: &mut b, net: self.net, g, height, time: block.header.time, block_hash: block.id.to_hex() };
-        // Blockbeginn: abgelaufene Crowdsales (im Rueckweg dieses Blocks)
-        c.expire_crowds()?;
-        let mut found = Vec::new();
-        if height >= self.net.start {
-            for (idx, tx) in block.txs.iter().enumerate() {
-                let coins: Vec<(Vec<u8>, u64)> = spent.get(idx).map(|v| v.iter().map(|c| (c.script.clone(), c.value)).collect()).unwrap_or_default();
-                let Some(p) = decode::parse(self.net, tx, &coins, height) else { continue };
-                let sender = match &p {
-                    Parsed::Omni(f) => f.sender.clone(),
-                    Parsed::DexPayment { sender, .. } => sender.clone(),
-                };
-                c.purchase(tx, &sender)?;
-                let txid = tx.txid.to_hex();
-                // rc 1 (Class A ohne Paket): moegliche DEx-Zahlungen (HandleDExPayments)
-                let f = match p {
-                    Parsed::Omni(f) => f,
-                    Parsed::DexPayment { .. } => {
-                        let purchases = c.dex_payments(tx, &sender)?;
-                        if !purchases.is_empty() {
-                            let rec = json!({"txid": txid, "block": height, "idx": idx, "type": "dex_payment", "sender": sender, "purchases": purchases});
-                            c.b.put(&k_id(b't', txid.as_bytes()), rec.to_string().as_bytes())?;
-                            found.push(txid);
-                        }
-                        continue;
-                    }
-                };
-                // -9002: nicht lesbar, wird nicht verbucht
-                let Some(pk) = interpret(self.net, &f.payload) else { continue };
-                // 0, 4, 55: ohne Referenz an sich selbst; 22 und 70 nehmen die Referenz, wie sie ist
-                let receiver = if f.reference.is_empty() && !matches!(pk.body, Body::DexAccept { .. }) { sender.clone() } else { f.reference.clone() };
-                let t = TxIn { txid: &txid, idx, version: pk.version, sender: &sender, receiver: &receiver };
-                let mut rec = json!({
-                    "txid": txid, "block": height, "idx": idx, "type": pk.tx_type, "version": pk.version,
-                    "sender": sender, "reference": f.reference, "class": format!("{:?}", f.class), "fee": f.fee,
-                });
-                let code: Option<i32> = match (&pk.body, frozen_property(&pk.body)) {
-                    (_, Some(fp)) if c.frozen(&sender, fp)? => Some(-9003),
-                    (Body::SimpleSend { property, amount }, _) => {
-                        rec["receiver"] = json!(receiver);
-                        rec["property"] = json!(property);
-                        rec["amount"] = json!(amount);
-                        Some(c.simple_send(&t, *property, *amount, &mut rec)?)
-                    }
-                    (Body::SendToOwners { property, amount, distribution_property }, _) => {
-                        rec["property"] = json!(property);
-                        rec["amount"] = json!(amount);
-                        if let Some(d) = distribution_property {
-                            rec["distribution_property"] = json!(d);
-                        }
-                        c.send_to_owners(&t, *property, *amount, *distribution_property, &mut rec)?
-                    }
-                    (Body::SendAll { ecosystem }, _) => {
-                        rec["receiver"] = json!(receiver);
-                        rec["ecosystem"] = json!(ecosystem);
-                        let (code, sent) = c.send_all(&t, *ecosystem)?;
-                        rec["subsends"] = json!(sent.iter().map(|(p, a)| json!({"property": p, "amount": a})).collect::<Vec<_>>());
-                        rec["amount"] = json!(sent.len());
-                        Some(code)
-                    }
-                    (Body::CreateFixed { sp, amount }, _) => {
-                        rec["amount"] = json!(amount);
-                        rec["ecosystem"] = json!(sp.ecosystem);
-                        let (code, id) = c.create_fixed(&t, sp, *amount)?;
-                        if let Some(id) = id {
-                            rec["property"] = json!(id);
-                        }
-                        Some(code)
-                    }
-                    (Body::CreateCrowdsale { sp, property_desired, tokens_per_unit, deadline, early_bird, issuer_percentage }, _) => {
-                        rec["amount"] = json!(tokens_per_unit);
-                        rec["ecosystem"] = json!(sp.ecosystem);
-                        rec["property_desired"] = json!(property_desired);
-                        rec["tokens_per_unit"] = json!(tokens_per_unit);
-                        rec["deadline"] = json!(deadline);
-                        rec["early_bird"] = json!(early_bird);
-                        rec["issuer_percentage"] = json!(issuer_percentage);
-                        let (code, id) = c.create_crowd(&t, sp, *property_desired, *tokens_per_unit, *deadline, *early_bird, *issuer_percentage)?;
-                        if let Some(id) = id {
-                            rec["property"] = json!(id);
-                        }
-                        Some(code)
-                    }
-                    (Body::CloseCrowdsale { property }, _) => {
-                        rec["property"] = json!(property);
-                        rec["amount"] = json!(0);
-                        let (code, missed) = c.close_crowd(&t, *property)?;
-                        if code == 0 {
-                            rec["missed_tokens"] = json!(missed);
-                        }
-                        Some(code)
-                    }
-                    (Body::CreateManaged { sp }, _) => {
-                        rec["amount"] = json!(0);
-                        rec["ecosystem"] = json!(sp.ecosystem);
-                        let (code, id) = c.create_managed(&t, sp)?;
-                        if let Some(id) = id {
-                            rec["property"] = json!(id);
-                        }
-                        Some(code)
-                    }
-                    (Body::Grant { property, amount, .. }, _) => {
-                        rec["receiver"] = json!(receiver);
-                        rec["property"] = json!(property);
-                        rec["amount"] = json!(amount);
-                        c.grant(&t, *property, *amount, &mut rec)?
-                    }
-                    (Body::Revoke { property, amount }, _) => {
-                        rec["property"] = json!(property);
-                        rec["amount"] = json!(amount);
-                        Some(c.revoke(&t, *property, *amount)?)
-                    }
-                    (Body::ChangeIssuer { property }, _) => {
-                        rec["receiver"] = json!(f.reference);
-                        rec["property"] = json!(property);
-                        rec["amount"] = json!(0);
-                        Some(c.change_issuer(&t, *property, &f.reference)?)
-                    }
-                    (Body::DexSellOffer { property, amount_for_sale, amount_desired, block_time_limit, min_fee, subaction }, _) => {
-                        rec["property"] = json!(property);
-                        rec["amount"] = json!(amount_for_sale);
-                        rec["bitcoin_desired"] = json!(*amount_desired as i64);
-                        rec["time_limit"] = json!(block_time_limit);
-                        rec["fee_required"] = json!(*min_fee as i64);
-                        Some(c.trade_offer(&t, *property, *amount_for_sale, *amount_desired, *block_time_limit, *min_fee, subaction.unwrap_or(0), &mut rec)?)
-                    }
-                    (Body::DexAccept { property, amount }, _) => {
-                        rec["receiver"] = json!(f.reference);
-                        rec["property"] = json!(property);
-                        rec["amount"] = json!(amount);
-                        Some(c.accept_offer(&t, *property, *amount, f.fee as i64, &mut rec)?)
-                    }
-                    (Body::MetaDexTrade { property, amount, desired_property, desired_amount }, _) => {
-                        rec["property"] = json!(property);
-                        rec["amount"] = json!(amount);
-                        rec["desired_property"] = json!(desired_property);
-                        rec["desired_amount"] = json!(desired_amount);
-                        Some(c.metadex_trade(&t, *property, *amount, *desired_property, *desired_amount, &mut rec)?)
-                    }
-                    (Body::MetaDexCancelPrice { property, amount, desired_property, desired_amount }, _) => {
-                        rec["property"] = json!(property);
-                        rec["amount"] = json!(amount);
-                        rec["desired_property"] = json!(desired_property);
-                        rec["desired_amount"] = json!(desired_amount);
-                        Some(c.metadex_cancel_price(&t, *property, *amount, *desired_property, *desired_amount, &mut rec)?)
-                    }
-                    (Body::MetaDexCancelPair { property, desired_property }, _) => {
-                        rec["property"] = json!(property);
-                        rec["desired_property"] = json!(desired_property);
-                        rec["amount"] = json!(0);
-                        Some(c.metadex_cancel_pair(&t, *property, *desired_property, &mut rec)?)
-                    }
-                    (Body::MetaDexCancelEcosystem { ecosystem }, _) => {
-                        rec["ecosystem"] = json!(ecosystem);
-                        rec["amount"] = json!(0);
-                        Some(c.metadex_cancel_all(&t, *ecosystem, &mut rec)?)
-                    }
-                    _ => None,
-                };
-                match code {
-                    Some(code) => {
-                        rec["valid"] = json!(code == 0);
-                        rec["code"] = json!(code);
-                        if code != 0 {
-                            rec["invalidreason"] = json!(reason(code));
-                        }
-                    }
-                    // ein Typ (oder Fall), den es hier noch nicht gibt: verbucht, aber ohne Urteil (der Stand ist ab
-                    // hier nicht mehr sicher wie Omni Core)
-                    None => rec["unimplemented"] = json!(true),
-                }
-                c.b.put(&k_id(b't', txid.as_bytes()), rec.to_string().as_bytes())?;
-                found.push(txid);
-            }
+        let Some(next) = store.get(w, b"!p")? else { return Ok(false) };
+        let mut h = u32::from_be_bytes(next.as_slice().try_into().map_err(|_| "omni: !p unlesbar".to_string())?);
+        let t0 = Instant::now();
+        let mut n = 0;
+        while h <= indexed && n < REPARSE_BLOCKS && t0.elapsed() < REPARSE_TIME {
+            let b = blocks.block(h).ok_or_else(|| format!("omni: Neu-Einlesen: Block {h} ist nicht da"))?;
+            self.apply(w, &b, h, Inputs::Stored)?;
+            h += 1;
+            n += 1;
         }
-        // Blockende (mastercore_handler_block_end): erst abgelaufene Annahmen, dann Dev-OMNI
-        c.expire_accepts()?;
-        if self.dev_omni && self.net.dev_omni {
-            c.dev_omni()?;
+        if h > indexed {
+            store.delete_raw(w, b"!p")?;
+            return Ok(false);
         }
-        let g = c.g;
-        if g != globals_from(b.get(b"g")?) {
-            let j = json!({"next_main": g.next_main, "next_test": g.next_test, "exodus_prev": g.exodus_prev});
-            b.put(b"g", j.to_string().as_bytes())?;
-        }
-        if !found.is_empty() {
-            b.put(&k_id(b'h', &height.to_be_bytes()), serde_json::to_string(&found).unwrap().as_bytes())?;
-        }
-        Ok(())
+        store.put_raw(w, b"!p", &h.to_be_bytes())?;
+        Ok(true)
     }
 
     fn disconnect(&self, w: &mut RwTxn, height: u32) -> R<()> {
         let (_, store) = self.db()?;
+        // CheckForFreezeTxs: ein Eintrag 71/72/185/186 (gueltig oder nicht) in einem zurueckgenommenen Block macht die
+        // Reorg in Omni Core zum vollen Neu-Einlesen (am naechsten Blockbeginn)
+        let txids: Vec<String> = store.get(w, &k_id(b'h', &height.to_be_bytes()))?.and_then(|v| serde_json::from_slice(&v).ok()).unwrap_or_default();
+        for txid in txids {
+            let rec: Value = store.get(w, &k_id(b't', txid.as_bytes()))?.and_then(|v| serde_json::from_slice(&v).ok()).unwrap_or(Value::Null);
+            if rec["type"].as_u64().is_some_and(|ty| FREEZE_TYPES.contains(&ty)) {
+                store.put_raw(w, b"!r", &[])?;
+            }
+        }
         store.undo_block(w, height)?;
         // Omni Core laedt bei einer Reorg das MetaDEx-Buch aus dem Stand am Abzweig: nur Properties mit offenen Orders
         // haben dann einen Eintrag (E ohne Rueckweg, neu aus `m`)
@@ -1354,6 +1565,12 @@ impl chaind_core::sink::BlockSink for OmniSink {
         props.dedup();
         for p in props {
             store.put_raw(w, &k_id(b'E', &p), &[])?;
+        }
+        // laeuft gerade ein Neu-Einlesen ueber diese Hoehe hinaus, geht es ab hier weiter
+        if let Some(next) = store.get(w, b"!p")? {
+            if next.as_slice().try_into().map(u32::from_be_bytes).is_ok_and(|p| height < p) {
+                store.put_raw(w, b"!p", &height.to_be_bytes())?;
+            }
         }
         Ok(())
     }

@@ -10,7 +10,7 @@
 //! eine Reorg laedt das Buch neu; das unterscheidet -81021/-81031 von -81020/-81030). Ohne Rueckweg, nach einer Reorg
 //! neu aus den offenen Orders (OmniSink::disconnect).
 
-use crate::state::{feature, is_main_eco, is_test_eco, k_prop, type_allowed, Ctx, Rule, TxIn, BALANCE, MAX_AMOUNT, METADEX, OMNI, R, TOMNI};
+use crate::state::{is_main_eco, is_test_eco, k_prop, Ctx, Rule, TxIn, BALANCE, MAX_AMOUNT, METADEX, OMNI, R, TOMNI};
 use crate::u256::U256;
 use serde_json::{json, Value};
 
@@ -90,7 +90,7 @@ impl Ctx<'_, '_, '_> {
 
     /// Die Pruefungen 1-8 von 25/26 und 1-6 von 27 (tx.cpp 1641-1831): Code oder 0
     fn metadex_checks(&self, t: &TxIn, tx_type: u16, prop: u32, desired_prop: u32, amounts: Option<(u64, u64)>) -> R<i32> {
-        if !type_allowed(self.net, self.height, prop, tx_type, t.version) {
+        if !self.type_allowed(self.height, prop, tx_type, t.version)? {
             return Ok(-80022);
         }
         if self.is_nft(prop)? || self.is_nft(desired_prop)? {
@@ -125,7 +125,7 @@ impl Ctx<'_, '_, '_> {
         if rc != 0 {
             return Ok(rc);
         }
-        if !feature(self.net, self.height, Rule::TradeAllPairs) && prop != OMNI && desired_prop != OMNI && prop != TOMNI && desired_prop != TOMNI {
+        if !self.feature(Rule::TradeAllPairs, self.height)? && prop != OMNI && desired_prop != OMNI && prop != TOMNI && desired_prop != TOMNI {
             return Ok(-80035);
         }
         if self.balance(t.sender, prop)? < amount as i64 {
@@ -149,7 +149,7 @@ impl Ctx<'_, '_, '_> {
             rec["matches"] = json!(matches);
         }
         if new.remaining > 0 {
-            // MetaDEx_INSERT
+            // MetaDEx_INSERT: der Eintrag im Buch (live ohne Rueckweg)
             self.b.put_raw(&k_prop(b'E', prop, &[]), &[])?;
             self.put_order(&new)?;
             self.add_slot(&new.addr, prop, BALANCE, -new.remaining)?;
@@ -195,7 +195,7 @@ impl Ctx<'_, '_, '_> {
             let mut got_after_fee = buyer_got;
             let mut fee = 0i64;
             let mut fee_distribution = Value::Null;
-            if feature(self.net, new.block, Rule::Fees) && old.property > TOMNI && old.desired_property > TOMNI {
+            if self.feature(Rule::Fees, new.block)? && old.property > TOMNI && old.desired_property > TOMNI {
                 fee = buyer_got / 2000;
                 got_after_fee = buyer_got - fee;
                 if let Some(d) = self.add_fee(new.desired_property, fee)? {
@@ -277,7 +277,7 @@ impl Ctx<'_, '_, '_> {
     /// Typ 28 (logicMath_MetaDExCancelEcosystem, MetaDEx_CANCEL_EVERYTHING mdex.cpp 632-686)
     pub(crate) fn metadex_cancel_all(&mut self, t: &TxIn, ecosystem: u8, rec: &mut Value) -> R<i32> {
         let eco = ecosystem as u32;
-        if !type_allowed(self.net, self.height, eco, 28, t.version) {
+        if !self.type_allowed(self.height, eco, 28, t.version)? {
             return Ok(-80022);
         }
         if eco != OMNI && eco != TOMNI {
@@ -292,6 +292,21 @@ impl Ctx<'_, '_, '_> {
             cancelled.push(self.cancel_order(&o)?);
         }
         Ok(self.cancelled(rec, cancelled, -81040))
+    }
+
+    /// MetaDEx_SHUTDOWN (mdex.cpp 716-734) bzw. MetaDEx_SHUTDOWN_ALLPAIR (691-711), bei Deaktivierung von Feature 2 bzw. 8:
+    /// Orders in Buch-Reihenfolge zurueck ins Guthaben, ohne Storno-Eintrag; die Buch-Eintraege (E) bleiben. ALLPAIR
+    /// nimmt nur Orders ohne OMNI/TOMNI-Seite; bei einer anderen bleibt die C++-Schleife fuer immer stehen (der Iterator
+    /// wird nie weitergesetzt): hier haelt der Index an.
+    pub(crate) fn metadex_shutdown(&mut self, all_pairs_only: bool) -> R<()> {
+        for (k, v) in self.b.prefix(b"m")? {
+            let o = Order::from(k, &v)?;
+            if all_pairs_only && !(o.desired_property > TOMNI && o.property > TOMNI) {
+                return Err(format!("omni: MetaDEx_SHUTDOWN_ALLPAIR bleibt in Omni Core fuer immer haengen (Order {} #{} fuer #{})", o.txid, o.property, o.desired_property));
+            }
+            self.cancel_order(&o)?;
+        }
+        Ok(())
     }
 
     fn cancelled(&self, rec: &mut Value, list: Vec<Value>, none: i32) -> i32 {

@@ -26,6 +26,17 @@ impl Store {
         Ok(self.kv.get(r, key).map_err(e)?.map(|v| v.to_vec()))
     }
 
+    /// Alle Eintraege, in Schluessel-Reihenfolge (fuer Vergleiche in den Tests)
+    #[cfg(test)]
+    pub fn all(&self, r: &RoTxn) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+        let mut out = Vec::new();
+        for x in self.kv.iter(r).map_err(e)? {
+            let (k, v) = x.map_err(e)?;
+            out.push((k.to_vec(), v.to_vec()));
+        }
+        Ok(out)
+    }
+
     /// Alle Eintraege mit dieser Vorsilbe, in Schluessel-Reihenfolge
     pub fn prefix(&self, r: &RoTxn, pre: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
         let mut out = Vec::new();
@@ -137,6 +148,11 @@ impl Batch<'_, '_> {
     pub fn put_raw(&mut self, key: &[u8], val: &[u8]) -> Result<(), String> {
         self.s.kv.put(self.w, key, val).map_err(e)
     }
+
+    pub fn delete_raw(&mut self, key: &[u8]) -> Result<(), String> {
+        self.s.kv.delete(self.w, key).map_err(e)?;
+        Ok(())
+    }
 }
 
 impl Store {
@@ -148,5 +164,21 @@ impl Store {
     pub fn delete_raw(&self, w: &mut RwTxn, key: &[u8]) -> Result<(), String> {
         self.kv.delete(w, key).map_err(e)?;
         Ok(())
+    }
+
+    /// clear_all_state fuer ein Neu-Einlesen: alles leeren (auch den ganzen Rueckweg) bis auf die Eintraege mit diesen
+    /// Vorsilben
+    pub fn clear_except(&self, w: &mut RwTxn, keep: &[&[u8]]) -> Result<(), String> {
+        let mut gone = Vec::new();
+        for x in self.kv.iter(w).map_err(e)? {
+            let (k, _) = x.map_err(e)?;
+            if !keep.iter().any(|p| k.starts_with(p)) {
+                gone.push(k.to_vec());
+            }
+        }
+        for k in gone {
+            self.kv.delete(w, &k).map_err(e)?;
+        }
+        self.undo.clear(w).map_err(e)
     }
 }

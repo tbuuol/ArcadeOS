@@ -6,11 +6,18 @@
 use crate::base58;
 use crate::params::OMNI_BTCREGTEST;
 use crate::state::{OmniSink, OMNI, TOMNI};
+use arcade_chain::params::ChainParams;
 use arcade_chain::{Block, Hash256, Tx};
-use chaind_core::sink::BlockSink;
+use chaind_core::mempool::Mempool;
+use chaind_core::module::Progress;
+use chaind_core::ram::Pool;
+use chaind_core::sink::{BlockSink, BlockSource};
+use chaind_core::store::ChainStore;
+use chaind_core::ChainView;
 use chaind_ltc::Index;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, OnceLock};
 
 const NET: &crate::params::OmniNet = &OMNI_BTCREGTEST;
 const COIN: u64 = 100_000_000;
@@ -111,26 +118,62 @@ fn p_fixed(version: u16, eco: u8, prop_type: u16, name: &str, amount: u64) -> Ve
 
 // ------------------------------------------------------------------ Die Testkette
 
+/// Die Parameter von Bitcoin-Regtest ohne Muenz- und Block-Regeln: die gebauten Bloecke zahlen frische Coinbases sofort
+/// aus und haben keine echten Versionen; die Regeln prueft der E2E mit echten Bloecken (examples/regtest.rs)
+fn test_params() -> &'static ChainParams {
+    static P: OnceLock<ChainParams> = OnceLock::new();
+    P.get_or_init(|| ChainParams { value_rules: None, block_rules: None, ..arcade_chain::params::BITCOIN_REGTEST.clone() })
+}
+
+/// Die Bloecke im Store, fuer einen Trockenlauf des Neu-Einlesens (try_mine)
+struct StoreBlocks<'a>(&'a ChainStore, u32);
+
+impl BlockSource for StoreBlocks<'_> {
+    fn block(&self, height: u32) -> Option<Block> {
+        if height > self.1 {
+            return None;
+        }
+        Block::parse_with(&self.0.block(height)?, &test_params().format).ok()
+    }
+}
+
+/// Eine Kette fuer die Szenarien: die Bloecke gehen in einen ChainStore, und der echte Index-Durchlauf des Ketten-Moduls
+/// (chaind_ltc::run, mit UTXO, Omni, Reorg-Erkennung und Weg 2) traegt sie ein, wie live
 struct Chain {
-    i: Index,
+    i: Arc<Index>,
     omni: Arc<OmniSink>,
     dir: std::path::PathBuf,
+    store: Arc<ChainStore>,
+    progress: Arc<Progress>,
+    run: Option<std::thread::JoinHandle<()>>,
     height: u32,
     time: u32,
     /// eine ausgebbare Muenze je Adresse (Hash), mit ihrem Skript
     utxo: HashMap<H, (Hash256, u32, u64)>,
-    /// Bloecke fuer eine Reorg: Hoehe -> Block
-    blocks: HashMap<u32, Block>,
 }
 
 impl Chain {
     fn new(tag: &str, dev_omni: bool) -> Chain {
+        let s = OmniSink::new(NET);
+        Chain::start(tag, if dev_omni { s } else { s.without_dev_omni() })
+    }
+
+    fn start(tag: &str, sink: OmniSink) -> Chain {
         let dir = std::env::temp_dir().join(format!("chaind-omni-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let s = OmniSink::new(NET);
-        let omni = Arc::new(if dev_omni { s } else { s.without_dev_omni() });
-        let i = Index::open_with(&dir, vec![omni.clone() as Arc<dyn BlockSink>]).unwrap();
-        Chain { i, omni, dir, height: 0, time: T0, utxo: HashMap::new(), blocks: HashMap::new() }
+        let omni = Arc::new(sink);
+        let i = Arc::new(Index::open_with(&dir, vec![omni.clone() as Arc<dyn BlockSink>]).unwrap());
+        let store = Arc::new(ChainStore::open(&dir.join("blocks")).unwrap());
+        let progress = Arc::new(Progress::default());
+        progress.live.store(true, Ordering::SeqCst);
+        // keine Skripte (die Eingaenge sind nicht signiert), kein Mempool
+        progress.live_at.store(u32::MAX, Ordering::SeqCst);
+        let pool = Arc::new(Pool::new(1 << 30));
+        let mempool = Arc::new(Mutex::new(Mempool::new(tag, pool.clone(), 1000)));
+        let view = ChainView { chain: tag.into(), params: test_params(), dir: dir.clone(), store: store.clone(), progress: progress.clone(), mem: pool, mempool, blocks_out: Default::default() };
+        let idx = i.clone();
+        let run = Some(std::thread::spawn(move || chaind_ltc::run(view, idx)));
+        Chain { i, omni, dir, store, progress, run, height: 0, time: T0, utxo: HashMap::new() }
     }
 
     /// Bis zur Hoehe `h` leere Bloecke
@@ -154,28 +197,82 @@ impl Chain {
         }
         let mut all = vec![cb];
         all.extend(txs);
-        let mut header = arcade_chain::Header::parse(&[0u8; 80]);
-        header.time = self.time;
-        let mut id = [0u8; 32];
-        id[..4].copy_from_slice(&h.to_be_bytes());
-        id[4..8].copy_from_slice(&self.time.to_be_bytes());
-        id[8] = all.len() as u8;
-        let b = Block { id: Hash256(id), header, auxpow: None, txs: all, sig: None, extra: Vec::new() };
-        let mut w = self.i.env.write_txn().unwrap();
-        self.i.apply_block(&mut w, &b, h).unwrap();
-        w.commit().unwrap();
-        self.blocks.insert(h, b);
-        self.height = h;
-        self.time += 600;
-        h
+        self.try_block(all).unwrap()
     }
 
-    /// Den obersten Block zuruecknehmen
-    fn pop(&mut self) {
+    /// Ein Block, der scheitern darf (Omni Core haelt an): der Fehler des Index
+    fn try_mine(&mut self, txs: Vec<Tx>) -> Result<u32, String> {
+        let h = self.height + 1;
+        let mut all = vec![raw_tx(&[(Hash256::ZERO, 0xffff_ffff)], &[(50 * COIN, p2pkh([0xcb; 20]))], h)];
+        all.extend(txs);
+        self.try_block(all)
+    }
+
+    /// Den Block in den Store legen (an die Stelle des bisherigen, falls es einen gab) und warten, bis der Index ihn hat
+    fn try_block(&mut self, txs: Vec<Tx>) -> Result<u32, String> {
+        let h = self.height + 1;
+        let prev = if h == 1 { Hash256::ZERO } else { self.store.id_at(h - 1).unwrap() };
+        let mut header = arcade_chain::Header::parse(&[0u8; 80]);
+        header.version = 4;
+        header.prev = prev;
+        header.time = self.time;
+        header.bits = 0x207f_ffff;
+        let mut b = Block { id: Hash256::ZERO, header, auxpow: None, txs, sig: None, extra: Vec::new() };
+        b.header.merkle_root = b.computed_merkle_root();
+        let mut raw = b.header.encode().to_vec();
+        let n = b.txs.len();
+        assert!(n < 0xfd);
+        raw.push(n as u8);
+        for t in &b.txs {
+            raw.extend(&t.raw);
+        }
+        let b = Block::parse_with(&raw, &test_params().format).unwrap();
+        self.store.put_header(h, &b.id, &b.header).unwrap();
+        self.store.put_block(h, &raw).unwrap();
+        self.progress.htip.store(h, Ordering::SeqCst);
+        self.progress.stored.store(h, Ordering::SeqCst);
+        if !self.wait_index(h) {
+            // der Index steht: den Fehler im Trockenlauf holen (ohne Commit)
+            return Err(self.dry_run(h, &b));
+        }
+        self.height = h;
+        self.time += 600;
+        Ok(h)
+    }
+
+    /// Bis der Index an `h` steht und kein Neu-Einlesen mehr laeuft; false nach 5 s ohne das
+    fn wait_index(&self, h: u32) -> bool {
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < std::time::Duration::from_secs(5) {
+            if self.progress.indexed.load(Ordering::SeqCst) == h && self.i.indexed() == h && !self.omni.reparse_pending().unwrap() {
+                return true;
+            }
+            self.progress.wake();
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+        false
+    }
+
+    fn dry_run(&self, h: u32, b: &Block) -> String {
+        match self.i.sink_work(&StoreBlocks(&self.store, h - 1), h - 1) {
+            Err(e) => return e,
+            Ok(true) => return "Neu-Einlesen nicht fertig".into(),
+            Ok(false) => {}
+        }
         let mut w = self.i.env.write_txn().unwrap();
-        self.i.unapply_block(&mut w, self.height).unwrap();
-        w.commit().unwrap();
-        self.height -= 1;
+        match self.i.apply_block(&mut w, b, h) {
+            Err(e) => e,
+            Ok(_) => format!("der Index kam nicht ueber Block {h}"),
+        }
+    }
+
+    /// Den obersten Block zuruecknehmen (die Kette wird kuerzer; der Index nimmt ihn als Reorg zurueck)
+    fn pop(&mut self) {
+        let h = self.height - 1;
+        self.progress.htip.store(h, Ordering::SeqCst);
+        self.progress.stored.store(h, Ordering::SeqCst);
+        assert!(self.wait_index(h), "Reorg auf {h}");
+        self.height = h;
     }
 
     /// Einer Adresse BTC geben (eigener Block)
@@ -222,6 +319,11 @@ impl Chain {
 
 impl Drop for Chain {
     fn drop(&mut self) {
+        self.progress.stop.store(true, Ordering::SeqCst);
+        self.progress.wake();
+        if let Some(t) = self.run.take() {
+            let _ = t.join();
+        }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -595,17 +697,15 @@ fn dev_omni_goes_to_exodus_and_never_back_when_time_goes_down() {
 }
 
 #[test]
-fn a_type_3a_does_not_know_is_kept_but_changes_nothing() {
-    let mut c = chain_with_buyer("unimpl");
+fn d1_any_data_is_valid_and_changes_nothing() {
+    // 3d §11 D1: 200 v0 mit beliebigen Bytes (auch ohne) gueltig, Hash gleich; v1 -84022
+    let mut c = chain_with_buyer("anydata");
     let h0 = c.omni.consensus_hash().unwrap();
-    // Typ 200 (Any Data), Etappe 3d
     let mut p = vec![0, 0, 0, 200];
     p.extend(b"hello");
-    let t = c.omni(A, &p, None);
-    c.mine(vec![t.clone()]);
-    let rec = c.omni.transaction(&t.txid.to_hex()).unwrap().unwrap();
-    assert_eq!(rec["unimplemented"], true);
-    assert!(rec.get("valid").is_none());
+    assert_eq!(c.one(A, &p, None).1, Some(0));
+    assert_eq!(c.one(A, &[0, 0, 0, 200], None).1, Some(0));
+    assert_eq!(c.one(A, &[0, 1, 0, 200, 1], None).1, Some(-84022));
     assert_eq!(c.omni.consensus_hash().unwrap(), h0);
 }
 
@@ -1014,11 +1114,12 @@ fn m3_m4_managed_nft_property_and_create_codes() {
     assert_eq!((code, c.new_id(&t)), (Some(0), 2_147_483_651));
     let p = c.omni.property(2_147_483_651).unwrap().unwrap();
     assert_eq!((p["unique"].as_bool(), p["manual"].as_bool(), p["fixed"].as_bool()), (Some(true), Some(true), Some(false)));
-    // eine NFT-Zuteilung bucht erst Etappe 3d
+    // eine NFT-Zuteilung (3d): Token 1-3 an A
     let (t, code) = c.one(A, &p_amount(0, 55, 2_147_483_651, 3), None);
-    assert_eq!(code, Some(i64::MIN));
-    assert_eq!(c.omni.transaction(&t.txid.to_hex()).unwrap().unwrap()["unimplemented"], true);
-    assert_eq!(c.bal(A, 2_147_483_651), 0);
+    assert_eq!(code, Some(0));
+    let rec = c.omni.transaction(&t.txid.to_hex()).unwrap().unwrap();
+    assert_eq!((rec["tokenstart"].as_i64(), rec["tokenend"].as_i64()), (Some(1), Some(3)));
+    assert_eq!(c.bal(A, 2_147_483_651), 3);
     for (p, want) in [(p_managed(0, 0, 1, "X"), -40021), (p_managed(1, 1, 1, "X"), -40022), (p_managed(0, 1, 3, "X"), -40036), (p_managed(0, 1, 66, "X"), -40036), (p_managed(0, 1, 1, ""), -40037)] {
         assert_eq!(c.one(A, &p, None).1, Some(want));
     }
@@ -1102,3 +1203,6 @@ fn m7_change_issuer_history_two_in_one_block_and_back_by_a_reorg() {
 
 #[path = "scenarios_3c.rs"]
 mod s3c;
+
+#[path = "scenarios_3d.rs"]
+mod s3d;

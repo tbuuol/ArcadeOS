@@ -5,7 +5,7 @@
 use super::*;
 use serde_json::Value;
 
-fn p_offer(version: u16, prop: u32, amount: u64, desired: u64, window: u8, min_fee: u64, sub: Option<u8>) -> Vec<u8> {
+pub(super) fn p_offer(version: u16, prop: u32, amount: u64, desired: u64, window: u8, min_fee: u64, sub: Option<u8>) -> Vec<u8> {
     let mut p = hdr(version, 20);
     p.extend(prop.to_be_bytes());
     p.extend(amount.to_be_bytes());
@@ -18,14 +18,14 @@ fn p_offer(version: u16, prop: u32, amount: u64, desired: u64, window: u8, min_f
     p
 }
 
-fn p_accept(version: u16, prop: u32, amount: u64) -> Vec<u8> {
+pub(super) fn p_accept(version: u16, prop: u32, amount: u64) -> Vec<u8> {
     let mut p = hdr(version, 22);
     p.extend(prop.to_be_bytes());
     p.extend(amount.to_be_bytes());
     p
 }
 
-fn p_trade(version: u16, tx_type: u16, prop: u32, amount: u64, dprop: u32, damount: u64) -> Vec<u8> {
+pub(super) fn p_trade(version: u16, tx_type: u16, prop: u32, amount: u64, dprop: u32, damount: u64) -> Vec<u8> {
     let mut p = hdr(version, tx_type);
     p.extend(prop.to_be_bytes());
     p.extend(amount.to_be_bytes());
@@ -34,23 +34,23 @@ fn p_trade(version: u16, tx_type: u16, prop: u32, amount: u64, dprop: u32, damou
     p
 }
 
-fn p_pair(prop: u32, dprop: u32) -> Vec<u8> {
+pub(super) fn p_pair(prop: u32, dprop: u32) -> Vec<u8> {
     let mut p = hdr(0, 27);
     p.extend(prop.to_be_bytes());
     p.extend(dprop.to_be_bytes());
     p
 }
 
-fn p_eco(eco: u8) -> Vec<u8> {
+pub(super) fn p_eco(eco: u8) -> Vec<u8> {
     let mut p = hdr(0, 28);
     p.push(eco);
     p
 }
 
-const F: u64 = 10_000;
+pub(super) const F: u64 = 10_000;
 
 impl Chain {
-    fn spend_fee(&mut self, from: H, outputs: Vec<(u64, Vec<u8>)>, fee: u64) -> Tx {
+    pub(super) fn spend_fee(&mut self, from: H, outputs: Vec<(u64, Vec<u8>)>, fee: u64) -> Tx {
         let (txid, vout, v) = self.utxo[&from];
         let used: u64 = outputs.iter().map(|o| o.0).sum();
         let mut outs = outputs;
@@ -63,7 +63,7 @@ impl Chain {
     }
 
     /// Class C mit gewaehlter Miner-Gebuehr, eigener Block
-    fn one_fee(&mut self, from: H, payload: &[u8], to: Option<H>, fee: u64) -> (Tx, Option<i64>) {
+    pub(super) fn one_fee(&mut self, from: H, payload: &[u8], to: Option<H>, fee: u64) -> (Tx, Option<i64>) {
         let mut outs = vec![(0, opreturn_omni(payload))];
         if let Some(t) = to {
             outs.push((546, p2pkh(t)));
@@ -75,7 +75,7 @@ impl Chain {
     }
 
     /// Class A ohne Paket (Exodus-Marke zuerst, dann die Zahlungen, der Rest zurueck), eigener Block
-    fn pay(&mut self, from: H, pays: &[(H, u64)]) -> Tx {
+    pub(super) fn pay(&mut self, from: H, pays: &[(H, u64)]) -> Tx {
         let mut outs = vec![(546, p2pkh(NET_EXODUS()))];
         outs.extend(pays.iter().map(|(h, v)| (*v, p2pkh(*h))));
         let t = self.spend(from, outs);
@@ -83,26 +83,26 @@ impl Chain {
         t
     }
 
-    fn tally(&self, h: H, prop: u32) -> [i64; 4] {
+    pub(super) fn tally(&self, h: H, prop: u32) -> [i64; 4] {
         self.omni.tally(&addr(h), prop).unwrap()
     }
 
-    fn rec(&self, t: &Tx) -> Value {
+    pub(super) fn rec(&self, t: &Tx) -> Value {
         self.omni.transaction(&t.txid.to_hex()).unwrap().unwrap_or(Value::Null)
     }
 
-    fn offer(&self, h: H, prop: u32) -> Option<Value> {
+    pub(super) fn offer(&self, h: H, prop: u32) -> Option<Value> {
         self.omni.offer(&addr(h), prop).unwrap()
     }
 
-    fn accept(&self, seller: H, prop: u32, buyer: H) -> Option<Value> {
+    pub(super) fn accept(&self, seller: H, prop: u32, buyer: H) -> Option<Value> {
         self.omni.accept(&addr(seller), prop, &addr(buyer)).unwrap()
     }
 }
 
 /// Der erwartete Konsens-Hash: Guthaben (alle vier Plaetze) der Paare, dann die DEx/MetaDEx-Zeilen, dann 1, 2 und
 /// die angelegten Properties mit Herausgeber
-fn want_hash(c: &Chain, pairs: &[(H, u32)], middle: &str, created: &[(u32, H)]) -> String {
+pub(super) fn want_hash(c: &Chain, pairs: &[(H, u32)], middle: &str, created: &[(u32, H)]) -> String {
     use sha2::{Digest, Sha256};
     let mut bal: Vec<(String, u32, [i64; 4])> = pairs.iter().map(|(h, p)| (addr(*h), *p, c.tally(*h, *p))).filter(|x| x.2 != [0; 4]).collect();
     bal.sort();
@@ -118,7 +118,7 @@ fn want_hash(c: &Chain, pairs: &[(H, u32)], middle: &str, created: &[(u32, H)]) 
     Sha256::digest(s.as_bytes()).iter().rev().map(|b| format!("{b:02x}")).collect()
 }
 
-const E11: i64 = 100_000_000_000;
+pub(super) const E11: i64 = 100_000_000_000;
 
 // ------------------------------------------------------------------ DEx
 

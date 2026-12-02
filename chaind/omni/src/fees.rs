@@ -4,7 +4,7 @@
 //! Die Schwellen (`T`) haelt Omni Core nur im Speicher: hier gespeichert, aber OHNE Rueckweg, wie ein Omni Core, das nie
 //! neu startet (Entscheidung des Nutzers, Spezifikation §11).
 
-use crate::state::{feature, is_test_eco, k_prop, Ctx, Rule, BALANCE, OMNI, R, TOMNI};
+use crate::state::{is_test_eco, k_prop, Ctx, Rule, BALANCE, OMNI, R, TOMNI};
 use serde_json::{json, Value};
 
 /// OMNI_FEE_THRESHOLD (rules.h)
@@ -40,8 +40,9 @@ impl Ctx<'_, '_, '_> {
     /// NotifyTotalTokensChanged (omnicore.cpp 591-597): UpdateDistributionThresholds, dann EvalCache nur mit FEES
     pub(crate) fn notify(&mut self, prop: u32) -> R<()> {
         let t = (self.total_tokens(prop)? / FEE_THRESHOLD).max(1);
+        // live ohne Rueckweg (Omni Core haelt sie nur im Speicher; clear_all_state loescht sie nicht)
         self.b.put_raw(&k_prop(b'T', prop, &[]), &t.to_be_bytes())?;
-        if feature(self.net, self.height, Rule::Fees) {
+        if self.feature(Rule::Fees, self.height)? {
             self.eval_cache(prop)?;
         }
         Ok(())
@@ -59,7 +60,8 @@ impl Ctx<'_, '_, '_> {
 
     /// EvalCache (dbfees.cpp 188-193)
     fn eval_cache(&mut self, prop: u32) -> R<Option<Value>> {
-        if self.fee_cache(prop)? >= self.threshold(prop)? {
+        let (cache, threshold) = (self.fee_cache(prop)?, self.threshold(prop)?);
+        if cache >= threshold {
             return self.distribute_cache(prop).map(Some);
         }
         Ok(None)

@@ -41,7 +41,28 @@ pub struct OmniNet {
     pub sale: Option<ExodusSale>,
     /// Dev-OMNI am Ende jedes Blocks an Exodus (calculate_and_update_devmsc)
     pub dev_omni: bool,
+    /// MIN_ACTIVATION_BLOCKS / MAX_ACTIVATION_BLOCKS (Fenster einer Aktivierung, 65534) und OMNI_FREEZE_WAIT_PERIOD (71 mit
+    /// Feature 14), C++ int
+    pub min_activation: i32,
+    pub max_activation: i32,
+    pub freeze_wait: i32,
+    /// Wer aktivieren/deaktivieren (65534/65533, CheckActivationAuthorization/CheckDeactivationAuthorization) und
+    /// Hinweise senden (65535, CheckAlertAuthorization) darf; "any" = jeder (-omni...allowsender=any)
+    pub activation_senders: &'static [&'static str],
+    pub deactivation_senders: &'static [&'static str],
+    pub alert_senders: &'static [&'static str],
 }
+
+/// Omni Core, eingebaut (activation.cpp 140-251, notifications.cpp 86-122): auf JEDEM Netz dieselben Mainnet-Adressen
+const CORE_ACTIVATION: &[&str] = &["3Fc5gWzEQh1YGeqVXH6E4GDEGgbZJREJQ3", "33jx18123xJS59hnHwCgsr6zvYPfiCussh"];
+const CORE_DEACTIVATION: &[&str] = &["34kwkVRSvFVEoUwcQSgpQ4ZUasuZ54DJLD"];
+const CORE_ALERT: &[&str] = &[
+    "17xr7sbehYY4YSZX9yuJe6gK9rrdRrZx26",
+    "16oDZYCspsczfgKXVj3xyvsxH21NpEj94F",
+    "1883ZMsRJfzKNozUBJBTCxQ7EaiNioNDWz",
+    "1HHv91gRxqBzQ3gydMob3LU8hqXcWoLfvd",
+    "34kwkVRSvFVEoUwcQSgpQ4ZUasuZ54DJLD",
+];
 
 /// Der Exodus-Verkauf (Omni Core rules.cpp: exodusReward, exodusBonusPerWeek, exodusDeadline, LAST_EXODUS_BLOCK)
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -58,8 +79,11 @@ impl Eq for ExodusSale {}
 pub const OMNILITE_LTC: OmniNet = OmniNet {
     name: "omnilite", chain: "ltc", rules: Rules::OmniLite, start: 2_010_500, exodus: "LTceXoduS2cetpWJSe47M25i5oKjEccN1h",
     p2pkh: 48, p2sh: 50, p2sh_payload: 5, scripthash_block: 2_010_500, nulldata_block: 2_010_500, test: false,
-    // OmniLite: Verkauf und Dev-OMNI werden in Etappe 4 (Diff gegen omnilite-standalone) geprueft
+    // OmniLite: Verkauf und Dev-OMNI werden in Etappe 4 (Diff gegen omnilite-standalone) geprueft; ebenso die
+    // Aktivierungen (bis dahin darf niemand)
     moneyman: None, sale: None, dev_omni: false,
+    min_activation: 0, max_activation: 0, freeze_wait: 0,
+    activation_senders: &[], deactivation_senders: &[], alert_senders: &[],
 };
 
 /// Omni Core auf Bitcoin-Mainnet (laeuft erst mit einer eigenen BTC-Mainnet-Kette)
@@ -69,6 +93,8 @@ pub const OMNI_BTC: OmniNet = OmniNet {
     moneyman: None,
     sale: Some(ExodusSale { last: 255_365, reward: 100, bonus_per_week: 0.10, deadline: 1_377_993_600 }),
     dev_omni: true,
+    min_activation: 2048, max_activation: 12288, freeze_wait: 4096,
+    activation_senders: CORE_ACTIVATION, deactivation_senders: CORE_DEACTIVATION, alert_senders: CORE_ALERT,
 };
 
 /// Unser eigenes, offenes Omni auf Bitcoin testnet4 (Nutzer 2026-12-02, gilt fuer immer): ab Block 164.000, Exodus
@@ -78,6 +104,10 @@ pub const OMNI_BTCTEST4: OmniNet = OmniNet {
     p2pkh: 111, p2sh: 196, p2sh_payload: 196, scripthash_block: 0, nulldata_block: 0, test: true,
     // TOMNI aus Test-BTC und der Schluessel zu msAELz...: erst bei testnet4 live (Plan, Schritt 3) entschieden
     moneyman: None, sale: None, dev_omni: false,
+    // Aktivierungen: bis Schritt 3 wie Omni Core ohne -omni...allowsender (die eingebauten Mainnet-Adressen, die hier
+    // nie Absender sein koennen: niemand darf); Fenster und Wartezeit wie testnet3, bis Schritt 3 sie festlegt
+    min_activation: 0, max_activation: 999_999, freeze_wait: 0,
+    activation_senders: CORE_ACTIVATION, deactivation_senders: CORE_DEACTIVATION, alert_senders: CORE_ALERT,
 };
 
 /// Omni Core regtest (rules.cpp CRegTestConsensusParams, omnicore.cpp): der Pruefstand von Etappe 3, Schritt 1+2.
@@ -88,6 +118,9 @@ pub const OMNI_BTCREGTEST: OmniNet = OmniNet {
     moneyman: Some(("moneyqMan7uh8FqdCA2BV5yZ8qVrc9ikLP", 101)),
     sale: Some(ExodusSale { last: i32::MAX as u32, reward: 100, bonus_per_week: 0.0, deadline: 1_377_993_600 }),
     dev_omni: true,
+    min_activation: 5, max_activation: 10, freeze_wait: 10,
+    // wie die Funktionstests (-omniactivationallowsender=any, -omnialertallowsender=any; Nutzer 2026-12-02)
+    activation_senders: &["any"], deactivation_senders: &["any"], alert_senders: &["any"],
 };
 
 pub const ALL: &[OmniNet] = &[OMNILITE_LTC, OMNI_BTC, OMNI_BTCTEST4, OMNI_BTCREGTEST];

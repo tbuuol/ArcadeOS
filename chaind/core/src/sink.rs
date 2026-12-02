@@ -7,6 +7,12 @@
 use crate::mempool::Coin;
 use arcade_chain::Block;
 
+/// Die rohen Bloecke der aktiven Kette, gelesen und zerlegt: fuer einen Zusatz-Index, der selbst Bloecke nachliest
+pub trait BlockSource {
+    /// Der Block der aktiven Kette an `height`, None = nicht auf der Platte
+    fn block(&self, height: u32) -> Option<Block>;
+}
+
 pub trait BlockSink: Send + Sync {
     /// Kurzname (fuer Meldungen und die Tabellen-Namen)
     fn name(&self) -> &'static str;
@@ -17,4 +23,10 @@ pub trait BlockSink: Send + Sync {
     fn connect(&self, w: &mut heed::RwTxn, block: &Block, height: u32, spent: &[Vec<Coin>]) -> Result<(), String>;
     /// Der Block an `height` wird zurueckgenommen (eine Reorg), der hoechste zuerst
     fn disconnect(&self, w: &mut heed::RwTxn, height: u32) -> Result<(), String>;
+    /// Eigene Arbeit in Stuecken (z.B. ein Neu-Einlesen aus `blocks`), je Aufruf ein Stueck in einer eigenen
+    /// Schreib-Transaktion; `indexed` = der Block, den der Index haelt. Der Index ruft das vor jedem Stapel; true = es
+    /// bleibt Arbeit, dann traegt er keine neuen Bloecke ein, bis es false ist.
+    fn pending_work(&self, _w: &mut heed::RwTxn, _blocks: &dyn BlockSource, _indexed: u32) -> Result<bool, String> {
+        Ok(false)
+    }
 }

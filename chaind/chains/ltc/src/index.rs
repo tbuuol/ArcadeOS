@@ -20,6 +20,7 @@ use crate::owner::{owner_of, script_of_owner, Owner, OTHER, OWNER_LEN};
 use arcade_chain::{Block, Hash256, Tx};
 use chaind_core::consensus::{self, Spent};
 use chaind_core::mempool::{Coin, CoinSource};
+use chaind_core::sink::BlockSource;
 use chaind_core::ChainView;
 use heed::types::Bytes;
 use heed::{Database, DatabaseFlags, Env, EnvFlags, EnvOpenOptions, RwTxn};
@@ -311,6 +312,20 @@ impl Index {
         Ok(())
     }
 
+    /// Ein Stueck eigener Arbeit der Zusatz-Indizes (eine Schreib-Transaktion): true = es bleibt Arbeit
+    pub fn sink_work(&self, blocks: &dyn BlockSource, indexed: u32) -> Result<bool, String> {
+        if self.sinks.is_empty() {
+            return Ok(false);
+        }
+        let mut w = self.env.write_txn().map_err(|e| e.to_string())?;
+        let mut more = false;
+        for s in &self.sinks {
+            more |= s.pending_work(&mut w, blocks, indexed).map_err(|x| format!("{}: {x}", s.name()))?;
+        }
+        w.commit().map_err(|e| e.to_string())?;
+        Ok(more)
+    }
+
     pub(crate) fn set_indexed(&self, w: &mut RwTxn, h: u32) -> Result<(), String> {
         self.meta.put(w, b"indexed", &h.to_be_bytes()).map_err(|e| e.to_string())
     }
@@ -338,6 +353,15 @@ fn mtp(view: &ChainView, h: u32) -> Option<u32> {
     let mut t: Vec<u32> = (0..11u32).take_while(|i| *i <= h).map(|i| view.header(h - i).map(|x| x.time)).collect::<Option<_>>()?;
     t.sort_unstable();
     t.get(t.len() / 2).copied()
+}
+
+/// The blocks of the active chain as the core stored them, for a sink that reads blocks itself
+struct ViewBlocks<'a>(&'a ChainView);
+
+impl BlockSource for ViewBlocks<'_> {
+    fn block(&self, height: u32) -> Option<Block> {
+        Block::parse_with(&self.0.block(height)?, &self.0.params.format).ok()
+    }
 }
 
 /// The index thread: follows what the core has stored, from stage Live on. Ends when the chain stops.
@@ -379,6 +403,23 @@ pub fn run(view: ChainView, idx: std::sync::Arc<Index>) {
             view.set_busy(false);
             view.wait_for_blocks(Duration::from_secs(5));
             continue;
+        }
+        // a sink's own work (e.g. reading the chain again in pieces): no new blocks until it is done
+        match idx.sink_work(&ViewBlocks(&view), indexed) {
+            Ok(false) => {}
+            Ok(true) => {
+                view.set_busy(true);
+                if last_say.elapsed() > Duration::from_secs(30) {
+                    say("a sink reads blocks again; new blocks wait");
+                    last_say = Instant::now();
+                }
+                continue;
+            }
+            Err(e) => {
+                say(&format!("a sink stopped at its own work: {e}; trying again in a minute"));
+                view.wait_for_blocks(Duration::from_secs(60));
+                continue;
+            }
         }
         let stored = view.stored();
         if indexed >= stored {

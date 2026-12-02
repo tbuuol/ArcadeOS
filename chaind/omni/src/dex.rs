@@ -5,7 +5,7 @@
 //! my_offers ("Verkaeufer-Property") liegt unter `d`, my_accepts ("Verkaeufer-Property+Kaeufer") unter `a`; beide gehen
 //! ueber den Rueckweg (Omni Core laedt sie bei einer Reorg aus dem Stand am Abzweig).
 
-use crate::state::{feature, k_addr, type_allowed, Ctx, Rule, TxIn, ACCEPT, BALANCE, MAX_AMOUNT, OMNI, R, SELLOFFER, TOMNI};
+use crate::state::{k_addr, Ctx, Rule, TxIn, ACCEPT, BALANCE, MAX_AMOUNT, OMNI, R, SELLOFFER, TOMNI};
 use serde_json::{json, Value};
 
 /// SetNull/Subaktionen (tx.h 185-187)
@@ -104,11 +104,11 @@ impl Ctx<'_, '_, '_> {
         if self.offer(seller, prop)?.is_some() {
             return Ok((-10010, None));
         }
-        if feature(self.net, self.height, Rule::FreeDex) && self.has_offer(seller)? {
+        if self.feature(Rule::FreeDex, self.height)? && self.has_offer(seller)? {
             return Ok((-10010, None));
         }
         let available = self.balance(seller, prop)?;
-        if feature(self.net, self.height, Rule::DexMath) && offered > available {
+        if self.feature(Rule::DexMath, self.height)? && offered > available {
             return Ok((-10025, None));
         }
         let mut amended = None;
@@ -158,7 +158,7 @@ impl Ctx<'_, '_, '_> {
     /// Typ 20 (logicMath_TradeOffer, tx.cpp 1506-1607): Code und der verbuchte Betrag (nNewValue), dazu die Aktion
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn trade_offer(&mut self, t: &TxIn, prop: u32, amount: u64, desired: u64, window: u8, min_fee: u64, subaction: u8, rec: &mut Value) -> R<i32> {
-        if !type_allowed(self.net, self.height, prop, 20, t.version) {
+        if !self.type_allowed(self.height, prop, 20, t.version)? {
             return Ok(-70022);
         }
         if self.is_nft(prop)? {
@@ -167,7 +167,7 @@ impl Ctx<'_, '_, '_> {
         if amount > MAX_AMOUNT {
             return Ok(-70023);
         }
-        if !feature(self.net, self.height, Rule::FreeDex) && prop != OMNI && prop != TOMNI {
+        if !self.feature(Rule::FreeDex, self.height)? && prop != OMNI && prop != TOMNI {
             return Ok(-70047);
         }
         let (seller, value) = (t.sender, amount as i64);
@@ -223,7 +223,7 @@ impl Ctx<'_, '_, '_> {
     /// Typ 22 (logicMath_AcceptOffer_BTC, tx.cpp 1610-1638, DEx_acceptCreate dex.cpp 324-378). Der Verkaeufer ist die
     /// Referenz, wie sie ist (leer: kein Angebot).
     pub(crate) fn accept_offer(&mut self, t: &TxIn, prop: u32, amount: u64, fee_paid: i64, rec: &mut Value) -> R<i32> {
-        if !type_allowed(self.net, self.height, prop, 22, t.version) {
+        if !self.type_allowed(self.height, prop, 22, t.version)? {
             return Ok(-20022);
         }
         if self.is_nft(prop)? {
@@ -274,7 +274,7 @@ impl Ctx<'_, '_, '_> {
     /// DEx_payment (dex.cpp 497-611): eine Zahlung an einen Ausgang; der Kauf, wenn etwas gekauft wurde
     fn payment(&mut self, vout: usize, seller: &str, buyer: &str, paid: i64) -> R<Option<Value>> {
         let mut found = None;
-        if !feature(self.net, self.height, Rule::FreeDex) {
+        if !self.feature(Rule::FreeDex, self.height)? {
             for p in [OMNI, TOMNI] {
                 if let Some(a) = self.accept(seller, p, buyer)? {
                     found = Some((p, a));
@@ -290,7 +290,7 @@ impl Ctx<'_, '_, '_> {
         if desired == 0 {
             return Ok(None);
         }
-        let mut purchased = if feature(self.net, self.height, Rule::DexMath) { dexmath_purchase(offered, desired, paid)? } else { legacy_purchase(offered, desired, paid) };
+        let mut purchased = if self.feature(Rule::DexMath, self.height)? { dexmath_purchase(offered, desired, paid)? } else { legacy_purchase(offered, desired, paid) };
         let remaining = a["remaining"].as_i64().unwrap_or(0);
         if remaining < purchased {
             purchased = remaining;

@@ -7,9 +7,12 @@
 pub mod base58;
 pub mod crowd;
 pub mod decode;
+mod activation;
 mod dex;
 mod fees;
+mod freeze;
 mod mdex;
+mod nft;
 pub mod params;
 pub mod payload;
 pub mod state;

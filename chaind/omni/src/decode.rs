@@ -170,11 +170,12 @@ impl OmniNet {
         }
     }
 
-    fn output_allowed(&self, k: &Kind, height: u32) -> bool {
+    /// IsAllowedOutputType; `nulldata` = NULLDATA_BLOCK, wie es gerade gilt (Feature 1 kann es aendern, Etappe 3d)
+    fn output_allowed(&self, k: &Kind, height: u32, nulldata: i64) -> bool {
         match k {
             Kind::P2pkh(_) | Kind::Multisig => true,
             Kind::P2sh(_) => height >= self.scripthash_block,
-            Kind::NullData => height >= self.nulldata_block,
+            Kind::NullData => height as i64 >= nulldata,
             Kind::Other => false,
         }
     }
@@ -225,12 +226,16 @@ pub(crate) fn destination(net: &OmniNet, s: &[u8]) -> Option<String> {
 
 /// Die Klasse einer Transaktion (GetEncodingClass), None ohne Marke
 pub fn class(net: &OmniNet, tx: &Tx, height: u32) -> Option<Class> {
+    class_at(net, tx, height, net.nulldata_block as i64)
+}
+
+pub(crate) fn class_at(net: &OmniNet, tx: &Tx, height: u32, nd: i64) -> Option<Class> {
     let (mut exodus, mut multisig, mut opreturn, mut money) = (false, false, false, false);
     // die Kauf-Adresse zaehlt nur, wo sie nicht Exodus ist (moneyman); sonst ist sie schon "exodus"
     let sale = net.moneyman.is_some().then(|| crate::base58::decode_check(net.sale_address(height))).flatten();
     for o in &tx.outputs {
         let Some(k) = kind(&o.script_pubkey) else { continue };
-        if !net.output_allowed(&k, height) {
+        if !net.output_allowed(&k, height, nd) {
             continue;
         }
         match k {
@@ -276,10 +281,14 @@ pub fn obfuscation_hashes(sender: &str, n: usize) -> Vec<[u8; 32]> {
 /// Die Class-C-Nutzlast einer Transaktion (alle OP_RETURN mit Marke, aneinandergehaengt, hoechstens MAX_PAYLOAD);
 /// haengt nicht vom Absender ab
 pub fn class_c_payload(net: &OmniNet, tx: &Tx, height: u32) -> Vec<u8> {
+    class_c_payload_at(net, tx, height, net.nulldata_block as i64)
+}
+
+fn class_c_payload_at(net: &OmniNet, tx: &Tx, height: u32, nd: i64) -> Vec<u8> {
     let mut payload = Vec::new();
     for o in &tx.outputs {
         let Some(k) = kind(&o.script_pubkey) else { continue };
-        if k != Kind::NullData || !net.output_allowed(&k, height) {
+        if k != Kind::NullData || !net.output_allowed(&k, height, nd) {
             continue;
         }
         let Some(pushes) = script_pushes(&o.script_pubkey, false) else { continue };
@@ -297,10 +306,15 @@ pub fn class_c_payload(net: &OmniNet, tx: &Tx, height: u32) -> Vec<u8> {
 /// Eine Transaktion lesen (parseTransaction). `spent[i]` = (Skript, Betrag) der Muenze, die Eingang i ausgibt.
 /// None = kein Omni (keine Marke, ungueltiger Absender, Coinbase, ...).
 pub fn parse(net: &OmniNet, tx: &Tx, spent: &[(Vec<u8>, u64)], height: u32) -> Option<Parsed> {
+    parse_at(net, tx, spent, height, net.nulldata_block as i64)
+}
+
+/// parse mit dem NULLDATA_BLOCK, der gerade gilt (der Stand liest ihn je Transaktion, Feature 1)
+pub fn parse_at(net: &OmniNet, tx: &Tx, spent: &[(Vec<u8>, u64)], height: u32, nd: i64) -> Option<Parsed> {
     if height < net.start {
         return None;
     }
-    let class = class(net, tx, height)?;
+    let class = class_at(net, tx, height, nd)?;
     // die Muenzen der Eingaenge muessen alle da sein (die Coinbase hat keine)
     if spent.len() != tx.inputs.len() || spent.is_empty() || tx.inputs.iter().all(|i| i.prevout.vout == u32::MAX && i.prevout.txid.0 == [0u8; 32]) {
         return None;
@@ -345,7 +359,7 @@ pub fn parse(net: &OmniNet, tx: &Tx, spent: &[(Vec<u8>, u64)], height: u32) -> O
     let mut cand: Vec<(String, [u8; 20], u64)> = Vec::new();
     for o in &tx.outputs {
         let Some(k) = kind(&o.script_pubkey) else { continue };
-        if !net.output_allowed(&k, height) {
+        if !net.output_allowed(&k, height, nd) {
             continue;
         }
         let h = match k {
@@ -455,7 +469,7 @@ pub fn parse(net: &OmniNet, tx: &Tx, spent: &[(Vec<u8>, u64)], height: u32) -> O
                     payload.extend_from_slice(&p[1..]);
                 }
             } else {
-                payload = class_c_payload(net, tx, height);
+                payload = class_c_payload_at(net, tx, height, nd);
             }
         }
     }
