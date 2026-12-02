@@ -195,6 +195,32 @@ impl OmniNet {
     }
 }
 
+/// ExtractDestination + EncodeDestination (Omni Core script/standard.cpp 45-56, 156-198) fuer die DEx-Zahlung: P2PKH,
+/// P2SH und P2PK (gueltige Schluesselgroesse, als P2PKH des Schluessels). Segwit-Ziele (bech32) und alles andere: None;
+/// ein bech32-Ziel kann nie ein Verkaeufer sein, weil Absender nur P2PKH/P2SH sind (Spezifikation 3c §11).
+pub(crate) fn destination(net: &OmniNet, s: &[u8]) -> Option<String> {
+    let p2pk = |n: usize| s.len() == n + 2 && s[0] as usize == n && s[n + 1] == 0xac;
+    let valid_size = |k: &[u8]| match k[0] {
+        2 | 3 => k.len() == 33,
+        4 | 6 | 7 => k.len() == 65,
+        _ => false,
+    };
+    // Solver: P2SH zuerst (kind), dann P2PK, dann P2PKH
+    if let Some(k @ Kind::P2sh(_)) = kind(s) {
+        return net.address(&k);
+    }
+    for n in [65usize, 33] {
+        if p2pk(n) {
+            let key = &s[1..n + 1];
+            return if valid_size(key) { net.address(&Kind::P2pkh(arcade_chain::hash::hash160(key))) } else { None };
+        }
+    }
+    if s.len() == 25 && s[0] == 0x76 && s[1] == 0xa9 && s[2] == 0x14 && s[23] == 0x88 && s[24] == 0xac {
+        return net.address(&Kind::P2pkh(s[3..23].try_into().unwrap()));
+    }
+    None
+}
+
 // ------------------------------------------------------------------ Parser
 
 /// Die Klasse einer Transaktion (GetEncodingClass), None ohne Marke

@@ -131,4 +131,22 @@ impl Batch<'_, '_> {
         self.s.kv.delete(self.w, key).map_err(e)?;
         Ok(())
     }
+
+    /// Schreiben OHNE Rueckweg: fuer das, was Omni Core nur im Speicher haelt und bei einer Reorg nicht zuruecksetzt
+    /// (Ausschuettungs-Schwellen, Spezifikation 3c §11)
+    pub fn put_raw(&mut self, key: &[u8], val: &[u8]) -> Result<(), String> {
+        self.s.kv.put(self.w, key, val).map_err(e)
+    }
+}
+
+impl Store {
+    /// Schreiben und Loeschen ohne Rueckweg (ausserhalb eines Blocks, z.B. nach dem Zuruecknehmen)
+    pub fn put_raw(&self, w: &mut RwTxn, key: &[u8], val: &[u8]) -> Result<(), String> {
+        self.kv.put(w, key, val).map_err(e)
+    }
+
+    pub fn delete_raw(&self, w: &mut RwTxn, key: &[u8]) -> Result<(), String> {
+        self.kv.delete(w, key).map_err(e)?;
+        Ok(())
+    }
 }

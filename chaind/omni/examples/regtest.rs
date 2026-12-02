@@ -359,6 +359,31 @@ fn wait_index(port: u16, cookie: &Path, height: u32, id: &Hash256) {
 
 // ------------------------------------------------------------------ Der Ablauf
 
+fn p_offer(prop: u32, amount: u64, desired: u64, window: u8, min_fee: u64) -> Vec<u8> {
+    let mut p = 1u16.to_be_bytes().to_vec();
+    p.extend(20u16.to_be_bytes());
+    p.extend(prop.to_be_bytes());
+    p.extend(amount.to_be_bytes());
+    p.extend(desired.to_be_bytes());
+    p.push(window);
+    p.extend(min_fee.to_be_bytes());
+    p.push(1);
+    p
+}
+
+fn p_trade(tx_type: u16, prop: u32, amount: u64, dprop: u32, damount: u64) -> Vec<u8> {
+    let mut p = p_amount(tx_type, prop, amount);
+    p.extend(dprop.to_be_bytes());
+    p.extend(damount.to_be_bytes());
+    p
+}
+
+fn p_pair(prop: u32, dprop: u32) -> Vec<u8> {
+    let mut p = p_prop(27, prop);
+    p.extend(dprop.to_be_bytes());
+    p
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let (chaind, work) = (PathBuf::from(&a[1]), PathBuf::from(&a[2]));
@@ -519,7 +544,53 @@ fn main() {
         let (h, id) = mine(&[], 1114, next_time());
         wait_index(rpc_port, &cookie, h, &id);
         println!("chaind: zweite Reorg (ueber eine Zuteilung), Index an {h}");
-        (create_id, s1_id, s2_id, all_id, x_id, buy_id, ids, g2_id)
+
+        // ---- Etappe 3c: DEx (Angebot, Annahme, BTC-Zahlung, Ablauf), MetaDEx (Treffer, Storno)
+        let exodus = hash_of(OMNI_BTCREGTEST.exodus);
+        let mut ids3: Vec<(&'static str, Hash256)> = Vec::new();
+        // 115: A bietet 10 OMNI fuer 0,1 BTC (Frist 5 Bloecke, Mindestgebuehr FEE); C stellt 10 #3 fuer 1 OMNI ins Buch
+        let (of_id, of, _) = omni_tx(&mut a_coin, &p_offer(OMNI, 1_000_000_000, 10_000_000, 5, FEE), None);
+        let (mc_id, mc, _) = omni_tx(&mut c_coin, &p_trade(25, 3, 10 * COIN, OMNI, COIN), None);
+        let (h, id) = mine(&[(of_id, of), (mc_id, mc)], 115, next_time());
+        wait_index(rpc_port, &cookie, h, &id);
+        ids3.extend([("20 Angebot", of_id), ("25 C ins Buch", mc_id)]);
+        // 116: D nimmt 6 OMNI an (Referenz A, Gebuehr FEE); D kauft 5 #3 fuer 0,5 OMNI aus C's Order
+        let (ac_id, ac, _) = omni_tx(&mut d_coin, &p_amount(22, OMNI, 600_000_000), Some(ka));
+        let (md_id, md, _) = omni_tx(&mut d_coin, &p_trade(25, OMNI, 50_000_000, 3, 500_000_000), None);
+        let (h, id) = mine(&[(ac_id, ac), (md_id, md)], 116, next_time());
+        wait_index(rpc_port, &cookie, h, &id);
+        ids3.extend([("22 Annahme", ac_id), ("25 D trifft C", md_id)]);
+        // Class A ohne Paket von D: Exodus-Marke, Zahlung, Wechselgeld
+        let pay = |from: &mut Coin, to: usize, sat: u64| -> (Hash256, Vec<u8>) {
+            let change = from.value - 546 - sat - FEE;
+            let outs = vec![(546, p2pkh(&exodus)), (sat, p2pkh(&keys[to].hash)), (change, p2pkh(&keys[from.owner].hash))];
+            let (id, raw) = sign(&keys, &[from.clone()], &outs);
+            *from = Coin { txid: id, vout: 2, value: change, owner: from.owner };
+            (id, raw)
+        };
+        // 117: D zahlt 0,03 BTC an A: 3 OMNI
+        let (p1_id, p1) = pay(&mut d_coin, ka, 3_000_000);
+        let (h, id) = mine(&[(p1_id, p1)], 117, next_time());
+        wait_index(rpc_port, &cookie, h, &id);
+        // 118: D zahlt den Rest ... und eine laengere Abzweigung ab 117 nimmt das zurueck
+        let (p2_id, p2) = pay(&mut d_coin, ka, 3_000_000);
+        let (h, id) = mine(&[(p2_id, p2)], 118, next_time());
+        wait_index(rpc_port, &cookie, h, &id);
+        node.lock().unwrap().fork_at(117);
+        mine(&[], 1118, next_time());
+        let (h, id) = mine(&[], 1119, next_time());
+        wait_index(rpc_port, &cookie, h, &id);
+        println!("chaind: dritte Reorg (ueber eine DEx-Zahlung), Index an {h}");
+        // bis 121: am Ende von 121 (Annahme in 116 + Frist 5) laeuft D's Annahme ab, der Rest geht ins Angebot zurueck
+        mine(&[], 1120, next_time());
+        let (h, id) = mine(&[], 1121, next_time());
+        wait_index(rpc_port, &cookie, h, &id);
+        // 122: C nimmt den Rest seiner Order zurueck (27)
+        let (cp_id, cp, _) = omni_tx(&mut c_coin, &p_pair(3, OMNI), None);
+        let (h, id) = mine(&[(cp_id, cp)], 122, next_time());
+        wait_index(rpc_port, &cookie, h, &id);
+        ids3.push(("27 Storno", cp_id));
+        (create_id, s1_id, s2_id, all_id, x_id, buy_id, ids, g2_id, ids3, md_id, p1_id, p2_id)
     }));
     // chaind beenden (wie die Box: TERM, dann warten)
     let _ = std::process::Command::new("kill").arg(child.id().to_string()).status();
@@ -530,7 +601,7 @@ fn main() {
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    let (create_id, s1_id, s2_id, all_id, x_id, buy_id, ids, g2_id) = match result {
+    let (create_id, s1_id, s2_id, all_id, x_id, buy_id, ids, g2_id, ids3, md_id, p1_id, p2_id) = match result {
         Ok(r) => r,
         Err(_) => {
             eprintln!("FEHLER, chaind.log: {}", work.join("chaind.log").display());
@@ -560,15 +631,16 @@ fn main() {
     check("Send All", code(&all_id), json!(0));
     check("Send All, Anzahl", omni.transaction(&all_id.to_hex()).unwrap().map(|r| r["amount"].clone()).unwrap_or(Value::Null), json!(2));
     check("Versand an D nach der Reorg weg", json!(omni.transaction(&x_id.to_hex()).unwrap().is_some()), json!(false));
-    // 3a, mit dem, was 3b danach bewegt hat (A: 10 OMNI an D, 1 Einheit STO-Gebuehr, 10 #3 per STO an C)
-    check("A OMNI", bal(ka, OMNI), json!(100_000_000_000i64 - 250_000_000 - 1_000_000_000 - 1));
+    // 3a, mit dem, was 3b danach bewegt hat (A: 10 OMNI an D, 1 Einheit STO-Gebuehr, 10 #3 per STO an C) und 3c (A: 10 OMNI
+    // im Angebot; C: 0,5 OMNI aus dem Treffer; D: -0,5 OMNI im Treffer, +3 OMNI gekauft)
+    check("A OMNI", bal(ka, OMNI), json!(100_000_000_000i64 - 250_000_000 - 1_000_000_000 - 1 - 1_000_000_000));
     check("A TOMNI", bal(ka, TOMNI), json!(100_000_000_000i64));
     check("A #3", bal(ka, 3), json!(100_000_000_000_000i64 - 10_000_000_000 - 1_000_000_000));
     check("B OMNI", bal(kb, OMNI), json!(0));
     check("B #3", bal(kb, 3), json!(0));
-    check("C OMNI", bal(kc, OMNI), json!(250_000_000 + 100_000_000));
-    check("C #3", bal(kc, 3), json!(11_000_000_000i64));
-    check("D OMNI", bal(kd, OMNI), json!(900_000_000));
+    check("C OMNI", bal(kc, OMNI), json!(250_000_000 + 100_000_000 + 50_000_000));
+    check("C #3", bal(kc, 3), json!(11_000_000_000i64 - 500_000_000));
+    check("D OMNI", bal(kd, OMNI), json!(900_000_000 - 50_000_000 + 300_000_000));
     // 3b
     for (what, id) in &ids {
         check(what, code(id), json!(0));
@@ -582,6 +654,22 @@ fn main() {
     check("#4 Einheiten", json!(omni.units(4).unwrap()), json!(30));
     check("#4 Herausgeber", omni.property(4).unwrap().map(|p| p["issuer"].clone()).unwrap_or(Value::Null), json!(ad(kb)));
     check("STO: C bekam alles", omni.transaction(&ids[6].1.to_hex()).unwrap().map(|r| r["sto"]["receivers"].clone()).unwrap_or(Value::Null), json!([json!([ad(kc), 1_000_000_000])]));
+    // 3c
+    for (what, id) in &ids3 {
+        check(what, code(id), json!(0));
+    }
+    let tal = |k: usize, p: u32| json!(omni.tally(&ad(k), p).unwrap());
+    let md = omni.transaction(&md_id.to_hex()).unwrap().unwrap_or(Value::Null);
+    check("MetaDEx-Treffer D: bezahlt, bekommen", json!([md["matches"][0]["paid"], md["matches"][0]["received"]]), json!([50_000_000, 500_000_000]));
+    let p1 = omni.transaction(&p1_id.to_hex()).unwrap().unwrap_or(Value::Null);
+    check("DEx-Zahlung 0,03 BTC kauft", json!([p1["type"], p1["purchases"][0]["amount"]]), json!(["dex_payment", 300_000_000]));
+    check("DEx-Zahlung nach der Reorg weg", json!(omni.transaction(&p2_id.to_hex()).unwrap().is_some()), json!(false));
+    check("A OMNI Plaetze (Rest der Annahme zurueck im Angebot)", tal(ka, OMNI), json!([98_749_999_999i64 - 1_000_000_000, 700_000_000, 0, 0]));
+    check("A Angebot steht", omni.offer(&ad(ka), OMNI).unwrap().map(|o| o["amount"].clone()).unwrap_or(Value::Null), json!(1_000_000_000));
+    check("D Annahme abgelaufen", json!(omni.accept(&ad(ka), OMNI, &ad(kd)).unwrap().is_some()), json!(false));
+    check("D #3", bal(kd, 3), json!(500_000_000));
+    check("C #3 Plaetze (Order storniert)", tal(kc, 3), json!([10_500_000_000i64, 0, 0, 0]));
+    check("MetaDEx-Buch leer", json!(omni.orders().unwrap().len()), json!(0));
     // Dev-OMNI: an Exodus, so viel wie die spaeteste Blockzeit hergibt (calculate_and_update_devmsc)
     let latest = node.lock().unwrap().active.iter().map(|(_, h)| h.time).max().unwrap();
     let years = (latest - 1_377_993_874) as f64 / 31_556_926.0;

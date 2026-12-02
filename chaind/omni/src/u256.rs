@@ -120,6 +120,20 @@ impl U256 {
     pub fn rem(self, d: U256) -> U256 {
         self.div_rem(d).1
     }
+
+    /// v * 2^128
+    pub fn from_u64_shl128(v: u64) -> U256 {
+        U256([0, 0, v, 0])
+    }
+
+    /// grosses Ende zuerst
+    pub fn to_be_bytes(self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        for i in 0..4 {
+            out[i * 8..i * 8 + 8].copy_from_slice(&self.0[3 - i].to_be_bytes());
+        }
+        out
+    }
 }
 
 impl PartialOrd for U256 {

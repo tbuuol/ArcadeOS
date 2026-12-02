@@ -969,11 +969,21 @@ fn t5_t6_sto_codes_and_the_tomni_fee_in_the_test_ecosystem() {
     c.one(A, &p_send(TOMNI, 1), Some(B));
     assert_eq!(c.one(B, &p_sto(0, id, 2, None), None).1, Some(0));
     assert_eq!((c.bal(C, id), c.bal(B, TOMNI)), (5, 0));
-    // STO v1 im Test-Oekosystem ist erlaubt, sein Gebuehren-Topf kommt erst in 3c: verbucht ohne Urteil
+    // STO v1 im Test-Oekosystem ist erlaubt (3c, Spezifikation §4.4/F2): Gebuehr 1000 TOMNI je Empfaenger in den Topf;
+    // die TOMNI-Schwelle wird nie gesetzt (0), also gleich an alle TOMNI-Halter (A und B), aufgerundet, Groesster zuerst
     c.one(A, &p_send(TOMNI, 10_000), Some(B));
+    let units = c.omni.units(TOMNI).unwrap();
+    let (a, b) = (c.bal(A, TOMNI) as i128, c.bal(B, TOMNI) as i128 - 1000);
+    let total = a + b;
+    let share_a = ((a * 1000 + total - 1) / total).min(1000);
+    let share_b = ((b * 1000 + total - 1) / total).min(1000 - share_a);
     let (t, code) = c.one(B, &p_sto(1, id, 1, Some(id)), None);
-    assert_eq!(code, Some(i64::MIN));
-    assert_eq!(c.omni.transaction(&t.txid.to_hex()).unwrap().unwrap()["unimplemented"], true);
+    assert_eq!(code, Some(0));
+    assert_eq!(c.bal(C, id), 6);
+    assert_eq!((c.bal(A, TOMNI) as i128, c.bal(B, TOMNI) as i128), (a + share_a, b + share_b));
+    assert_eq!(c.omni.units(TOMNI).unwrap(), units);
+    let rec = c.omni.transaction(&t.txid.to_hex()).unwrap().unwrap();
+    assert_eq!(rec["fee_distribution"]["total"], 1000);
 }
 
 #[test]
@@ -1089,3 +1099,6 @@ fn m7_change_issuer_history_two_in_one_block_and_back_by_a_reorg() {
     assert_eq!(c.omni.property(3).unwrap().unwrap()["issuer"], addr(B));
     assert_eq!(c.omni.consensus_hash().unwrap(), hash_before);
 }
+
+#[path = "scenarios_3c.rs"]
+mod s3c;
