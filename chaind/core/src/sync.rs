@@ -22,7 +22,8 @@ use arcade_chain::params::{check_auxpow_rules, check_context, rule_version, too_
 use arcade_chain::pow::{meets_target, pow_hash, target_from_bits, try_pow_hash, PowAlgo, U256};
 use arcade_chain::{Block, Hash256, Header};
 use rayon::prelude::*;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex};
@@ -33,10 +34,22 @@ use std::time::{Duration, Instant};
 const WINDOW: u32 = 4000;
 /// Free pool memory a downloader wants before it asks for the next batch.
 const MIN_ROOM: u64 = 8 << 20;
+/// A branch with only as much work as ours replaces it when the next block of ours did not come for this long ...
+const STALL_AFTER: Duration = Duration::from_secs(300);
+/// ... from this many different peers (tBTC 2026-12-02: headers 164389..164393 of a sibling branch whose blocks no peer
+/// had; the network's branch with the same work was ignored, so the chain stood at 164388 although its blocks were there)
+const STALL_PEERS: usize = 3;
 
 struct Sched {
     next: u32,
     requeue: VecDeque<Vec<(u32, Hash256)>>,
+}
+
+/// The next height to put on disk did not come: since when, and from which peers.
+struct Stall {
+    height: u32,
+    since: Instant,
+    peers: HashSet<SocketAddr>,
 }
 
 enum Msg {
@@ -71,6 +84,8 @@ pub struct Chain {
     starved: AtomicBool,
     /// when "no free peer" was last logged (once, then every 5 minutes)
     starved_logged: Mutex<Option<Instant>>,
+    /// the next height to put on disk that peers did not give us (a branch of as much work may then replace ours)
+    stall: Mutex<Option<Stall>>,
 }
 
 /// The proof of work of a header (its own hash, or its AuxPoW parent's): the expensive part, done in parallel.
@@ -211,6 +226,7 @@ impl Chain {
             peer_heights: Mutex::new(VecDeque::new()),
             starved: AtomicBool::new(false),
             starved_logged: Mutex::new(None),
+            stall: Mutex::new(None),
         }))
     }
 
@@ -499,6 +515,29 @@ impl Chain {
         self.requeue(vec![(height, id)]);
     }
 
+    /// A peer was asked for `missed` and did not give them. Counted only for the next height to put on disk: that one
+    /// holds everything above it.
+    fn note_missing(&self, missed: &[(u32, Hash256)], peer: SocketAddr) {
+        let h = self.stored() + 1;
+        if !missed.iter().any(|x| x.0 == h) {
+            return;
+        }
+        let mut st = self.stall.lock().unwrap();
+        if st.as_ref().is_none_or(|s| s.height != h) {
+            *st = Some(Stall { height: h, since: Instant::now(), peers: HashSet::new() });
+        }
+        st.as_mut().unwrap().peers.insert(peer);
+    }
+
+    /// The height our chain stands at, if its block did not come for STALL_AFTER from STALL_PEERS different peers;
+    /// with the time and the number of peers for the log.
+    fn stalled(&self) -> Option<(u32, Duration, usize)> {
+        let st = self.stall.lock().unwrap();
+        let s = st.as_ref()?;
+        (s.height == self.stored() + 1 && s.since.elapsed() >= STALL_AFTER && s.peers.len() >= STALL_PEERS)
+            .then(|| (s.height, s.since.elapsed(), s.peers.len()))
+    }
+
     /// The best chain changed from `from` up: what was scheduled there belonged to the old chain.
     fn reset_from(&self, from: u32) {
         let mut s = self.sched.lock().unwrap();
@@ -563,13 +602,27 @@ impl Chain {
             // a competing branch: only its checked part counts, and only with more work than ours above the fork
             let ours = (fork + 1..=htip).filter_map(|h| st.header(h)).fold(U256::ZERO, |a, (_, h)| a.checked_add(self.work_of(h.bits)).unwrap_or(U256::MAX));
             let theirs = good.iter().fold(U256::ZERO, |a, (_, h)| a.checked_add(self.work_of(h.bits)).unwrap_or(U256::MAX));
-            if theirs <= ours {
+            // as much work: ours stays (first seen), unless our next block did not come and their branch forks below it
+            // (Core counts only chains whose blocks it has: ours without blocks would not hold it either)
+            let stall = if theirs == ours { self.stalled().filter(|s| fork < s.0) } else { None };
+            if theirs < ours || (theirs == ours && stall.is_none()) {
                 return broken.map_or(Ok(htip), Err);
             }
             if let Some(cp) = self.params.last_checkpoint(htip).filter(|cp| fork < *cp) {
                 return Err(format!("forks below the checkpoint at {cp}"));
             }
-            self.log(&format!("reorg: a branch from height {fork} with more work replaces {} headers", htip - fork));
+            match stall {
+                None => self.log(&format!("reorg: a branch from height {fork} with more work replaces {} headers", htip - fork)),
+                Some((h, t, n)) => {
+                    self.log(&format!(
+                        "reorg: a branch from height {fork} with as much work replaces {} headers: block {h} of ours did not come from {n} peers in {} s",
+                        htip - fork,
+                        t.as_secs()
+                    ));
+                    // the branch now taken has to stall on its own before one of as much work may replace it again
+                    *self.stall.lock().unwrap() = None;
+                }
+            }
             // the raw blocks above the fork are of the old branch; they come again (the writer takes `hdr` too, so it
             // never counts an old block in between)
             if fork < self.stored() {
@@ -859,6 +912,7 @@ impl Chain {
                     *used = Instant::now();
                     if !missed.is_empty() {
                         // this peer does not have them all: the next one gets them
+                        self.note_missing(&missed, p.addr);
                         self.requeue(missed);
                         peer = None;
                         start += 1;
@@ -870,6 +924,7 @@ impl Chain {
                     // it rests, longer each time in a row (else it is taken again at once and holds the next request too,
                     // Lauf ltcmain 2026-11-30); a peer that dropped us half-way (Core eviction, Testnet) does not
                     if missed.len() == task.len() { lease.empty(); } else { lease.failed(); }
+                    self.note_missing(&missed, p.addr);
                     self.requeue(missed);
                     peer = None;
                     start += 1;
@@ -1145,6 +1200,109 @@ mod tests {
         assert_eq!(c.apply_headers(b).unwrap(), 5);
         assert_eq!(c.store.id_at(5).unwrap(), a[4].0);
         assert_eq!(c.stored(), 5);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn peer(i: u8) -> SocketAddr {
+        SocketAddr::from(([10, 0, 0, i], 48333))
+    }
+
+    /// Height `h` did not come from `n` different peers, the first time `ago` back.
+    fn stall_for(c: &Chain, h: u32, ago: Duration, n: u8) {
+        for i in 0..n {
+            c.note_missing(&[(h, Hash256([0; 32]))], peer(i));
+        }
+        let mut st = c.stall.lock().unwrap();
+        if let Some(s) = st.as_mut() {
+            s.since = Instant::now().checked_sub(ago).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_stall_counts_only_the_next_height_and_each_peer_once() {
+        let d = tmp("stallcount");
+        let c = chain(&d, Arc::new(InitSlot::new()));
+        let a = branch(&c, 0, 5, 1);
+        c.apply_headers(clone_batch(&a)).unwrap();
+        c.progress.stored.store(3, Ordering::SeqCst);
+        // heights above the next one do not count, the same peer twice counts once
+        c.note_missing(&[(5, a[4].0)], peer(1));
+        assert!(c.stall.lock().unwrap().is_none());
+        for i in [1, 1, 2] {
+            c.note_missing(&[(4, a[3].0), (5, a[4].0)], peer(i));
+        }
+        assert_eq!(c.stall.lock().unwrap().as_ref().unwrap().peers.len(), 2);
+        // 2 peers: not stalled, however long; 3 peers but fresh: not stalled either
+        stall_for(&c, 4, STALL_AFTER + Duration::from_secs(1), 0);
+        assert_eq!(c.stalled(), None);
+        c.note_missing(&[(4, a[3].0)], peer(3));
+        assert!(c.stalled().is_some());
+        *c.stall.lock().unwrap() = None;
+        stall_for(&c, 4, Duration::from_secs(10), 3);
+        assert_eq!(c.stalled(), None);
+        // the height came meanwhile: what was noted for it is no stall any more
+        stall_for(&c, 4, STALL_AFTER + Duration::from_secs(1), 3);
+        assert_eq!(c.stalled().map(|s| (s.0, s.2)), Some((4, 3)));
+        c.progress.stored.store(4, Ordering::SeqCst);
+        assert_eq!(c.stalled(), None);
+        // a new height starts its own count
+        c.note_missing(&[(5, a[4].0)], peer(9));
+        let st = c.stall.lock().unwrap();
+        assert_eq!((st.as_ref().unwrap().height, st.as_ref().unwrap().peers.len()), (5, 1));
+        drop(st);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_branch_with_as_much_work_replaces_ours_when_our_next_block_does_not_come() {
+        let d = tmp("tie");
+        let c = chain(&d, Arc::new(InitSlot::new()));
+        c.progress.live.store(true, Ordering::SeqCst);
+        let a = branch(&c, 0, 5, 1);
+        c.apply_headers(clone_batch(&a)).unwrap();
+        // blocks 1..3 on disk, a's 4 and 5 only as headers; b from 2 has as much work (3 headers) as ours above 2
+        c.progress.stored.store(3, Ordering::SeqCst);
+        let b = branch(&c, 2, 3, 2);
+        // not stalled (too short, too few peers): ours stays
+        stall_for(&c, 4, Duration::from_secs(10), 3);
+        assert_eq!(c.apply_headers(clone_batch(&b)).unwrap(), 5);
+        assert_eq!(c.store.id_at(5).unwrap(), a[4].0);
+        *c.stall.lock().unwrap() = None;
+        stall_for(&c, 4, STALL_AFTER + Duration::from_secs(1), 2);
+        assert_eq!(c.apply_headers(clone_batch(&b)).unwrap(), 5);
+        assert_eq!(c.store.id_at(5).unwrap(), a[4].0);
+        // block 4 did not come from 3 peers for STALL_AFTER: b replaces a from 3 up, block 3 of a is taken back
+        stall_for(&c, 4, STALL_AFTER + Duration::from_secs(1), 3);
+        assert_eq!(c.apply_headers(clone_batch(&b)).unwrap(), 5);
+        assert_eq!((c.store.id_at(3).unwrap(), c.store.id_at(5).unwrap()), (b[0].0, b[2].0));
+        assert_eq!(c.stored(), 2);
+        assert_eq!(c.store.height_of(&a[3].0), None);
+        assert!(c.stall.lock().unwrap().is_none());
+        // the download goes on with b's ids
+        assert_eq!(c.next_task(16, Duration::from_millis(10)).unwrap(), vec![(3, b[0].0), (4, b[1].0), (5, b[2].0)]);
+        // a again, with as much work: b has not stalled itself, so b stays (no back and forth)
+        assert_eq!(c.apply_headers(clone_batch(&a[2..])).unwrap(), 5);
+        assert_eq!(c.store.id_at(5).unwrap(), b[2].0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_branch_with_as_much_work_from_at_or_above_the_stalled_height_is_ignored() {
+        let d = tmp("tieabove");
+        let c = chain(&d, Arc::new(InitSlot::new()));
+        let a = branch(&c, 0, 5, 1);
+        c.apply_headers(clone_batch(&a)).unwrap();
+        c.progress.stored.store(3, Ordering::SeqCst);
+        stall_for(&c, 4, STALL_AFTER + Duration::from_secs(1), 3);
+        // from 4 (one header, as much work as our 5): it does not get past our missing block 4
+        let b = branch(&c, 4, 1, 2);
+        assert_eq!(c.apply_headers(b).unwrap(), 5);
+        assert_eq!(c.store.id_at(5).unwrap(), a[4].0);
+        // less work stays ignored, stalled or not
+        let e = branch(&c, 1, 3, 3);
+        assert_eq!(c.apply_headers(e).unwrap(), 5);
+        assert_eq!(c.store.id_at(2).unwrap(), a[1].0);
+        assert_eq!(c.stored(), 3);
         let _ = std::fs::remove_dir_all(&d);
     }
 
