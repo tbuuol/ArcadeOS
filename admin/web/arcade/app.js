@@ -401,7 +401,7 @@ let histFilter = 'all';   // all | in | out
 let curChain = store.get('arcade-chain', 'test');
 let wallets = null;       // letzte Antwort von /api/wallets
 let chainParams = null;   // /api/chainparams
-const TESTNETS = new Set(['test', 'ltctest', 'dgbtest']);
+// Testnet oder echtes Geld: sagt die Box je Kette ("testnet", aus TESTNETS in admin/src/wallets.rs); unbekannt = echtes Geld
 const cw = () => (wallets?.wallets || []).find((w) => w.chain === curChain) || null;
 const cp = () => (chainParams?.chains || []).find((c) => c.chain === curChain) || null;
 const typeKey = (c) => `arcade-type:${c}`;
@@ -519,7 +519,7 @@ function drawKonto() {
   const w = cw(), a = curAddr();
   if (!w) { el.innerHTML = '<p class="muted">Lade …</p>'; return; }
   const src = w.source === 'borrowed' ? '<span class="tag wait">geliehen</span>' : '<span class="tag ok">eigener Knoten</span>';
-  const real = !TESTNETS.has(w.chain) ? '<span class="tag warnt">echtes Geld</span>' : '<span class="tag">Testnet</span>';
+  const real = !w.testnet ? '<span class="tag warnt">echtes Geld</span>' : '<span class="tag">Testnet</span>';
   let body;
   if (w.needs_unlock || !a) {
     body = '<p class="muted">Für diese Kette braucht die Seite einmal deinen Schlüssel, um deine Adressen abzuleiten.</p><div class="row"><button type="button" class="alt" id="unl">Entsperren</button></div>';
@@ -542,7 +542,7 @@ function drawKonto() {
   const total = multi && w.total != null ? `<div class="kv total"><b>Total</b><span>${pep(w.total)} ${esc(w.unit)}${w.total_unconfirmed ? ` · +${pep(w.total_unconfirmed)}` : ''} <span class="muted small">(alle Adresstypen)</span></span></div>` : '';
   el.innerHTML = `<p class="cname">${esc(w.name)} ${src} ${real}</p>${body}${total}${w.source === 'borrowed' && a?.ready ? '<p class="muted small">Geliehen: der Teiler nennt die Münzen, jede wird hier in ihrem Block geprüft; ob sie noch unverbraucht ist, sagt der Teiler.</p>' : ''}`;
   if ($('#unl')) $('#unl').onclick = async () => { busyNow = true; const ok = await unlock($('#acctbox'), 'Passwort, um deine Adressen auf allen Ketten abzuleiten:'); busyNow = false; if (ok) { await loadWallets(); walletArea(); } };
-  stats([['Verfügbar', a?.confirmed != null ? pep(a.confirmed) : '–', w.unit], ['Total', w.total != null ? pep(w.total) : '–', w.unit], ['Herkunft', w.source === 'borrowed' ? 'geliehen' : 'eigener Knoten', ''], ['Netz', TESTNETS.has(w.chain) ? 'Testnet' : 'Mainnet', '']]);
+  stats([['Verfügbar', a?.confirmed != null ? pep(a.confirmed) : '–', w.unit], ['Total', w.total != null ? pep(w.total) : '–', w.unit], ['Herkunft', w.source === 'borrowed' ? 'geliehen' : 'eigener Knoten', ''], ['Netz', w.testnet ? 'Testnet' : 'Mainnet', '']]);
 }
 
 // Empfangen: die gewaehlte Adresse + QR
@@ -683,7 +683,7 @@ function txLink(chain, txid) {
 // Mempool (eigener Knoten: Median; geliehen: Schaetzung des Teilers). "Alles senden": die ganze Adresse minus Gebuehr.
 function sendFormChain() {
   const el = $('#sendform'), w = cw(), a = curAddr();
-  const unit = curUnit(), name = w?.name || cp()?.name || curChain, mainnet = !TESTNETS.has(curChain);
+  const unit = curUnit(), name = w?.name || cp()?.name || curChain, mainnet = !(w?.testnet ?? cp()?.testnet);
   const can = (a?.ready || a?.sendable) && a.confirmed > 0;
   let all = false;
   el.innerHTML = `<p class="muted">${esc(unit)} von deiner ${esc(W.TYPE_NAMES[curType()])}-Adresse an eine ${esc(name)}-Adresse.${mainnet ? ' <span class="tag warnt">echtes Geld</span>' : ''}</p>
