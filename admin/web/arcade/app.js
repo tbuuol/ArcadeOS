@@ -421,7 +421,7 @@ function walletArea() {
   const acc = isAccount();
   layout('wallet', ['Konto', acc ? 'Verlauf' : 'Münzen', 'Senden'], 'L');
   P.L.innerHTML = `<div class="box" id="acctbox"><h2>Konto</h2>
-      <label for="chainsel">Kette</label><select id="chainsel" aria-label="Kette wählen"></select>
+      <label id="chainlbl">Kette</label><div id="chainsel" class="csel"></div>
       <div class="chips" id="types"></div>
       <div id="kbody"></div><p class="muted small" id="offered"></p></div>
     <div id="steps"></div>`;
@@ -478,16 +478,34 @@ function walletRefresh() {
 }
 
 // Dropdown: alle Ketten mit ihrem Total
+let chainMenuOpen = false, chainMenuDoc = false;
 function drawChainSelect() {
+  // Eigenes Menue mit 2 Ebenen (User 2026-12-02): Eigene Knoten / Geliehene Knoten, darin Mainnet / Testnet
   const sel = $('#chainsel');
   if (!sel) return;
-  const list = wallets?.wallets?.length ? wallets.wallets : [{ chain: 'test', name: 'Pepecoin Testnet', unit: 'tPEP', ready: true, total: me.confirmed }];
-  const label = (w) => {
-    const bal = w.needs_unlock ? 'entsperren' : w.total != null && (w.ready || w.total || (w.addresses || []).some((x) => x.confirmed != null)) ? `${pep(w.total)} ${w.unit}` : w.source === 'borrowed' ? 'wird gelesen …' : '…';
-    return `${w.name} – ${bal}${w.source === 'borrowed' ? ' · geliehen' : w.chain !== 'test' ? ' · eigener Knoten' : ''}`;
+  const list = wallets?.wallets?.length ? wallets.wallets : [{ chain: 'test', name: 'Pepecoin Testnet', unit: 'tPEP', ready: true, total: me.confirmed, testnet: true }];
+  const bal = (w) => (w.needs_unlock ? 'entsperren' : w.total != null && (w.ready || w.total || (w.addresses || []).some((x) => x.confirmed != null)) ? `${pep(w.total)} ${w.unit}` : w.source === 'borrowed' ? 'wird gelesen …' : '…');
+  const cur = list.find((w) => w.chain === curChain) || list[0];
+  const item = (w) => `<button type="button" role="option" class="csel-item${w.chain === cur.chain ? ' on' : ''}" aria-selected="${w.chain === cur.chain}" data-chain="${esc(w.chain)}"><span>${esc(w.name)}</span><span class="csel-bal">${esc(bal(w))}</span></button>`;
+  const groups = [['Eigene Knoten', list.filter((w) => w.source !== 'borrowed')], ['Geliehene Knoten', list.filter((w) => w.source === 'borrowed')]];
+  const panel = groups.filter(([, ws]) => ws.length).map(([title, ws]) => `<div class="csel-h1">${title}</div>${[['Mainnet', ws.filter((w) => !w.testnet)], ['Testnet', ws.filter((w) => w.testnet)]]
+    .filter(([, xs]) => xs.length).map(([sub, xs]) => `<div class="csel-h2">${sub}</div>${xs.map(item).join('')}`).join('')}`).join('');
+  sel.innerHTML = `<button type="button" class="csel-btn" aria-haspopup="listbox" aria-expanded="${chainMenuOpen}" aria-labelledby="chainlbl"><span>${esc(cur.name)}</span><span class="csel-bal">${esc(bal(cur))}</span></button>
+    <div class="csel-panel${chainMenuOpen ? '' : ' hidden'}" role="listbox" aria-labelledby="chainlbl">${panel}</div>`;
+  const open = (on) => { chainMenuOpen = on; sel.querySelector('.csel-panel').classList.toggle('hidden', !on); sel.querySelector('.csel-btn').setAttribute('aria-expanded', String(on)); };
+  sel.querySelector('.csel-btn').onclick = () => { open(!chainMenuOpen); if (chainMenuOpen) sel.querySelector('.csel-item.on')?.focus(); };
+  sel.querySelectorAll('.csel-item').forEach((b) => { b.onclick = () => { chainMenuOpen = false; curChain = b.dataset.chain; store.set('arcade-chain', curChain); walletArea(); }; });
+  sel.onkeydown = (e) => {
+    if (e.key === 'Escape' && chainMenuOpen) { open(false); sel.querySelector('.csel-btn').focus(); }
+    if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && chainMenuOpen) {
+      const its = [...sel.querySelectorAll('.csel-item')], i = its.indexOf(document.activeElement);
+      its[(i + (e.key === 'ArrowDown' ? 1 : its.length - 1)) % its.length]?.focus(); e.preventDefault();
+    }
   };
-  sel.innerHTML = list.map((w) => `<option value="${esc(w.chain)}" ${w.chain === curChain ? 'selected' : ''}>${esc(label(w))}</option>`).join('');
-  sel.onchange = () => { curChain = sel.value; store.set('arcade-chain', curChain); walletArea(); };
+  if (!chainMenuDoc) {
+    chainMenuDoc = true;   // einmal: ein Klick ausserhalb schliesst das Menue
+    document.addEventListener('click', (e) => { const s = $('#chainsel'); if (chainMenuOpen && s && !s.contains(e.target)) { chainMenuOpen = false; drawChainSelect(); } });
+  }
   const off = wallets?.offered || [];
   $('#offered').textContent = off.length ? `Im Mesh außerdem angeboten: ${off.map((o) => o.name).join(', ')} – noch nicht nutzbar (Leihen aus oder hier nicht prüfbar).` : '';
 }

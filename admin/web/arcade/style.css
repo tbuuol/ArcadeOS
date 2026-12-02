@@ -505,6 +505,22 @@ select { appearance:none; -webkit-appearance:none; cursor:pointer; padding-right
   var(--field) linear-gradient(-45deg, transparent 50%, var(--pri) 50%) no-repeat calc(100% - 11px) 55% / 6px 6px; }
 select option { background:var(--bg1); color:var(--text); }
 #chainsel { font:600 1rem var(--body); margin-bottom:12px; }
+/* Kettenauswahl: eigenes Menue mit 2 Ebenen (User 2026-12-02) */
+.csel { position:relative; }
+.csel button { clip-path:none; box-shadow:none; text-transform:none; letter-spacing:0; border-radius:0; }
+.csel-btn { width:100%; display:flex; justify-content:space-between; gap:12px; align-items:center; text-align:left;
+  color:var(--text); background:var(--field) linear-gradient(45deg, transparent 50%, var(--pri) 50%) no-repeat calc(100% - 16px) 55% / 6px 6px;
+  border:1px solid var(--edge-soft); padding:9px 2.4em 9px 11px; font:600 1rem var(--body); }
+.csel-btn:focus-visible, .csel-item:focus-visible { outline:none; border-color:var(--pri); box-shadow:0 0 0 1px var(--pri), 0 0 14px rgba(var(--pri-rgb), .35); }
+.csel-bal { font:.9rem var(--mono); color:var(--muted); white-space:nowrap; }
+.csel-panel { position:absolute; z-index:30; left:0; right:0; top:calc(100% + 4px); max-height:min(60vh, 420px); overflow-y:auto;
+  background:var(--bg1); border:1px solid var(--edge); box-shadow:0 8px 24px rgba(0,0,0,.5); padding:4px 0; }
+.csel-h1 { padding:10px 12px 2px; font:var(--head-weight) .78rem var(--head); text-transform:uppercase; letter-spacing:.16em; color:var(--pri); }
+.csel-h2 { padding:6px 12px 2px 20px; font:600 .8rem var(--body); color:var(--muted); }
+.csel-item { width:100%; display:flex; justify-content:space-between; gap:12px; align-items:center; text-align:left;
+  padding:7px 12px 7px 32px; color:var(--text); background:transparent; font:600 1rem var(--body); border:1px solid transparent; }
+.csel-item:hover { background:rgba(var(--pri-rgb), .1); }
+.csel-item.on { background:rgba(var(--pri-rgb), .18); }
 .cname { margin:4px 0 0; font:var(--head-weight) 1.05rem var(--head); letter-spacing:.06em; }
 .tag.warnt { color:var(--warn); border-color:var(--warn); }
 .ask.danger { border-left-color:var(--warn); background:linear-gradient(160deg, rgba(255,90,60,.14), rgba(var(--pri-rgb), .05)); box-shadow:0 0 18px rgba(255,90,60,.25); }
