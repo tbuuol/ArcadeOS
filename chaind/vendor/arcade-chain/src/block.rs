@@ -245,11 +245,70 @@ impl Block {
         o.extend_from_slice(&self.extra);
         o
     }
+
+    /// The wire bytes for a peer that did not ask for MWEB data, as Litecoin Core sends them
+    /// (SERIALIZE_NO_MWEB): the HogEx as a plain transaction, no extension block after the
+    /// transactions. Header, txids and merkle root are unchanged; without MWEB this is `encode()`.
+    pub fn encode_without_mweb(&self, fmt: &Format) -> Vec<u8> {
+        let mut o = Vec::new();
+        o.extend_from_slice(&self.header.encode());
+        if let Some(a) = &self.auxpow {
+            o.extend_from_slice(&a.raw);
+        }
+        write_varint(&mut o, self.txs.len() as u64);
+        for t in &self.txs {
+            o.extend_from_slice(&t.raw_without_mweb(fmt));
+        }
+        if let Some(sig) = &self.sig {
+            write_varint(&mut o, sig.len() as u64);
+            o.extend_from_slice(sig);
+        }
+        if !fmt.mweb {
+            o.extend_from_slice(&self.extra);
+        }
+        o
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Litecoin testnet4 block 2,215,584 (7e35fabe…), the first with MWEB: 5 txs, the last a HogEx,
+    /// then 2,103 bytes of extension block. Without MWEB it is 1,209 bytes (2026-12-03).
+    #[test]
+    fn mweb_block_without_mweb() {
+        let raw = hex::decode(include_str!("../testdata/ltctest-2215584.hex").trim()).unwrap();
+        let fmt = Format::LITECOIN;
+        let b = Block::parse_with(&raw, &fmt).unwrap();
+        assert_eq!(raw.len(), 3315);
+        assert_eq!(b.extra.len(), 2103);
+        assert!(b.txs[4].hogex && b.txs[..4].iter().all(|t| !t.hogex));
+        assert_eq!(b.encode(), raw, "stored bytes unchanged");
+
+        let plain = b.encode_without_mweb(&fmt);
+        assert_eq!(plain.len(), 1209);
+        // a reader without MWEB (Bitcoin layout) takes it: same id, same txids, merkle root holds, nothing after
+        let p = Block::parse_with(&plain, &Format::BITCOIN).unwrap();
+        assert_eq!(p.id, b.id);
+        assert!(p.extra.is_empty());
+        assert_eq!(p.txs.iter().map(|t| t.txid).collect::<Vec<_>>(), b.txs.iter().map(|t| t.txid).collect::<Vec<_>>());
+        assert_eq!(p.computed_merkle_root(), p.header.merkle_root);
+        // HogEx: no witness, so plain legacy bytes; the other four as stored
+        assert_eq!(p.txs[4].raw, b.txs[4].encode_legacy());
+        for i in 0..4 {
+            assert_eq!(p.txs[i].raw, b.txs[i].raw);
+        }
+        assert_eq!(p.encode(), plain);
+    }
+
+    #[test]
+    fn without_mweb_is_encode_for_other_blocks() {
+        let raw = hex::decode(BTC_GENESIS_BLOCK).unwrap();
+        let b = Block::parse(&raw).unwrap();
+        assert_eq!(b.encode_without_mweb(&Format::LITECOIN), raw);
+        assert_eq!(b.encode_without_mweb(&Format::BITCOIN), raw);
+    }
 
     const BTC_GENESIS_BLOCK: &str = concat!(
         "0100000000000000000000000000000000000000000000000000000000000000000000003ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4a29ab5f49ffff001d1dac2b7c",

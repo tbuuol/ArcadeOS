@@ -255,6 +255,19 @@ fn parse_locator(p: &[u8]) -> Option<(Vec<Hash256>, Hash256)> {
 }
 
 /// The height of a block id on our chain, at most `tip`.
+/// A block of an MWEB chain asked for without the MWEB flag (MSG_MWEB_FLAG, 1 << 29) goes out as Litecoin Core sends
+/// it then (SERIALIZE_NO_MWEB): the HogEx as a plain transaction, no extension block. A peer without MWEB (OmniLite
+/// 0.18, 2026-12-03) can't read the stored form and lets the request run out. Stored as it is; unreadable stays as it is.
+fn without_mweb_unless_asked(fmt: &arcade_chain::format::Format, kind: u32, raw: Vec<u8>) -> Vec<u8> {
+    if !fmt.mweb || kind & arcade_chain::format::MSG_MWEB_FLAG != 0 {
+        return raw;
+    }
+    match arcade_chain::Block::parse_with(&raw, fmt) {
+        Ok(b) if !b.extra.is_empty() || b.txs.iter().any(|t| t.hogex) => b.encode_without_mweb(fmt),
+        _ => raw,
+    }
+}
+
 fn on_chain(c: &Chain, id: &Hash256, tip: u32) -> Option<u32> {
     c.store.height_of(id).filter(|&h| h <= tip && c.store.id_at(h) == Some(*id))
 }
@@ -374,8 +387,9 @@ fn serve(c: &Chain, l: &Listen, relay: Option<&Relay>, mut s: TcpStream, addr: S
                 for _ in 0..n {
                     let kind = u32::from_le_bytes(r.take(4).ok_or("bad getdata")?.try_into().unwrap());
                     let h = r.hash().ok_or("bad getdata")?;
-                    // blocks only (MSG_BLOCK; the witness/MWEB flag bits ignored), and only those of our chain on disk
+                    // blocks only (MSG_BLOCK; the witness flag bit ignored), and only those of our chain on disk
                     let raw = (kind & 0xffff == MSG_BLOCK).then(|| on_chain(c, &h, tip)).flatten().and_then(|height| c.store.block(height));
+                    let raw = raw.map(|r| without_mweb_unless_asked(&c.params.format, kind, r));
                     match raw {
                         Some(raw) => {
                             send(&w, magic, "block", &raw)?;
@@ -494,6 +508,23 @@ fn announcer(c: Arc<Chain>, l: Arc<Listen>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// tLTC 2,215,584 (first MWEB block): without the MWEB flag 1,209 bytes, with it the stored 3,315; a chain
+    /// without MWEB and a block without MWEB data as stored.
+    #[test]
+    fn mweb_only_when_asked() {
+        use arcade_chain::format::{Format, MSG_MWEB_FLAG, MSG_WITNESS_FLAG};
+        let h = include_str!("../../vendor/arcade-chain/testdata/ltctest-2215584.hex").trim();
+        let raw: Vec<u8> = (0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap()).collect();
+        let ltc = Format::LITECOIN;
+        let plain = without_mweb_unless_asked(&ltc, MSG_BLOCK | MSG_WITNESS_FLAG, raw.clone());
+        assert_eq!(plain.len(), 1209);
+        assert_eq!(without_mweb_unless_asked(&ltc, MSG_BLOCK, raw.clone()), plain);
+        assert_eq!(without_mweb_unless_asked(&ltc, MSG_BLOCK | MSG_WITNESS_FLAG | MSG_MWEB_FLAG, raw.clone()), raw);
+        assert_eq!(without_mweb_unless_asked(&Format::BITCOIN, MSG_BLOCK | MSG_WITNESS_FLAG, raw.clone()), raw);
+        assert_eq!(without_mweb_unless_asked(&ltc, MSG_BLOCK, plain.clone()), plain, "a block without MWEB data stays");
+        assert_eq!(without_mweb_unless_asked(&ltc, MSG_BLOCK, vec![1, 2, 3]), vec![1, 2, 3], "unreadable stays");
+    }
 
     #[test]
     fn locator_parses_and_refuses_too_long() {

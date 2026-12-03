@@ -70,6 +70,27 @@ impl Tx {
         fmt.mweb && raw.len() > o + 1 && raw[o] == 0 && raw[o + 1] & FLAG_MWEB != 0
     }
 
+    /// The bytes as Litecoin Core sends them to a peer that did not ask for MWEB data
+    /// (SERIALIZE_NO_MWEB): the MWEB flag and the empty MWEB part (the HogEx's 00 before the lock
+    /// time) left out; with no flag left, marker and flags byte go too. Other transactions as stored.
+    pub fn raw_without_mweb(&self, fmt: &Format) -> std::borrow::Cow<'_, [u8]> {
+        if !self.hogex || !Tx::raw_is_hogex(&self.raw, fmt) {
+            return (&self.raw[..]).into();
+        }
+        let o = if fmt.tx_time { 8 } else { 4 };
+        let r = &self.raw;
+        let flags = r[o + 1] & !FLAG_MWEB;
+        let mut out = Vec::with_capacity(r.len());
+        out.extend_from_slice(&r[..o]);
+        if flags != 0 {
+            out.extend_from_slice(&[0, flags]);
+        }
+        // r[len-5] is the MWEB part's 00 (a HogEx has no other), then 4 bytes lock time
+        out.extend_from_slice(&r[o + 2..r.len() - 5]);
+        out.extend_from_slice(&r[r.len() - 4..]);
+        out.into()
+    }
+
     pub fn has_witness(&self) -> bool {
         self.inputs.iter().any(|i| !i.witness.is_empty())
     }
@@ -300,6 +321,30 @@ mod tests {
         let mut bad = hx.clone();
         bad[5] = 0x02;
         assert!(Tx::parse(&bad).is_err(), "unknown flags are refused");
+
+        // without MWEB (for a peer that did not ask for it): the plain legacy bytes
+        let fmt = Format::LITECOIN;
+        let tx = Tx::parse_with(&hx, &fmt).unwrap();
+        assert_eq!(&tx.raw_without_mweb(&fmt)[..], &legacy.raw[..]);
+        assert_eq!(&legacy.raw_without_mweb(&fmt)[..], &legacy.raw[..], "a tx without MWEB stays as it is");
+
+        // HogEx with witness too (flags 0x09): marker and 0x01 stay, the witness stays, the 00 goes
+        let wit = [0x01, 0x01, 0x00]; // one input: one witness item of one byte 00
+        let mut w9 = legacy.raw[..4].to_vec();
+        w9.extend_from_slice(&[0x00, 0x09]);
+        w9.extend_from_slice(&legacy.raw[4..body_end]);
+        w9.extend_from_slice(&wit);
+        w9.push(0x00);
+        w9.extend_from_slice(&legacy.raw[body_end..]);
+        let mut w1 = legacy.raw[..4].to_vec();
+        w1.extend_from_slice(&[0x00, 0x01]);
+        w1.extend_from_slice(&legacy.raw[4..body_end]);
+        w1.extend_from_slice(&wit);
+        w1.extend_from_slice(&legacy.raw[body_end..]);
+        let t9 = Tx::parse_with(&w9, &fmt).unwrap();
+        assert!(t9.hogex);
+        assert_eq!(&t9.raw_without_mweb(&fmt)[..], &w1[..]);
+        assert_eq!(Tx::parse_with(&w1, &Format::BITCOIN).unwrap().txid, legacy.txid);
     }
 
     /// output_at gives the same output as the full parse: legacy, segwit and timed (PoS) txs,
