@@ -307,7 +307,7 @@ pub fn build(app: &App, account: &str, id: &str) -> Result<Value, (u16, String)>
         return Err((409, "that inscription is not yours to send any more".into()));
     }
     let outs = outputs(&a.kind, &a.to_address, a.sats, &a.inscription).map_err(|e| (400, e))?;
-    let mut v = crate::fund(app, &a.address, outs, "#App-Senden")?;
+    let mut v = crate::fund(app, &a.address, outs, "#Sent by app")?;
     let offer = v["offer"].as_str().unwrap_or("").to_string();
     with(app, |s| {
         if let Some(x) = s.rows.get_mut(id) {

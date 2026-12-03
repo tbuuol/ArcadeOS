@@ -135,12 +135,12 @@ fn ask(net: &str, calls: &[(String, Value)]) -> Result<Vec<Result<Value, String>
     }
     Ok(answers.into_iter().map(|a| match a.get("r") {
         Some(r) => Ok(r.clone()),
-        None => Err(a["e"][1].as_str().unwrap_or("Fehler beim Teiler").to_string()),
+        None => Err(a["e"][1].as_str().unwrap_or("error at the sharer").to_string()),
     }).collect())
 }
 
 fn ask1(net: &str, m: &str, p: Value) -> Result<Value, String> {
-    ask(net, &[(m.to_string(), p)])?.pop().ok_or("keine Antwort")?
+    ask(net, &[(m.to_string(), p)])?.pop().ok_or("no answer")?
 }
 
 // ------------------------------------------------------------------ der gemeinsame Blockholer
@@ -313,7 +313,7 @@ fn block_raw(net: &str, id: &Hash256) -> Result<Arc<Vec<u8>>, String> {
     if let Some(r) = st().lock().unwrap().blocks.get(id).cloned() {
         return Ok(r);
     }
-    let raw = hex::decode(ask1(net, "getblock", json!([id.to_hex(), false]))?.as_str().ok_or("getblock")?).map_err(|_| "getblock: kein hex")?;
+    let raw = hex::decode(ask1(net, "getblock", json!([id.to_hex(), false]))?.as_str().ok_or("getblock")?).map_err(|_| "getblock: no hex")?;
     let raw = Arc::new(raw);
     st().lock().unwrap().keep(*id, raw.clone());
     Ok(raw)
@@ -333,7 +333,7 @@ fn tx_raw(net: &str, txid: &Hash256) -> Result<(Vec<u8>, Option<u32>), String> {
         }
     }
     let r = ask1(net, "getrawtransaction", json!([txid.to_hex(), 0]))?;
-    Ok((hex::decode(r.as_str().ok_or("getrawtransaction")?).map_err(|_| "kein hex")?, None))
+    Ok((hex::decode(r.as_str().ok_or("getrawtransaction")?).map_err(|_| "no hex")?, None))
 }
 
 /// Mempool der Teiler (ihr Wort), hoechstens alle 20 s gefragt
@@ -372,7 +372,7 @@ pub fn tx_json(t: &Tx) -> Value {
 }
 
 fn not_yet() -> String {
-    "die geliehene Kette wird noch geholt".into()
+    "the borrowed chain is still being fetched".into()
 }
 
 /// Ein RPC-Aufruf, beantwortet aus der eigenen Liste und geliehenen, geprueften Bytes
@@ -382,7 +382,7 @@ pub fn call(net: &'static str, m: &str, p: &Value) -> Result<Value, String> {
         let g = st().lock().unwrap();
         (g.tip(), g.synced)
     };
-    let hash_arg = |i: usize| p.get(i).and_then(Value::as_str).and_then(|s| Hash256::from_hex(s).ok()).ok_or(format!("{m}: Hash fehlt"));
+    let hash_arg = |i: usize| p.get(i).and_then(Value::as_str).and_then(|s| Hash256::from_hex(s).ok()).ok_or(format!("{m}: hash missing"));
     let verbose = |i: usize, dflt: bool| match p.get(i) {
         None | Some(Value::Null) => dflt,
         Some(Value::Bool(b)) => *b,
@@ -401,7 +401,7 @@ pub fn call(net: &'static str, m: &str, p: &Value) -> Result<Value, String> {
             }
         }
         "getblockhash" => {
-            let h = p.get(0).and_then(Value::as_u64).ok_or("getblockhash: Hoehe fehlt")? as u32;
+            let h = p.get(0).and_then(Value::as_u64).ok_or("getblockhash: height missing")? as u32;
             let g = st().lock().unwrap();
             match g.tip() {
                 Some(t) if h >= g.anchor && h <= t => Ok(json!(g.hashes[(h - g.anchor) as usize].to_hex())),
@@ -440,7 +440,7 @@ pub fn call(net: &'static str, m: &str, p: &Value) -> Result<Value, String> {
             if !verbose(1, false) {
                 return Ok(json!(hex::encode(&raw)));
             }
-            let t = Tx::parse_with(&raw, fmt).map_err(|_| "Transaktion unlesbar".to_string())?;
+            let t = Tx::parse_with(&raw, fmt).map_err(|_| "transaction unreadable".to_string())?;
             let mut v = tx_json(&t);
             // bestaetigt: in einem Block der eigenen Liste; unbestaetigt: im Mempool der Teiler; sonst aelter als der Anker
             let conf = match (height, tip) {
@@ -460,8 +460,8 @@ pub fn call(net: &'static str, m: &str, p: &Value) -> Result<Value, String> {
             Ok(v)
         }
         "decoderawtransaction" => {
-            let raw = hex::decode(p.get(0).and_then(Value::as_str).unwrap_or("")).map_err(|_| "kein hex".to_string())?;
-            let t = Tx::parse_with(&raw, fmt).map_err(|_| "Transaktion unlesbar".to_string())?;
+            let raw = hex::decode(p.get(0).and_then(Value::as_str).unwrap_or("")).map_err(|_| "no hex".to_string())?;
+            let t = Tx::parse_with(&raw, fmt).map_err(|_| "transaction unreadable".to_string())?;
             Ok(tx_json(&t))
         }
         "getrawmempool" => Ok(json!(pool(net).iter().map(|h| h.to_hex()).collect::<Vec<_>>())),
@@ -475,8 +475,8 @@ pub fn call(net: &'static str, m: &str, p: &Value) -> Result<Value, String> {
             st().lock().unwrap().pool.1 = None; // naechste Frage nach dem Mempool neu
             Ok(r)
         }
-        "sendtoaddress" => Err("Startguthaben ist aus: diese Arcade leiht Pepecoin Testnet und hat keine eigene Knoten-Wallet".into()),
-        _ => Err(format!("{m}: ueber die geliehene Kette nicht verfuegbar")),
+        "sendtoaddress" => Err("Starter coins are off: this arcade borrows Pepecoin testnet and has no node wallet of its own".into()),
+        _ => Err(format!("{m}: not available on the borrowed chain")),
     }
 }
 

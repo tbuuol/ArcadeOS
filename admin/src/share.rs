@@ -276,7 +276,7 @@ fn post(addr: &str, body: &[u8], wait: Duration) -> Result<Vec<u8>, String> {
     s.write_all(body).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     s.take(MAX_ANSWER as u64 + 4096).read_to_end(&mut out).map_err(|e| e.to_string())?;
-    let at = out.windows(4).position(|w| w == b"\r\n\r\n").ok_or("keine HTTP-Antwort")? + 4;
+    let at = out.windows(4).position(|w| w == b"\r\n\r\n").ok_or("no HTTP answer")? + 4;
     Ok(out[at..].to_vec())
 }
 
@@ -284,8 +284,8 @@ fn post(addr: &str, body: &[u8], wait: Duration) -> Result<Vec<u8>, String> {
 fn ask_node(chain: &Chain, calls: &[(String, Value)]) -> Result<Vec<Value>, String> {
     let batch: Vec<Value> = calls.iter().enumerate().map(|(i, (m, p))| json!({"jsonrpc": "1.0", "id": i, "method": m, "params": p})).collect();
     let raw = post(chain.rpc, Value::Array(batch).to_string().as_bytes(), Duration::from_secs(60))?;
-    let got: Value = serde_json::from_slice(&raw).map_err(|_| "Antwort des Knotens ist kein JSON".to_string())?;
-    let arr = got.as_array().ok_or("Antwort des Knotens ist keine Liste")?;
+    let got: Value = serde_json::from_slice(&raw).map_err(|_| "the node's answer is not JSON".to_string())?;
+    let arr = got.as_array().ok_or("the node's answer is not a list")?;
     let mut by_id: HashMap<u64, &Value> = HashMap::new();
     for a in arr {
         if let Some(i) = a["id"].as_u64() {

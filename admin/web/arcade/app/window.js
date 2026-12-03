@@ -378,11 +378,11 @@ async function walletAsk() {
   if (walletOn) return { wallet: true, status: 'already' };
   if (asking) return asking;                       // eine Karte zur Zeit; jede Frage bekommt dieselbe Antwort
   asking = (async () => {
-    const name = appInfo.name || 'Diese App';
-    const yes = await card(`${name} möchte deine Wallet sehen`, [
-      `${name}${appInfo.by ? ` von @${appInfo.by}` : ''} möchte wissen, wer spielt: deine Adresse${account.tag ? ` und @${account.tag}` : ''}, dein Guthaben (Pepecoin-Testnet) und wie viele Inschriften du besitzt.`,
-      'Ausgeben kann die App damit nichts. Du kannst die Zustimmung oben in der Leiste jederzeit zurücknehmen.',
-    ], 'Ja, zeigen', 'Nein');
+    const name = appInfo.name || 'This app';
+    const yes = await card(`${name} wants to see your wallet`, [
+      `${name}${appInfo.by ? ` by @${appInfo.by}` : ''} wants to know who is playing: your address${account.tag ? ` and @${account.tag}` : ''}, your balance (Pepecoin testnet) and how many inscriptions you own.`,
+      'The app cannot spend anything with this. You can revoke your consent in the bar at the top at any time.',
+    ], 'Yes, show', 'No');
     if (!yes) return { wallet: false, status: 'declined' };
     await post(`/api/access/${id}`, { wallet: true });
     walletOn = true; showWallet();
@@ -408,19 +408,19 @@ function certCard(who) {
     const box = document.createElement('div'); box.className = 'ask';
     const c = document.createElement('div'); c.className = 'card';
     const add = (tag, text) => { const e = document.createElement(tag); e.textContent = text; c.append(e); return e; };
-    const name = (appInfo && appInfo.name) || 'Diese App';
-    add('h2', `In ${name} als ${who.tag ? `@${who.tag}` : 'du selbst'} spielen?`);
-    add('p', 'Die anderen Spieler sehen dann deinen @name und deine Adresse statt eines Gastnamens; Tauschen geht nur so. Dein Browser signiert dafür einmal einen Nachweis (einen Tag gültig). Ausgeben kann damit niemand etwas.');
+    const name = (appInfo && appInfo.name) || 'This app';
+    add('h2', `Play in ${name} as ${who.tag ? `@${who.tag}` : 'yourself'}?`);
+    add('p', 'The other players then see your @name and your address instead of a guest name; trading only works this way. Your browser signs a proof for this once (valid for one day). Nobody can spend anything with it.');
     const why = add('p', '');
     let pw = null;
     if (!acct) {
       pw = document.createElement('input'); pw.type = 'password'; pw.className = 'pw';
-      pw.placeholder = 'Dein Passwort'; pw.autocomplete = 'current-password';
+      pw.placeholder = 'Your password'; pw.autocomplete = 'current-password';
       c.append(pw);
     }
     const row = document.createElement('div'); row.className = 'row';
-    const bn = document.createElement('button'); bn.type = 'button'; bn.textContent = 'Als Gast spielen';
-    const by = document.createElement('button'); by.type = 'button'; by.className = 'yes'; by.textContent = 'Als ich spielen';
+    const bn = document.createElement('button'); bn.type = 'button'; bn.textContent = 'Play as guest';
+    const by = document.createElement('button'); by.type = 'button'; by.className = 'yes'; by.textContent = 'Play as me';
     row.append(bn, by); c.append(row); box.append(c);
     const end = (v) => { box.remove(); done(v); };
     bn.onclick = () => end(null);
@@ -447,7 +447,7 @@ async function playerCert() {
     const a = acct || await certCard(h.who);
     if (!a) { asGuest = true; return null; }
     if (a.address !== h.who.address) return null;
-    C = C || await import('../crypto.js?v=6');
+    C = C || await import('../crypto.js?v=7');
     cert = { address: a.address, expires: h.sign.expires, sig: C.signMessage(a.priv, h.sign.message) };
     return cert;
   })();
@@ -457,19 +457,19 @@ const pep = (s) => (s / 1e8).toFixed(8).replace(/0+$/, '').replace(/\.$/, '');
 
 async function unlockWith(pw) {
   if (acct) return acct;
-  C = C || await import('../crypto.js?v=6');
+  C = C || await import('../crypto.js?v=7');
   const me = await get('/api/me');
-  if (!me.tag) throw new Error('Dieses Konto hat noch keinen @name: bitte auf der Arcade-Seite anmelden.');
+  if (!me.tag) throw new Error('This account has no @name yet: please sign in on the Arcade page.');
   const w = await get(`/signin/${encodeURIComponent(me.tag)}`);
   const a = C.fullAccount(await C.arcadeOpen(w.blob, pw));
-  if (a.address !== me.address) throw new Error('Dieser Tresor gehört nicht zu diesem Konto.');
+  if (a.address !== me.address) throw new Error('This vault does not belong to this account.');
   acct = a;
   return acct;
 }
 
 function sendCard(r, offer) {
   return new Promise((done) => {
-    const name = (appInfo && appInfo.name) || 'Diese App';
+    const name = (appInfo && appInfo.name) || 'This app';
     const tx = offer && offer.tx;
     const inSum = tx ? tx.inputs.reduce((s, i) => s + i.amount, 0) : 0;
     const outSum = tx ? tx.outputs.reduce((s, o) => s + o.value, 0) : 0;
@@ -478,22 +478,22 @@ function sendCard(r, offer) {
     const box = document.createElement('div'); box.className = 'ask';
     const c = document.createElement('div'); c.className = 'card';
     const add = (tag, text, cls) => { const e = document.createElement(tag); e.textContent = text; if (cls) e.className = cls; c.append(e); return e; };
-    add('h2', `${name} möchte ${r.kind === 'inscription' ? 'eine Inschrift' : 'Coins'} senden`);
-    add('p', `An: ${r.to_tag ? `@${r.to_tag} (${r.to_address})` : r.to_address}`);
-    add('p', r.kind === 'inscription' ? `Inschrift: ${r.name || r.inscription}` : `Betrag: ${pep(r.sats)} PEP (Testnet)`);
-    if (r.label || r.note) add('p', `Die App sagt: ${[r.label, r.note].filter(Boolean).join(' – ')}`);
-    if (tx) add('p', `Gebühr: ${pep(fee)} PEP · zusammen ${pep(total)} PEP von deinem Guthaben`);
-    const why = add('p', offer ? '' : 'Die Box konnte die Transaktion nicht bauen.');
+    add('h2', `${name} wants to send ${r.kind === 'inscription' ? 'an inscription' : 'coins'}`);
+    add('p', `To: ${r.to_tag ? `@${r.to_tag} (${r.to_address})` : r.to_address}`);
+    add('p', r.kind === 'inscription' ? `Inscription: ${r.name || r.inscription}` : `Amount: ${pep(r.sats)} PEP (Testnet)`);
+    if (r.label || r.note) add('p', `The app says: ${[r.label, r.note].filter(Boolean).join(' – ')}`);
+    if (tx) add('p', `Fee: ${pep(fee)} PEP · total ${pep(total)} PEP from your balance`);
+    const why = add('p', offer ? '' : 'The box could not build the transaction.');
     let pw = null;
     if (offer && !acct) {
       pw = document.createElement('input');
-      pw.type = 'password'; pw.placeholder = 'Dein Passwort zum Signieren'; pw.autocomplete = 'current-password';
+      pw.type = 'password'; pw.placeholder = 'Your password to sign'; pw.autocomplete = 'current-password';
       pw.className = 'pw';
       c.append(pw);
     }
     const row = document.createElement('div'); row.className = 'row';
-    const bn = document.createElement('button'); bn.type = 'button'; bn.textContent = 'Nein';
-    const by = document.createElement('button'); by.type = 'button'; by.className = 'yes'; by.textContent = 'Ja, senden';
+    const bn = document.createElement('button'); bn.type = 'button'; bn.textContent = 'No';
+    const by = document.createElement('button'); by.type = 'button'; by.className = 'yes'; by.textContent = 'Yes, send';
     row.append(bn); if (offer) row.append(by);
     c.append(row); box.append(c);
     const end = (v) => { box.remove(); done(v); };
@@ -501,10 +501,10 @@ function sendCard(r, offer) {
     const go = async () => {
       by.disabled = bn.disabled = true;
       try {
-        why.textContent = 'Signiere …';
+        why.textContent = 'Signing …';
         const a = await unlockWith(pw ? pw.value : '');
         const hex = C.signTx(offer.tx, a);
-        why.textContent = 'Sende …';
+        why.textContent = 'Sending …';
         await post(`/api/sendreqs/${r.id}/send`, { offer: offer.offer, hex });
         end(true);
       } catch (e) {
@@ -516,7 +516,7 @@ function sendCard(r, offer) {
     if (pw) pw.onkeydown = (e) => { if (e.key === 'Enter') go(); };
     $('#stage').append(box);
     (pw || by).focus();
-    if (!offer) why.textContent = `Geht nicht: ${r.buildError}`;
+    if (!offer) why.textContent = `Not possible: ${r.buildError}`;
   });
 }
 
@@ -556,7 +556,7 @@ function iSign(t) {
   return !nftSide(t.get) && t.role === 'proposer';
 }
 const pause = (ms) => new Promise((ok) => setTimeout(ok, ms));
-const whoIs = (p) => (p && p.tag ? `@${p.tag}` : 'dem anderen Spieler');
+const whoIs = (p) => (p && p.tag ? `@${p.tag}` : 'the other player');
 function roomWith(pid) { for (const [k, s] of Object.entries(seats)) if (s.live && s.members[pid]) return k; return ''; }
 function tradeSay(t, status, extra) {
   t.status = status;
@@ -589,20 +589,20 @@ function tradeSide(l, list) {
 }
 async function sideWords(l) {
   if (Array.isArray(l)) return (await Promise.all(l.map(sideWords))).join(', ');
-  if (!l) return 'nichts';
+  if (!l) return 'nothing';
   if (l.inscription) {
     try {
       const j = await get(`/r/inscription/${encodeURIComponent(l.inscription)}`);
       const nm = j.json && typeof j.json === 'object' && typeof j.json.name === 'string' ? ` (${j.json.name.slice(0, 40)})` : '';
-      return `Inschrift #${j.number}${nm}`;
-    } catch { return `Inschrift ${l.inscription.slice(0, 10)}…`; }
+      return `Inscription #${j.number}${nm}`;
+    } catch { return `Inscription ${l.inscription.slice(0, 10)}…`; }
   }
   if (l.coins) return `${l.coins} PEP (Testnet)`;
-  return 'etwas';
+  return 'something';
 }
 async function tradeWords(t) {
   const [g, r] = await Promise.all([sideWords(t.give), sideWords(t.get)]);
-  return `Du gibst ${g} und bekommst ${r}, im Tausch mit ${whoIs(t.peer)}. Eine Transaktion: beide Seiten bewegen sich oder keine.`;
+  return `You give ${g} and get ${r}, in a trade with ${whoIs(t.peer)}. One transaction: both sides move or neither does.`;
 }
 const pepSigned = (n) => { const v = BigInt(n); return (v < 0n ? '−' : '+') + pep(Number(v < 0n ? -v : v)); };
 
@@ -620,12 +620,12 @@ function tradeCard(title, lead, prepare, yesText) {
     let pw = null;
     if (!acct) {
       pw = document.createElement('input'); pw.type = 'password'; pw.className = 'pw';
-      pw.placeholder = 'Dein Passwort'; pw.autocomplete = 'current-password';
+      pw.placeholder = 'Your password'; pw.autocomplete = 'current-password';
       c.append(pw);
     }
     const row = document.createElement('div'); row.className = 'row';
-    const bn = document.createElement('button'); bn.type = 'button'; bn.textContent = 'Nein';
-    const by = document.createElement('button'); by.type = 'button'; by.className = 'yes'; by.textContent = 'Weiter';
+    const bn = document.createElement('button'); bn.type = 'button'; bn.textContent = 'No';
+    const by = document.createElement('button'); by.type = 'button'; by.className = 'yes'; by.textContent = 'Next';
     row.append(bn, by); c.append(row); box.append(c);
     let ready = null;
     const end = (v) => { box.remove(); done(v); };
@@ -634,7 +634,7 @@ function tradeCard(title, lead, prepare, yesText) {
       by.disabled = bn.disabled = true;
       try {
         if (!ready) {
-          why.textContent = 'Prüfe …';
+          why.textContent = 'Checking …';
           const a = await unlockWith(pw ? pw.value : '');
           if (pw) { pw.remove(); pw = null; }
           ready = await prepare(a);
@@ -642,7 +642,7 @@ function tradeCard(title, lead, prepare, yesText) {
           why.textContent = '';
           by.textContent = yesText;
         } else {
-          why.textContent = 'Signiere …';
+          why.textContent = 'Signing …';
           await ready.go();
           end(true);
           return;
@@ -659,7 +659,7 @@ function tradeCard(title, lead, prepare, yesText) {
 }
 
 function feeLine(r, t) {
-  return `Netzgebühr ${pep(r.fee)} PEP, ${r.fee_by === 'you' ? 'zahlst du' : `zahlt ${whoIs(t.peer)}`}. Dein Guthaben ändert sich um ${pepSigned(r.net)} PEP.`;
+  return `Network fee ${pep(r.fee)} PEP, paid by ${r.fee_by === 'you' ? 'you' : whoIs(t.peer)}. Your balance changes by ${pepSigned(r.net)} PEP.`;
 }
 
 // Zuerst signieren: bauen lassen, eigene Inputs signieren, versiegelt an den anderen. `before`: was vor den
@@ -667,19 +667,19 @@ function feeLine(r, t) {
 async function tradeSign(t, title, before) {
   const s = seats[t.room];
   const ok = await tradeCard(title, await tradeWords(t), async (a) => {
-    if (!s || a.address !== s.me.address) throw new Error('Du spielst in diesem Raum nicht als dieses Konto.');
+    if (!s || a.address !== s.me.address) throw new Error('You are not playing as this account in this room.');
     const key = await get(`/api/key?to=${encodeURIComponent(t.peer.address)}`);
-    if (!key.pubkey) throw new Error(`${whoIs(t.peer)} hat noch keinen Nachrichtenschlüssel veröffentlicht; ohne ihn kann das Teilstück nicht versiegelt werden.`);
+    if (!key.pubkey) throw new Error(`${whoIs(t.peer)} has not published a messaging key yet; without it the signed half cannot be sealed.`);
     const b = await post('/api/trades/build', { card: id, with: t.peer.address, give: t.give, get: t.get, coinpub: a.pub, chain: 'test' });
     const mine = '76a914' + C.bytesToHex(C.hash160(C.hexToBytes(a.pub))) + '88ac', ins = (b.tx && b.tx.inputs) || [];
-    if (!ins.length || ins[0].script !== mine || ins.every((i) => i.script === mine)) throw new Error('Die Box hat etwas Unerwartetes gebaut - nichts signiert.');
+    if (!ins.length || ins[0].script !== mine || ins.every((i) => i.script === mine)) throw new Error('The box built something unexpected - nothing signed.');
     return {
-      lines: [feeLine(b, t), 'Signiert wird nur deine Hälfte; erst wenn der andere seine signiert, sendet seine Arcade beides zusammen.'],
+      lines: [feeLine(b, t), 'Only your half is signed; once the other player signs theirs, their arcade sends both together.'],
       go: async () => {
         const hex = C.signTxPart(b.tx, a);
         const body = new TextEncoder().encode(JSON.stringify({ v: 1, kind: 'arcadeos-trade', id: t.id, a: a.address, b: t.peer.address, raw: hex }));
         const parts = b64(C.boxSeal(body, C.hexToBytes(key.pubkey))).match(new RegExp(`.{1,${TRADE_PIECE}}`, 'g')) || [];
-        if (parts.length > TRADE_PIECES) throw new Error('Dieser Tausch ist zu groß für den Raum.');
+        if (parts.length > TRADE_PIECES) throw new Error('This trade is too big for the room.');
         if (before && !t.saidYes) { await before(); t.saidYes = true; }
         for (let i = 0; i < parts.length; i++) {
           await tradeSend(t, { t: 'leg', n: i, of: parts.length, part: parts[i] });
@@ -687,7 +687,7 @@ async function tradeSign(t, title, before) {
         }
       },
     };
-  }, 'Ja, signieren');
+  }, 'Yes, sign');
   if (!ok) return false;
   tradeSay(t, 'signed');
   return true;
@@ -698,23 +698,23 @@ async function tradeFinish(t) {
   try {
     let txid = '';
     const s = seats[t.room];
-    const ok = await tradeCard('Tausch abschließen?', await tradeWords(t), async (a) => {
-      if (!s || a.address !== s.me.address) throw new Error('Du spielst in diesem Raum nicht als dieses Konto.');
+    const ok = await tradeCard('Complete the trade?', await tradeWords(t), async (a) => {
+      if (!s || a.address !== s.me.address) throw new Error('You are not playing as this account in this room.');
       let open;
       try { open = JSON.parse(new TextDecoder().decode(C.boxSealOpen(new Uint8Array(unb64(t.parts.join(''))), a.msg.secret, C.hexToBytes(a.msg.pubkey)))); }
-      catch { throw new Error('Das signierte Teilstück lässt sich mit deinem Schlüssel nicht öffnen (anderer Schlüssel oder das Format einer anderen Arcade).'); }
+      catch { throw new Error('The signed half cannot be opened with your key (a different key, or a format from another arcade).'); }
       if (!open || open.kind !== 'arcadeos-trade' || open.id !== t.id || open.a !== t.peer.address || open.b !== a.address || typeof open.raw !== 'string') {
-        throw new Error('Dieses Teilstück gehört nicht zu diesem Tausch mit diesem Spieler.');
+        throw new Error('This signed half does not belong to this trade with this player.');
       }
       const c = await post('/api/trades/check', { card: id, with: t.peer.address, give: t.give, get: t.get, raw: open.raw, chain: 'test' });
       return {
-        lines: [feeLine(c, t), 'Deine Arcade hat geprüft: genau dieser Tausch, nur Coins von euch beiden, und ihr Index bewegt beide Seiten.'],
+        lines: [feeLine(c, t), 'Your arcade checked: exactly this trade, only coins from the two of you, and its index moves both sides.'],
         go: async () => {
           const raw_b = C.signTxPart(c.tx, a);
           txid = (await post('/api/trades/send', { card: id, with: t.peer.address, give: t.give, get: t.get, raw: open.raw, raw_b, chain: 'test' })).txid;
         },
       };
-    }, 'Ja, tauschen');
+    }, 'Yes, trade');
     if (!ok) throw new Error('the player said no');
     await tradeSend(t, { t: 'done', txid }).catch(() => {});
     tradeSay(t, 'broadcast', { txid });
@@ -774,7 +774,7 @@ function tradeHeard(room, s, from, text) {
   if (!t || t.peer.id !== from.id) return;
   if (msg.t === 'accept' && t.role === 'proposer' && t.status === 'proposed') {
     tradeSay(t, 'accepted');
-    if (iSign(t)) tradeSign(t, 'Deine Hälfte des Tauschs signieren?').then((ok) => { if (!ok) tradeFail(t, new Error('the player said no')); }).catch((e) => tradeFail(t, e));
+    if (iSign(t)) tradeSign(t, 'Sign your half of the trade?').then((ok) => { if (!ok) tradeFail(t, new Error('the player said no')); }).catch((e) => tradeFail(t, e));
   } else if (msg.t === 'decline') {
     if (!['broadcast', 'settled'].includes(t.status)) tradeSay(t, 'declined', { why: String(msg.why || '').slice(0, 200) });
   } else if (msg.t === 'cancel') {
@@ -819,7 +819,7 @@ async function swapDoor(m) {
     const reader = iSign(t) ? peer : s.me;
     const key = await get(`/api/key?to=${encodeURIComponent(reader.address)}`).catch(() => ({}));
     if (!key.pubkey) throw new Error(`${reader === peer ? 'that player has' : 'you have'} not published a messaging key yet, so the signed half cannot reach ${reader === peer ? 'them' : 'you'}`);
-    if (!(await card('Tausch anbieten?', [await tradeWords(t), 'Signiert wird erst, wenn beide Ja gesagt haben: jeder in seinem eigenen Fenster.'], 'Anbieten', 'Nein'))) throw new Error('cancelled');
+    if (!(await card('Offer the trade?', [await tradeWords(t), 'Nothing is signed until both have said yes: each in their own window.'], 'Offer', 'No'))) throw new Error('cancelled');
     trades[t.id] = t;
     const said = JSON.stringify({ give: t.give, get: t.get });
     if (said.length <= 300) await tradeSend(t, { t: 'propose', give: t.give, get: t.get });
@@ -844,11 +844,11 @@ async function swapDoor(m) {
     if (iSign(t)) {
       // Annehmen und die eigene Haelfte signieren: eine Karte, ein Ja
       let ok = false;
-      try { ok = await tradeSign(t, 'Tausch annehmen und signieren?', async () => { await tradeSend(t, { t: 'accept' }); tradeSay(t, 'accepted'); }); }
+      try { ok = await tradeSign(t, 'Accept and sign the trade?', async () => { await tradeSend(t, { t: 'accept' }); tradeSay(t, 'accepted'); }); }
       catch (e) { tradeFail(t, e); throw e; }
       return ok ? { accepted: true } : no();
     }
-    if (!(await card('Tausch annehmen?', [await tradeWords(t), `${whoIs(t.peer)} signiert zuerst; danach fragt dich dieses Fenster noch einmal, bevor du deine Hälfte signierst.`], 'Annehmen', 'Nein'))) return no();
+    if (!(await card('Accept the trade?', [await tradeWords(t), `${whoIs(t.peer)} signs first; then this window asks you once more before you sign your half.`], 'Accept', 'No'))) return no();
     await tradeSend(t, { t: 'accept' });
     tradeSay(t, 'accepted');
     return { accepted: true };
@@ -890,15 +890,15 @@ window.addEventListener('message', async (e) => {
 
 async function start() {
   let apps;
-  try { apps = (await get('/api/apps')).apps || []; } catch (e) { $('#note').textContent = `Die Arcade antwortet nicht (${e.message}).`; return; }
+  try { apps = (await get('/api/apps')).apps || []; } catch (e) { $('#note').textContent = `The arcade does not answer (${e.message}).`; return; }
   const app = apps.find((a) => a.card === id);
-  if (!app) { $('#note').textContent = 'Diese App ist auf dieser Arcade nicht freigeschaltet.'; return; }
+  if (!app) { $('#note').textContent = 'This app is not enabled on this arcade.'; return; }
   try { account = await get('/api/me'); } catch { account = null; }
   page = app.page;
   document.title = `${app.name} · LiteWorldsQuest ArcadeOS`;
   $('#name').textContent = app.name;
-  $('#by').textContent = app.by ? `von @${app.by}` : '';
-  $('#who').textContent = account ? (account.tag ? `@${account.tag}` : 'angemeldet') : 'Gast: Spielstände nur in diesem Browser, Wallet aus';
+  $('#by').textContent = app.by ? `by @${app.by}` : '';
+  $('#who').textContent = account ? (account.tag ? `@${account.tag}` : 'signed in') : 'Guest: progress saved only in this browser, wallet off';
   appInfo = app;
   // Angemeldet: Zustimmung lesen und das Betrachter-Ticket fuer diese Seite holen (die Seite sieht damit nur etwas,
   // wenn der Nutzer zustimmt: /r/wallet prueft das jedes Mal)
@@ -910,7 +910,7 @@ async function start() {
     setInterval(sendRequests, 2500);               // Bitten der App zu senden (nur mit Wallet-Zugriff)
     $('#revoke').onclick = async () => {
       try { await post(`/api/access/${id}`, { wallet: false }); walletOn = false; showWallet(); }
-      catch (e) { alert(`Zurücknehmen ging nicht: ${e.message}`); }
+      catch (e) { alert(`Revoking failed: ${e.message}`); }
     };
   }
   frame = document.createElement('iframe');

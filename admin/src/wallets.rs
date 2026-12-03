@@ -118,13 +118,13 @@ pub fn script_to(p: &ChainParams, to: &str) -> Result<String, String> {
     let to = to.trim();
     if let (Some(hrp), Some((h, ver, prog))) = (p.bech32_hrp, segwit_decode(to)) {
         if h != hrp {
-            return Err(format!("Das ist keine {}-Adresse.", p.name));
+            return Err(format!("That is not a {} address.", p.name));
         }
         return Ok(format!("{:02x}{:02x}{}", if ver == 0 { 0 } else { 0x50 + ver }, prog.len(), hex::encode(prog)));
     }
-    let v = bs58::decode(to).into_vec().map_err(|_| "Das ist keine Adresse dieser Kette.".to_string())?;
+    let v = bs58::decode(to).into_vec().map_err(|_| "That is not an address on this chain.".to_string())?;
     if v.len() != 25 || dsha(&v[..21])[..4] != v[21..] {
-        return Err("Das ist keine Adresse dieser Kette (Prüfsumme).".into());
+        return Err("That is not an address on this chain (checksum).".into());
     }
     let h = hex::encode(&v[1..21]);
     if v[0] == p.p2pkh_version {
@@ -132,7 +132,7 @@ pub fn script_to(p: &ChainParams, to: &str) -> Result<String, String> {
     } else if v[0] == p.p2sh_version {
         Ok(format!("a914{h}87"))
     } else {
-        Err(format!("Das ist keine {}-Adresse.", p.name))
+        Err(format!("That is not a {} address.", p.name))
     }
 }
 
@@ -162,7 +162,7 @@ fn borrow_on(net: &str) -> bool {
 }
 
 fn chain_of(net: &str) -> Result<(&'static ChainParams, Src), String> {
-    let p = params(net).ok_or("unbekannte Kette")?;
+    let p = params(net).ok_or("unknown chain")?;
     if net == "test" {
         return Ok((p, Src::Test));
     }
@@ -172,7 +172,7 @@ fn chain_of(net: &str) -> Result<(&'static ChainParams, Src), String> {
     if borrow_on(net) {
         return Ok((p, Src::Borrowed));
     }
-    Err("diese Kette ist hier weder ein eigener Knoten noch geliehen".into())
+    Err("this chain is neither an own node nor borrowed here".into())
 }
 
 /// Die Ketten, die die Seite zeigt, mit allem, was sie zum Ableiten der Adressen braucht
@@ -201,7 +201,7 @@ pub fn chain_params() -> Value {
         if net.is_empty() || nets.contains(&net) || !c["sharers"].as_array().is_some_and(|s| !s.is_empty()) {
             continue;
         }
-        let why = if params(net).is_some() { "im Mesh angeboten – Leihen ist im Admin aus" } else { "im Mesh angeboten – diese Arcade kann die Kette noch nicht prüfen" };
+        let why = if params(net).is_some() { "offered in the mesh – borrowing is off in the admin" } else { "offered in the mesh – this arcade cannot check this chain yet" };
         offered.push(json!({"chain": net, "name": c["name"], "why": why}));
     }
     json!({"chains": list, "offered": offered})
@@ -211,16 +211,16 @@ pub fn chain_params() -> Value {
 
 fn share_rpc(port: &str, method: &str, params: Value) -> Result<Value, String> {
     let body = json!({"jsonrpc": "1.0", "id": "wallets", "method": method, "params": params}).to_string();
-    let mut s = TcpStream::connect_timeout(&port.parse().map_err(|_| "Port")?, Duration::from_secs(3)).map_err(|_| "Knoten aus".to_string())?;
+    let mut s = TcpStream::connect_timeout(&port.parse().map_err(|_| "Port")?, Duration::from_secs(3)).map_err(|_| "node off".to_string())?;
     s.set_read_timeout(Some(Duration::from_secs(20))).ok();
     write!(s, "POST / HTTP/1.1\r\nHost: {port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
         .map_err(|e| e.to_string())?;
     let mut resp = Vec::new();
     s.read_to_end(&mut resp).map_err(|e| e.to_string())?;
     let at = resp.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4).unwrap_or(resp.len());
-    let v: Value = serde_json::from_slice(&resp[at..]).map_err(|_| "keine Antwort".to_string())?;
+    let v: Value = serde_json::from_slice(&resp[at..]).map_err(|_| "no answer".to_string())?;
     if !v["error"].is_null() {
-        return Err(v["error"]["message"].as_str().unwrap_or("Fehler").to_string());
+        return Err(v["error"]["message"].as_str().unwrap_or("error").to_string());
     }
     Ok(v["result"].clone())
 }
@@ -276,7 +276,7 @@ fn answer(a: &Value) -> Result<&Value, String> {
     if let Some(e) = a.get("e").filter(|e| !e.is_null()) {
         return Err(e.as_str().map(String::from).unwrap_or_else(|| e.to_string()));
     }
-    a.get("r").ok_or_else(|| "leere Antwort".to_string())
+    a.get("r").ok_or_else(|| "empty answer".to_string())
 }
 
 /// Teiler, die arcade_coinscan fuer eine Kette nicht koennen: (Teiler, Netz) -> bis wann nicht mehr gefragt (6 h, wie
@@ -312,11 +312,11 @@ fn coinscan(net: &str, addresses: &[String]) -> Result<Value, String> {
         let prefer = scanners(net);
         let (peer, a) = crate::borrow::call_pick(net, &[("arcade_coinscan".into(), json!([{"addresses": addresses}]))], &skip, &prefer).map_err(|e| {
             if !skip.is_empty() && e.starts_with("no linked arcade") {
-                "Kein Teiler im Mesh kann gerade Adressen auf dieser Kette lesen – das Guthaben kommt, sobald einer da ist.".to_string()
+                "No sharer in the mesh can read addresses on this chain right now – the balance shows up as soon as one is there.".to_string()
             } else if last.is_empty() {
                 e
             } else {
-                format!("{e} (zuletzt: {last})")
+                format!("{e} (last: {last})")
             }
         })?;
         match a.first().map(answer) {
@@ -324,22 +324,22 @@ fn coinscan(net: &str, addresses: &[String]) -> Result<Value, String> {
                 can_scan().lock().unwrap().insert((peer, net.to_string()), now);
                 return Ok(r.clone());
             }
-            Some(Err(x)) if x.contains("too often") => return Err(format!("Teiler: {x}")),
+            Some(Err(x)) if x.contains("too often") => return Err(format!("sharer: {x}")),
             Some(Err(x)) => {
                 can_scan().lock().unwrap().remove(&(peer.clone(), net.to_string()));
                 no_scan().lock().unwrap().insert((peer, net.to_string()), now + NO_SCAN_AGAIN);
                 last = x;
             }
-            None => return Err("keine Antwort".into()),
+            None => return Err("no answer".into()),
         }
     }
-    Err(format!("kein Teiler liest Adressen auf dieser Kette (zuletzt: {last})"))
+    Err(format!("no sharer reads addresses on this chain (last: {last})"))
 }
 
 /// Ein Lauf fuer alle Adressen einer Kette: Coins vom Teiler, jeden im geprueften Block nachsehen, unverbraucht?
 fn scan(net: &str, addrs: &[(String, Vec<u8>)]) -> Vec<Entry> {
     let fail = |status: String, at: u64| addrs.iter().map(|_| Entry { at, status: status.clone(), ..Default::default() }).collect::<Vec<_>>();
-    let Some(p) = params(net) else { return fail("unbekannte Kette".into(), now()) };
+    let Some(p) = params(net) else { return fail("unknown chain".into(), now()) };
     let names: Vec<String> = addrs.iter().map(|a| a.0.clone()).collect();
     let found = match coinscan(net, &names) {
         Ok(r) => r,
@@ -347,7 +347,7 @@ fn scan(net: &str, addrs: &[(String, Vec<u8>)]) -> Vec<Entry> {
     };
     if found["waiting"].as_array().is_some_and(|w| w.iter().any(|x| x.as_str().is_some_and(|s| names.iter().any(|n| n == s)))) {
         let next = found["next"].as_u64().unwrap_or(120).clamp(30, RESCAN);
-        return fail("Teiler liest deine Adressen gerade".into(), now().saturating_sub(RESCAN) + next);
+        return fail("the sharer is reading your addresses right now".into(), now().saturating_sub(RESCAN) + next);
     }
     let mut out = Vec::new();
     for (address, script) in addrs {
@@ -418,14 +418,14 @@ fn scan(net: &str, addrs: &[(String, Vec<u8>)]) -> Vec<Entry> {
                     }
                 }
                 Err(x) => {
-                    e.status = format!("unverbraucht? {x}");
+                    e.status = format!("unspent? {x}");
                     out.push(e);
                     continue;
                 }
             }
         }
         e.ok = true;
-        e.status = "geprüft".into();
+        e.status = "checked".into();
         if failed > 0 {
             e.at = e.at.saturating_sub(RESCAN) + RETRY;
         }
@@ -445,7 +445,7 @@ fn borrowed_state(net: &str, addrs: &[(String, Vec<u8>)]) -> Vec<Entry> {
             start = true;
         }
         addrs.iter().map(|(a, _)| {
-            let e = g.entry((net.to_string(), a.clone())).or_insert_with(|| Entry { status: "wird gelesen …".into(), ..Default::default() });
+            let e = g.entry((net.to_string(), a.clone())).or_insert_with(|| Entry { status: "being read …".into(), ..Default::default() });
             if start {
                 e.busy = true;
             }
@@ -598,11 +598,11 @@ fn own_hint(port: &str, min: f64, round: impl Fn(f64) -> f64) -> Value {
                 (vs > 0.0).then_some(fee * 1e8 / vs)
             }).collect()).unwrap_or_default();
             if rates.is_empty() {
-                return json!({"min": min, "suggest": min, "note": "Mempool leer – die Mindestgebühr reicht."});
+                return json!({"min": min, "suggest": min, "note": "Mempool empty – the minimum fee is enough."});
             }
             rates.sort_by(|a, b| a.partial_cmp(b).unwrap());
             let med = rates[rates.len() / 2];
-            json!({"min": min, "suggest": round(med.max(min)), "note": format!("Mempool: {} Transaktionen, Median {:.1} sat/vByte (eigener Knoten).", rates.len(), med)})
+            json!({"min": min, "suggest": round(med.max(min)), "note": format!("Mempool: {} transactions, median {:.1} sat/vByte (own node).", rates.len(), med)})
         }
         Err(e) => json!({"min": min, "note": e}),
     }
@@ -621,8 +621,8 @@ pub fn fee_hint(net: &str) -> Value {
             let info = share_rpc(port, "getmempoolinfo", json!([])).unwrap_or(Value::Null);
             let synced = own_stage(port).map(|r| r.is_ok()).unwrap_or(false);
             if info["relay_peers"].as_u64().unwrap_or(0) == 0 || !synced {
-                let why = if !synced { "der Index des Knotens baut noch auf" } else { "er hat gerade keine Relay-Verbindung" };
-                return json!({"min": min, "incomplete": true, "note": format!("Unser Mempool ist unvollständig ({why}) – kein verlässlicher Vorschlag.")});
+                let why = if !synced { "the node's index is still building" } else { "it has no relay connection right now" };
+                return json!({"min": min, "incomplete": true, "note": format!("Our mempool is incomplete ({why}) – no reliable suggestion.")});
             }
             own_hint(port, min, round)
         }
@@ -630,9 +630,9 @@ pub fn fee_hint(net: &str) -> Value {
             Ok((_, a)) => match a.first().map(answer) {
                 Some(Ok(r)) if r["feerate"].as_f64().is_some_and(|f| f > 0.0) => {
                     let s = r["feerate"].as_f64().unwrap() * 1e8 / 1000.0;
-                    json!({"min": min, "suggest": round(s.max(min)), "note": format!("Schätzung des Teilers für die nächsten 2 Blöcke: {:.1} sat/vByte.", s)})
+                    json!({"min": min, "suggest": round(s.max(min)), "note": format!("The sharer's estimate for the next 2 blocks: {:.1} sat/vByte.", s)})
                 }
-                _ => json!({"min": min, "suggest": min, "note": "Der Teiler hat keine Schätzung – die Mindestgebühr ist voreingestellt."}),
+                _ => json!({"min": min, "suggest": min, "note": "The sharer has no estimate – the minimum fee is preset."}),
             },
             Err(e) => json!({"min": min, "note": e}),
         },
@@ -657,19 +657,19 @@ fn kind_of(s: &[u8]) -> Option<&'static str> {
 pub fn coins_on(app: &App, net: &str, address: &str) -> Result<Vec<Value>, String> {
     let (p, src) = chain_of(net)?;
     let script = hex::decode(script_to(p, address)?).unwrap_or_default();
-    kind_of(&script).ok_or("Diese Adressart wird hier nicht geführt.")?;
+    kind_of(&script).ok_or("This address type is not kept here.")?;
     match src {
         Src::Test => Ok(utxo::coins(app, address)?.into_iter().map(|c| json!({"txid": c["txid"], "vout": c["vout"], "sats": c["sats"],
             "confirmations": c["confirmations"], "height": Value::Null, "coinbase": false})).collect()),
         Src::Own(port) => match own_stage(port)? {
             Ok(()) => own_coins(port, address),
             Err((h, tip)) if tip.saturating_sub(h) <= SEND_LAG => own_coins(port, address),
-            Err(_) => Err("Der Index dieser Kette baut noch auf.".into()),
+            Err(_) => Err("The index of this chain is still building.".into()),
         },
         Src::Borrowed => {
             let e = cache().lock().unwrap().get(&(net.to_string(), address.to_string())).cloned().unwrap_or_default();
             if !e.ok {
-                return Err(if e.status.is_empty() { "wird gelesen …".into() } else { e.status });
+                return Err(if e.status.is_empty() { "being read …".into() } else { e.status });
             }
             Ok(e.list.iter().map(|c| json!({"txid": c.0, "vout": c.1, "sats": c.2, "height": c.3, "confirmations": Value::Null, "coinbase": false})).collect())
         }
@@ -682,16 +682,16 @@ pub fn coins_on(app: &App, net: &str, address: &str) -> Result<Vec<Value>, Strin
 /// `all`: alles senden - alle Coins der Adresse, die Gebuehr geht ab, kein Wechselgeld (die Adresse ist danach leer).
 pub fn pay_offer(app: &App, account: &str, net: &str, from: &str, to: &str, amount: u64, all: bool, fee: u64) -> Result<Value, String> {
     if net == "test" && from == account {
-        return Err("Pepecoin-Testnet sendet über /api/pay".into());
+        return Err("Pepecoin testnet sends via /api/pay".into());
     }
     let (p, _) = chain_of(net)?;
     let mine_s = hex::decode(script_to(p, from)?).unwrap_or_default();
-    let kind = kind_of(&mine_s).ok_or("Von dieser Adressart kann hier nicht gesendet werden.")?;
+    let kind = kind_of(&mine_s).ok_or("Sending from this address type is not possible here.")?;
     let mine = hex::encode(&mine_s);
     let to_script = script_to(p, to)?;
     let (_, dust) = fee_policy(net);
     if !all && amount < dust {
-        return Err(format!("Zu wenig: mindestens {} {} (Staubgrenze dieser Kette).", fmt_pep(dust), unit(net)));
+        return Err(format!("Too little: at least {} {} (dust limit of this chain).", fmt_pep(dust), unit(net)));
     }
     let mut coins = coins_on(app, net, from)?;
     coins.retain(|c| c["confirmations"].as_u64().map_or(c["height"].is_u64(), |n| n > 0)
@@ -704,7 +704,7 @@ pub fn pay_offer(app: &App, account: &str, net: &str, from: &str, to: &str, amou
             total += c["sats"].as_u64().unwrap_or(0);
         }
         if inputs.is_empty() || total < fee + dust {
-            return Err(format!("Auf {from} liegt zu wenig, um nach der Gebühr ({} {}) noch etwas zu senden.", fmt_pep(fee), unit(net)));
+            return Err(format!("{from} holds too little to send anything after the fee ({} {}).", fmt_pep(fee), unit(net)));
         }
         total - fee
     } else {
@@ -716,7 +716,7 @@ pub fn pay_offer(app: &App, account: &str, net: &str, from: &str, to: &str, amou
             }
         }
         if inputs.is_empty() || total < amount + fee {
-            return Err(format!("Zu wenig {} auf {from}: nötig sind {} (mit Gebühr {}). „Alles“ schickt den ganzen Rest.", unit(net), fmt_pep(amount + fee), fmt_pep(fee)));
+            return Err(format!("Not enough {} on {from}: {} needed (with fee {}). \"All\" sends everything that is left.", unit(net), fmt_pep(amount + fee), fmt_pep(fee)));
         }
         amount
     };
@@ -744,15 +744,15 @@ pub fn pay_offer(app: &App, account: &str, net: &str, from: &str, to: &str, amou
 
 /// Die signierte Transaktion zum Angebot: pruefen (dieselben Eingaenge und Ausgaenge) und weitergeben
 pub fn pay_send(app: &App, account: &str, b: &Value) -> Result<Value, String> {
-    let (Some(id), Some(hexs)) = (b["offer"].as_str(), b["hex"].as_str()) else { return Err("offer und hex fehlen".into()) };
-    let (_, tx, owner) = app.offers.lock().unwrap().get(id).cloned().ok_or("Angebot unbekannt (neu bauen)")?;
+    let (Some(id), Some(hexs)) = (b["offer"].as_str(), b["hex"].as_str()) else { return Err("offer and hex missing".into()) };
+    let (_, tx, owner) = app.offers.lock().unwrap().get(id).cloned().ok_or("offer unknown (build it again)")?;
     if owner != account {
-        return Err("Dieses Angebot gehört zu einem anderen Konto.".into());
+        return Err("This offer belongs to another account.".into());
     }
     let net = tx["chain"].as_str().unwrap_or("").to_string();
     let (p, src) = chain_of(&net)?;
-    let raw = hex::decode(hexs).map_err(|_| "keine Transaktion")?;
-    let t = arcade_chain::Tx::parse_with(&raw, &p.format).map_err(|_| "Transaktion unlesbar")?;
+    let raw = hex::decode(hexs).map_err(|_| "not a transaction")?;
+    let t = arcade_chain::Tx::parse_with(&raw, &p.format).map_err(|_| "transaction unreadable")?;
     let want_in = tx["inputs"].as_array().cloned().unwrap_or_default();
     let want_out = tx["outputs"].as_array().cloned().unwrap_or_default();
     let same_in = t.inputs.len() == want_in.len() && t.inputs.iter().zip(&want_in).all(|(i, w)| {
@@ -762,13 +762,13 @@ pub fn pay_send(app: &App, account: &str, b: &Value) -> Result<Value, String> {
         w["value"].as_u64() == Some(o.value) && w["script"].as_str() == Some(hex::encode(&o.script_pubkey).as_str())
     });
     if !same_in || !same_out {
-        return Err("Das ist nicht die angebotene Transaktion – nichts gesendet.".into());
+        return Err("That is not the offered transaction – nothing sent.".into());
     }
     let txid = match src {
         Src::Own(port) => share_rpc(port, "sendrawtransaction", json!([hexs]))?.as_str().unwrap_or("").to_string(),
         Src::Borrowed => {
             let (_, a) = crate::borrow::call(&net, &[("sendrawtransaction".into(), json!([hexs]))])?;
-            answer(a.first().ok_or("keine Antwort")?)?.as_str().unwrap_or("").to_string()
+            answer(a.first().ok_or("no answer")?)?.as_str().unwrap_or("").to_string()
         }
         Src::Test => rpc(&app.cfg, "sendrawtransaction", json!([hexs]))?.as_str().unwrap_or("").to_string(),
     };

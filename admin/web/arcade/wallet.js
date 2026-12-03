@@ -13,7 +13,7 @@
 // Signieren: Legacy wie bisher (crypto.js signTx, mit Kotias Zeitfeld); SegWit nach BIP143 (Signatur-Hash) und BIP144
 // (Serialisierung mit Witness). Die Box prueft danach, dass es die angebotene Transaktion ist; ungueltige Signaturen nimmt
 // der Knoten nicht an (es geht also nichts verloren, es kommt nur ein Fehler).
-import * as C from './crypto.js?v=11';
+import * as C from './crypto.js?v=12';
 
 export const TYPES = ['legacy', 'nested', 'native'];
 export const TYPE_NAMES = { legacy: 'Legacy', nested: 'Nested SegWit', native: 'Native SegWit', taproot: 'Taproot' };
@@ -105,7 +105,7 @@ export function addressOf(c, type, key) {
   if (type === 'nested') return b58(c.p2sh, C.hash160(C.concatBytes(Uint8Array.of(0, 20), key.h160)));
   if (type === 'native') return segwitAddress(c.hrp, 0, key.h160);
   if (type === 'taproot') return segwitAddress(c.hrp, 1, taprootOutputKey(key.pubBytes));
-  throw new Error(`unbekannter Adresstyp ${type}`);
+  throw new Error(`unknown address type ${type}`);
 }
 
 /** Alle Adressen eines Kontos: {chain: {legacy, nested?, native?, taproot?}} (nur oeffentliche Teile) */

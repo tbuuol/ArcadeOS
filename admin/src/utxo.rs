@@ -489,11 +489,11 @@ pub fn run(app: Arc<App>) {
 
 /// Unverbrauchte Coins einer Adresse (wie listunspent, Betrag in "sats")
 pub fn coins(app: &App, addr: &str) -> Result<Vec<Value>, String> {
-    let k = key_of(addr).ok_or("Adresse unlesbar")?;
+    let k = key_of(addr).ok_or("address unreadable")?;
     let u = app.utxo.lock().unwrap();
     if !u.ready() {
         let (h, t) = u.progress();
-        return Err(format!("Guthaben-Index baut noch auf (Block {h} von {t})"));
+        return Err(format!("balance index still building (block {h} of {t})"));
     }
     Ok(u.list(&k))
 }

@@ -310,7 +310,7 @@ pub fn class_b_outputs(from: &str, pubkey: &[u8], arcm: &[u8]) -> Result<Vec<(u6
     payload.extend_from_slice(arcm);
     let n = payload.len().div_ceil(30);
     if n > MAX_PACKETS {
-        return Err(format!("Nachricht zu lang ({} Bytes, hoechstens {})", arcm.len(), MAX_PACKETS * 30 - 4));
+        return Err(format!("message too long ({} bytes, at most {})", arcm.len(), MAX_PACKETS * 30 - 4));
     }
     let hashes = obfuscation(from, n);
     let mut fakes = Vec::new();
@@ -319,7 +319,7 @@ pub fn class_b_outputs(from: &str, pubkey: &[u8], arcm: &[u8]) -> Result<Vec<(u6
         plain.extend_from_slice(&payload[i * 30..((i + 1) * 30).min(payload.len())]);
         plain.resize(PACKET, 0);
         let obf: Vec<u8> = plain.iter().zip(&hashes[i][..PACKET]).map(|(a, b)| a ^ b).collect();
-        fakes.push(fake_pubkey(&obf).ok_or("kein gueltiger Punkt")?);
+        fakes.push(fake_pubkey(&obf).ok_or("no valid point")?);
     }
     let mut outs = vec![(DUST, hex::encode(marker_script()))];
     for pair in fakes.chunks(2) {

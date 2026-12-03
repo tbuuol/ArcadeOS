@@ -25,7 +25,7 @@ pub const BUILTIN: &[BuiltIn] = &[BuiltIn {
     image: "/lwq-cover.svg",
     name: "LiteWorldsQuest",
     url: "/lwq-beta/client/",
-    about: "Das Rollenspiel dieser Arcade (läuft hier auf der Box, nicht eingeschrieben).",
+    about: "The role-playing game of this arcade (runs here on the box, not inscribed).",
     default_on: true,
 }];
 

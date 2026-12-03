@@ -151,16 +151,16 @@ fn verify_message(sig_b64: &str, message: &str, address: &str) -> bool {
 fn validate_tag(input: &str) -> Result<String, String> {
     let t = input.trim().trim_start_matches('@').to_lowercase();
     if t.len() < 2 {
-        return Err("Ein @name braucht mindestens 2 Zeichen.".into());
+        return Err("An @name needs at least 2 characters.".into());
     }
     if t.len() > 24 {
-        return Err("Ein @name hat hoechstens 24 Zeichen.".into());
+        return Err("An @name has at most 24 characters.".into());
     }
     if !t.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_') {
-        return Err("Nur Kleinbuchstaben, Ziffern und _ (kein Bindestrich, kein Punkt).".into());
+        return Err("Only lowercase letters, digits and _ (no hyphen, no dot).".into());
     }
     if RESERVED.contains(&t.as_str()) {
-        return Err(format!("@{t} ist reserviert (wirkt offiziell)."));
+        return Err(format!("@{t} is reserved (looks official)."));
     }
     Ok(t)
 }
@@ -219,7 +219,7 @@ fn op_return_script(d: &[u8]) -> String {
 fn rpc(cfg: &Cfg, method: &str, params: Value) -> Result<Value, String> {
     let v = rpc_post(cfg, &json!({"jsonrpc": "1.0", "id": "admin", "method": method, "params": params}).to_string())?;
     if !v["error"].is_null() {
-        return Err(format!("{}", v["error"]["message"].as_str().unwrap_or("RPC-Fehler")));
+        return Err(format!("{}", v["error"]["message"].as_str().unwrap_or("RPC error")));
     }
     Ok(v["result"].clone())
 }
@@ -230,7 +230,7 @@ fn rpc_post(cfg: &Cfg, body: &str) -> Result<Value, String> {
     if let Some(net) = chain::borrowed() {
         return chain::post(net, body);
     }
-    let cookie = std::fs::read_to_string(&cfg.cookie).map_err(|e| format!("RPC-Cookie: {e} (laeuft pepecoind?)"))?;
+    let cookie = std::fs::read_to_string(&cfg.cookie).map_err(|e| format!("RPC cookie: {e} (is pepecoind running?)"))?;
     let auth = base64::engine::general_purpose::STANDARD.encode(cookie.trim());
     let mut s = TcpStream::connect(&cfg.rpc).map_err(|e| format!("RPC: {e}"))?;
     s.set_read_timeout(Some(Duration::from_secs(120))).ok();
@@ -244,7 +244,7 @@ fn rpc_post(cfg: &Cfg, body: &str) -> Result<Value, String> {
     let mut resp = Vec::new();
     s.read_to_end(&mut resp).map_err(|e| format!("RPC: {e}"))?;
     let at = resp.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4).unwrap_or(resp.len());
-    serde_json::from_slice(&resp[at..]).map_err(|_| format!("RPC: keine Antwort ({})", String::from_utf8_lossy(&resp[..at.min(80)]).lines().next().unwrap_or("")))
+    serde_json::from_slice(&resp[at..]).map_err(|_| format!("RPC: no answer ({})", String::from_utf8_lossy(&resp[..at.min(80)]).lines().next().unwrap_or("")))
 }
 
 // ------------------------------------------------------------------ Zustand
@@ -510,7 +510,7 @@ fn chain_tip(app: &App) -> Option<u64> {
 }
 
 fn challenge(app: &App) -> Resp {
-    let Some(node) = app.node_id() else { return err(503, "meshd laeuft nicht (keine Knoten-Kennung)") };
+    let Some(node) = app.node_id() else { return err(503, "meshd is not running (no node id)") };
     let mut b = [0u8; 16];
     getrandom::getrandom(&mut b).ok();
     let nonce = hex::encode(b);
@@ -591,14 +591,14 @@ fn name_check_for(app: &App, q: &str, me: Option<&str>) -> Value {
     if let Some((a, tx, h)) = held {
         let mine = me == Some(a.as_str());
         return json!({"ok": mine, "tag": tag, "taken": !mine, "mine": mine, "by": a, "txid": tx, "height": h,
-            "reason": if mine { "gehoert schon dir" } else { "vergeben" }});
+            "reason": if mine { "already yours" } else { "taken" }});
     }
     let pending = pending_claims(app, &tag);
     if !pending.is_empty() {
-        return json!({"ok": false, "tag": tag, "pending": pending, "reason": "wird gerade beansprucht (unbestaetigt)"});
+        return json!({"ok": false, "tag": tag, "pending": pending, "reason": "being claimed right now (unconfirmed)"});
     }
     let ready = chain_tip(app).map(|t| app.index.lock().unwrap().height + 1 >= t).unwrap_or(false);
-    json!({"ok": ready, "tag": tag, "free": true, "reason": if ready { "frei" } else { "Namens-Index noch nicht fertig" }})
+    json!({"ok": ready, "tag": tag, "free": true, "reason": if ready { "available" } else { "name index not ready yet" }})
 }
 
 fn claim(app: &App, b: &Value) -> Resp {
@@ -613,7 +613,7 @@ fn claim(app: &App, b: &Value) -> Resp {
 fn build_claim(app: &App, addr: &str, want: &str) -> Result<Value, (u16, String)> {
     let check = name_check_for(app, want, Some(addr));
     if check["ok"] != true || check["mine"] == true {
-        return Err((400, check["reason"].as_str().unwrap_or("Name geht nicht").to_string()));
+        return Err((400, check["reason"].as_str().unwrap_or("this name does not work").to_string()));
     }
     let tag = check["tag"].as_str().unwrap().to_string();
     let data = tag_data(&tag, KIND_CLAIM);
@@ -628,7 +628,7 @@ fn build_claim(app: &App, addr: &str, want: &str) -> Result<Value, (u16, String)
 fn fund(app: &App, addr: &str, outs: Vec<(u64, String)>, label: &str) -> Result<Value, (u16, String)> {
     let mut coins = utxos(app, addr).map_err(|e| (502, e))?;
     coins.sort_by_key(|c| std::cmp::Reverse(c["sats"].as_u64().unwrap_or(0)));
-    let k = utxo::key_of(addr).filter(|k| k[0] == 0).ok_or((400, "nur P2PKH-Adressen".to_string()))?;
+    let k = utxo::key_of(addr).filter(|k| k[0] == 0).ok_or((400, "P2PKH addresses only".to_string()))?;
     let mut h = [0u8; 20];
     h.copy_from_slice(&k[1..]);
     let mine = p2pkh_script(&h);
@@ -650,7 +650,7 @@ fn fund(app: &App, addr: &str, outs: Vec<(u64, String)>, label: &str) -> Result<
         }
     }
     if inputs.is_empty() || total < need + fee {
-        return Err((400, format!("Zu wenig Testnet-PEP auf {addr}: noetig sind {} PEP.", fmt_pep((need + fee).max(MIN_FEE_PER_KB)))));
+        return Err((400, format!("Not enough testnet PEP on {addr}: {} PEP needed.", fmt_pep((need + fee).max(MIN_FEE_PER_KB)))));
     }
     let change = total - need - fee;
     let mut outputs: Vec<Value> = outs.iter().map(|(v, s)| json!({"value": v, "script": s})).collect();
@@ -688,12 +688,12 @@ fn send(app: &App, b: &Value) -> Resp {
 
 /// Sendet nur genau die fuer `addr` angebotene Transaktion (gleiche Inputs, gleiche Outputs)
 fn send_offer(app: &App, addr: &str, b: &Value) -> Result<(String, String), (u16, String)> {
-    let (Some(id), Some(hexs)) = (b["offer"].as_str(), b["hex"].as_str()) else { return Err((400, "offer und hex fehlen".into())) };
-    let Some((tag, tx, owner)) = app.offers.lock().unwrap().get(id).cloned() else { return Err((404, "Angebot unbekannt (neu bauen)".into())) };
+    let (Some(id), Some(hexs)) = (b["offer"].as_str(), b["hex"].as_str()) else { return Err((400, "offer and hex missing".into())) };
+    let Some((tag, tx, owner)) = app.offers.lock().unwrap().get(id).cloned() else { return Err((404, "offer unknown (build it again)".into())) };
     if owner != addr {
-        return Err((403, "Dieses Angebot gehoert zu einem anderen Konto.".into()));
+        return Err((403, "This offer belongs to another account.".into()));
     }
-    let dec = rpc(&app.cfg, "decoderawtransaction", json!([hexs])).map_err(|e| (400, format!("Transaktion unlesbar: {e}")))?;
+    let dec = rpc(&app.cfg, "decoderawtransaction", json!([hexs])).map_err(|e| (400, format!("transaction unreadable: {e}")))?;
     let vin = dec["vin"].as_array().cloned().unwrap_or_default();
     let vout = dec["vout"].as_array().cloned().unwrap_or_default();
     let want_in = tx["inputs"].as_array().unwrap();
@@ -705,9 +705,9 @@ fn send_offer(app: &App, addr: &str, b: &Value) -> Result<(String, String), (u16
             sats(&a["value"]) == w["value"].as_u64().unwrap_or(u64::MAX) && a["scriptPubKey"]["hex"] == w["script"]
         });
     if !same_in || !same_out {
-        return Err((400, "Das ist nicht die angebotene Transaktion - nichts gesendet.".into()));
+        return Err((400, "That is not the offered transaction - nothing sent.".into()));
     }
-    let txid = rpc(&app.cfg, "sendrawtransaction", json!([hexs])).map_err(|e| (502, format!("pepecoind hat abgelehnt: {e}")))?;
+    let txid = rpc(&app.cfg, "sendrawtransaction", json!([hexs])).map_err(|e| (502, format!("pepecoind refused it: {e}")))?;
     app.offers.lock().unwrap().remove(id);
     let txid = txid.as_str().unwrap_or("").to_string();
     log(&format!("{} gesendet: {txid}", if tag.starts_with('#') { tag.clone() } else { format!("Claim @{tag}") }));

@@ -212,54 +212,54 @@ fn elsewhere(app: &App, p: &Pub, tag: &str) -> Option<Value> {
 }
 
 fn signin(app: &App, p: &Pub, r: &Req, tag: &str) -> Out {
-    let Ok(tag) = validate_tag(tag) else { return bad(404, "kein Konto mit diesem Namen") };
+    let Ok(tag) = validate_tag(tag) else { return bad(404, "no account with this name") };
     if !p.limit(&format!("signin:{}", r.ip), 20, 300) {
-        return bad(429, "zu viele Anmeldungen von hier, bitte kurz warten");
+        return bad(429, "too many sign-ins from here, please wait a moment");
     }
     if !p.limit(&format!("signin-tag:{tag}"), 30, 3600) {
-        return bad(429, "dieses Konto wurde in dieser Stunde zu oft abgefragt");
+        return bad(429, "this account was looked up too often this hour");
     }
     if let Some((pk, a)) = p.by_tag(&tag) {
         return ok(json!({"tag": tag, "pubkey": pk, "address": a["address"], "blob": a["blob"]}));
     }
     if r.query.contains("here=1") {
-        return bad(404, "kein Konto mit diesem Namen hier");
+        return bad(404, "no account with this name here");
     }
     match elsewhere(app, p, &tag) {
         Some(w) => ok(w),
-        None => bad(404, "Kein Konto mit diesem Namen gefunden (weder hier noch bei den bekannten Arcades)."),
+        None => bad(404, "No account with this name found (neither here nor at the known arcades)."),
     }
 }
 
 fn signup(app: &App, p: &Pub, r: &Req) -> Out {
     if !p.limit(&format!("signup:{}", r.ip), 5, 3600) {
-        return bad(429, "zu viele neue Konten von hier, bitte spaeter");
+        return bad(429, "too many new accounts from here, please try again later");
     }
     let b = r.body;
     let (Some(tag), Some(pk), Some(addr), Some(coinpub), Some(nonce), Some(sig)) = (
         b["tag"].as_str(), b["pubkey"].as_str(), b["address"].as_str(), b["coinpub"].as_str(), b["nonce"].as_str(), b["sig"].as_str(),
     ) else {
-        return bad(400, "Angaben fehlen");
+        return bad(400, "details missing");
     };
     let tag = match validate_tag(tag) {
         Ok(t) => t,
         Err(e) => return bad(400, e),
     };
     if !is_hex(pk, 64) || !blob_ok(&b["blob"]) {
-        return bad(400, "Konto oder Wallet nicht im erwarteten Format");
+        return bad(400, "account or wallet not in the expected format");
     }
     let Ok(cp) = hex::decode(coinpub) else { return bad(400, "coinpub") };
     if cp.len() != 33 || b58check(PKH, &hash160(&cp)) != addr {
-        return bad(400, "Adresse passt nicht zum Schluessel");
+        return bad(400, "address does not match the key");
     }
     if !take_nonce(app, nonce) || !ed_verify(pk, &login_message(p, nonce), sig) {
-        return bad(400, "Anmeldesignatur passt nicht (Seite neu laden)");
+        return bad(400, "sign-in signature does not match (reload the page)");
     }
     if app.index.lock().unwrap().tags.contains_key(&tag) {
-        return bad(409, format!("@{tag} ist schon vergeben"));
+        return bad(409, format!("@{tag} is already taken"));
     }
     if p.by_tag(&tag).is_some() || p.accounts.lock().unwrap().get(pk).is_some() {
-        return bad(409, "Dieses Konto oder dieser Name ist hier schon angelegt - bitte anmelden.");
+        return bad(409, "This account or name already exists here - please sign in.");
     }
     p.accounts.lock().unwrap()[pk] = json!({"tag": tag, "address": addr, "coinpub": coinpub, "blob": b["blob"],
         "made": now(), "source": "here", "faucet": null, "pending": null});
@@ -271,25 +271,25 @@ fn signup(app: &App, p: &Pub, r: &Req) -> Out {
 
 fn login(app: &App, p: &Pub, r: &Req) -> Out {
     if !p.limit(&format!("login:{}", r.ip), 30, 300) {
-        return bad(429, "zu viele Anmeldungen von hier, bitte kurz warten");
+        return bad(429, "too many sign-ins from here, please wait a moment");
     }
     let b = r.body;
     let (Some(pk), Some(nonce), Some(sig)) = (b["pubkey"].as_str(), b["nonce"].as_str(), b["sig"].as_str()) else {
-        return bad(400, "Angaben fehlen");
+        return bad(400, "details missing");
     };
     if !is_hex(pk, 64) || !take_nonce(app, nonce) || !ed_verify(pk, &login_message(p, nonce), sig) {
-        return bad(400, "Anmeldesignatur passt nicht (Seite neu laden)");
+        return bad(400, "sign-in signature does not match (reload the page)");
     }
     let known = p.accounts.lock().unwrap().get(pk).is_some();
     if !known {
         // Konto einer anderen Arcade: nur mit dem Wallet, das wir vorher selbst (signin) von dort geholt haben
         let tag = b["tag"].as_str().and_then(|t| validate_tag(t).ok()).unwrap_or_default();
         let w = p.elsewhere.lock().unwrap().get(&tag).map(|x| x.1.clone());
-        let Some(w) = w.filter(|w| w["pubkey"] == pk) else { return bad(404, "Dieses Konto ist hier nicht bekannt.") };
+        let Some(w) = w.filter(|w| w["pubkey"] == pk) else { return bad(404, "This account is not known here.") };
         let addr = w["address"].as_str().unwrap_or("").to_string();
         let holder = app.index.lock().unwrap().tags.get(&tag).map(|e| e.0.clone());
         if holder.as_deref().map(|h| h != addr).unwrap_or(false) || p.by_tag(&tag).is_some() {
-            return bad(409, "Der Name gehoert laut Chain jemand anderem.");
+            return bad(409, "According to the chain, this name belongs to someone else.");
         }
         p.accounts.lock().unwrap()[pk] = json!({"tag": tag, "address": addr, "coinpub": null, "blob": w["blob"],
             "made": now(), "source": w["from"], "faucet": null, "pending": null});
@@ -305,32 +305,32 @@ fn login(app: &App, p: &Pub, r: &Req) -> Out {
 /// Kennt die Box den Namen nicht, reicht es, dass die Adresse ihn laut Chain haelt.
 fn recover(app: &App, p: &Pub, r: &Req) -> Out {
     if !p.limit(&format!("recover:{}", r.ip), 10, 3600) {
-        return bad(429, "zu viele Versuche von hier, bitte spaeter");
+        return bad(429, "too many attempts from here, please try again later");
     }
     let b = r.body;
     let (Some(tag), Some(pk), Some(addr), Some(coinpub), Some(nonce), Some(sig), Some(coinsig)) = (
         b["tag"].as_str(), b["pubkey"].as_str(), b["address"].as_str(), b["coinpub"].as_str(),
         b["nonce"].as_str(), b["sig"].as_str(), b["coinsig"].as_str(),
     ) else {
-        return bad(400, "Angaben fehlen");
+        return bad(400, "details missing");
     };
-    let Ok(tag) = validate_tag(tag) else { return bad(404, "kein Konto mit diesem Namen") };
+    let Ok(tag) = validate_tag(tag) else { return bad(404, "no account with this name") };
     if !is_hex(pk, 64) || !blob_ok(&b["blob"]) {
-        return bad(400, "Konto oder Wallet nicht im erwarteten Format");
+        return bad(400, "account or wallet not in the expected format");
     }
     let Ok(cp) = hex::decode(coinpub) else { return bad(400, "coinpub") };
     if cp.len() != 33 || b58check(PKH, &hash160(&cp)) != addr {
-        return bad(400, "Adresse passt nicht zum Schluessel");
+        return bad(400, "address does not match the key");
     }
     let m = login_message(p, nonce);
     if !take_nonce(app, nonce) || !ed_verify(pk, &m, sig) || !verify_message(coinsig, &m, addr) {
-        return bad(400, "Signatur passt nicht (Seite neu laden)");
+        return bad(400, "signature does not match (reload the page)");
     }
     let holder = app.index.lock().unwrap().tags.get(&tag).map(|e| e.0.clone());
     match p.by_tag(&tag) {
         Some((known, a)) => {
             if known != pk || a["address"].as_str() != Some(addr) {
-                return bad(403, "Diese 12 Woerter gehoeren nicht zu @".to_string() + &tag);
+                return bad(403, "These 12 words do not belong to @".to_string() + &tag);
             }
             let mut acc = p.accounts.lock().unwrap();
             acc[pk]["blob"] = b["blob"].clone();
@@ -338,10 +338,10 @@ fn recover(app: &App, p: &Pub, r: &Req) -> Out {
         }
         None => {
             if holder.as_deref() != Some(addr) {
-                return bad(404, format!("@{tag} gehoert laut Chain nicht zu diesen 12 Woertern."));
+                return bad(404, format!("According to the chain, @{tag} does not belong to these 12 words."));
             }
             if p.accounts.lock().unwrap().get(pk).is_some() {
-                return bad(409, "Dieses Konto ist hier unter einem anderen Namen angelegt.");
+                return bad(409, "This account exists here under a different name.");
             }
             p.accounts.lock().unwrap()[pk] = json!({"tag": tag, "address": addr, "coinpub": coinpub, "blob": b["blob"],
                 "made": now(), "source": "words", "faucet": null, "pending": null});
@@ -373,15 +373,15 @@ fn faucet(app: &App, p: &Pub, r: &Req, pk: &str) -> Out {
     let addr = {
         let a = p.accounts.lock().unwrap();
         if !a[pk]["faucet"].is_null() {
-            return bad(409, "Das Startguthaben gibt es einmal je Konto.");
+            return bad(409, "Starter coins are given once per account.");
         }
         a[pk]["address"].as_str().unwrap_or("").to_string()
     };
     if !p.limit(&format!("faucet:{}", r.ip), 1, 86400) {
-        return bad(429, "Von hier wurde heute schon Startguthaben geholt.");
+        return bad(429, "Starter coins were already handed out to this connection today.");
     }
     if !p.limit("faucet:alle", p.faucet_daily, 86400) {
-        return bad(429, "Fuer heute ist das Startguthaben aufgebraucht, bitte morgen wieder.");
+        return bad(429, "No starter coins left for today, please come back tomorrow.");
     }
     match rpc(&app.cfg, "sendtoaddress", json!([addr, p.faucet_amount])) {
         Ok(txid) => {
@@ -390,7 +390,7 @@ fn faucet(app: &App, p: &Pub, r: &Req, pk: &str) -> Out {
             log(&format!("Startguthaben {} PEP an {addr}", p.faucet_amount));
             ok(json!({"txid": txid, "amount": p.faucet_amount}))
         }
-        Err(e) => bad(503, format!("Die Faucet ist gerade leer oder nicht bereit ({e}).")),
+        Err(e) => bad(503, format!("The faucet is empty or not ready right now ({e}).")),
     }
 }
 
@@ -413,7 +413,7 @@ fn send_public(app: &App, p: &Pub, pk: &str, b: &Value) -> Out {
         let paid: u64 = outs.iter().filter(|o| o["script"] != own.as_str()).map(|o| o["value"].as_u64().unwrap_or(0)).sum();
         let to = outs.iter().find(|o| o["script"] != own.as_str() && !o["script"].as_str().unwrap_or("").starts_with("6a"))
             .and_then(|o| hex::decode(o["script"].as_str().unwrap_or("")).ok()).and_then(|s| script_address(&s));
-        let kind = if label.starts_with('#') { label.trim_start_matches('#').to_string() } else { format!("@{label} beansprucht") };
+        let kind = if label.starts_with('#') { label.trim_start_matches('#').to_string() } else { format!("@{label} claimed") };
         let entry = json!({"txid": txid, "at": now(), "kind": kind, "paid": paid, "fee": tx["fee"], "to": to,
             "note": p.notes.lock().unwrap().remove(b["offer"].as_str().unwrap_or(""))});
         let mut a = p.accounts.lock().unwrap();
@@ -444,22 +444,22 @@ fn pay(app: &App, p: &Pub, pk: &str, b: &Value) -> Out {
     let addr = p.accounts.lock().unwrap()[pk]["address"].as_str().unwrap_or("").to_string();
     let to = match crate::sendreq::resolve_to(app, b["to"].as_str().unwrap_or("")) {
         Ok(a) => a,
-        Err(_) => return bad(400, "Empfänger unbekannt: bitte @name oder eine Pepecoin-Testnet-Adresse (kein Mainnet)."),
+        Err(_) => return bad(400, "Unknown recipient: enter an @name or a Pepecoin testnet address (no mainnet)."),
     };
     if to == addr {
-        return bad(400, "Das ist deine eigene Adresse.");
+        return bad(400, "That is your own address.");
     }
     let insc = b["inscription"].as_str().unwrap_or("").to_ascii_lowercase();
     let (kind, sats, label) = if insc.is_empty() {
         match crate::sendreq::parse_amount(&b["amount"]) {
-            Some(s) if s >= DUST => ("coins", s, "#Senden"),
-            _ => return bad(400, format!("Betrag fehlt oder ist kleiner als {} PEP.", fmt_pep(DUST))),
+            Some(s) if s >= DUST => ("coins", s, "#Sent"),
+            _ => return bad(400, format!("Amount missing or smaller than {} PEP.", fmt_pep(DUST))),
         }
     } else {
         if crate::appindex::inscription(&insc).is_none_or(|i| i.owner != addr) {
-            return bad(409, "Diese Inschrift gehört dir nicht (mehr).");
+            return bad(409, "This inscription is not yours (any more).");
         }
-        ("inscription", 0, "#Inschrift senden")
+        ("inscription", 0, "#Inscription sent")
     };
     let outs = match crate::sendreq::outputs(kind, &to, sats, &insc) {
         Ok(o) => o,
@@ -512,7 +512,7 @@ fn history(app: &App, p: &Pub, pk: &str) -> Out {
     let tip = app.utxo.lock().unwrap().progress().0 as u64;
     let fauc = faucet["txid"].as_str().unwrap_or("");
     let mut rows: Vec<Value> = inc.into_iter().map(|(t, s, conf)| {
-        let kind = if t == fauc { "Startguthaben" } else { "erhalten" };
+        let kind = if t == fauc { "Starter coins" } else { "Received" };
         json!({"dir": "in", "txid": t, "sats": s, "confirmations": conf, "height": if conf > 0 { json!(tip + 1 - conf) } else { Value::Null }, "kind": kind})
     }).collect();
     let n = sent.len();
@@ -529,22 +529,22 @@ fn history(app: &App, p: &Pub, pk: &str) -> Out {
     }
     let pending: u64 = coins.iter().filter(|c| c["confirmations"].as_u64() == Some(0)).map(|c| c["sats"].as_u64().unwrap_or(0)).sum();
     ok(json!({"address": addr, "tip": tip, "rows": rows, "unconfirmed_in": pending,
-        "note": "Eingänge zeigt der Index, solange die Coins noch da sind; Gesendetes, soweit es über diese Arcade ging."}))
+        "note": "Incoming coins show while they are unspent; sent coins only if they went out through this arcade."}))
 }
 
 /// Passwort aendern: der Browser oeffnet das Wallet mit dem alten Passwort, versiegelt es neu und beweist mit der
 /// Login-Signatur (Ed25519, frische Zufallszahl), dass er die 12 Woerter hat. Die Box sieht keins der Passwoerter.
 fn password(app: &App, p: &Pub, r: &Req, pk: &str) -> Out {
     if !p.limit(&format!("password:{pk}"), 10, 3600) {
-        return bad(429, "zu viele Versuche, bitte spaeter");
+        return bad(429, "too many attempts, please try again later");
     }
     let b = r.body;
-    let (Some(nonce), Some(sig)) = (b["nonce"].as_str(), b["sig"].as_str()) else { return bad(400, "Angaben fehlen") };
+    let (Some(nonce), Some(sig)) = (b["nonce"].as_str(), b["sig"].as_str()) else { return bad(400, "details missing") };
     if !blob_ok(&b["blob"]) {
-        return bad(400, "Wallet nicht im erwarteten Format");
+        return bad(400, "wallet not in the expected format");
     }
     if !take_nonce(app, nonce) || !ed_verify(pk, &login_message(p, nonce), sig) {
-        return bad(400, "Signatur passt nicht (Seite neu laden)");
+        return bad(400, "signature does not match (reload the page)");
     }
     let tag = {
         let mut a = p.accounts.lock().unwrap();
@@ -605,7 +605,7 @@ fn key_of(app: &App, to: &str) -> Value {
         let t = to.to_lowercase();
         match app.index.lock().unwrap().tags.get(&t) {
             Some(e) => (e.0.clone(), Some(t)),
-            None => return json!({"error": format!("@{t} gibt es nicht")}),
+            None => return json!({"error": format!("@{t} does not exist")}),
         }
     };
     match app.msgs.lock().unwrap().keys.get(&addr) {
@@ -626,12 +626,12 @@ fn announce(app: &App, p: &Pub, pk: &str, b: &Value) -> Out {
         (a[pk]["address"].as_str().unwrap_or("").to_string(), a[pk]["tag"].as_str().unwrap_or("").to_string())
     };
     let Some(key) = b["pubkey"].as_str().and_then(|h| hex::decode(h).ok()).and_then(|v| <[u8; 32]>::try_from(v).ok()) else {
-        return bad(400, "Schluessel fehlt");
+        return bad(400, "key missing");
     };
     let k = utxo::key_of(&addr).unwrap_or([0; 21]);
     let held = app.index.lock().unwrap().by_addr.get(&addr).cloned();
     let out = msgs::announce_output(&key, &k[1..], held.as_deref().or(Some(tag.as_str())).filter(|t| !t.is_empty()));
-    match fund(app, &addr, vec![(0, out)], "#Schluessel") {
+    match fund(app, &addr, vec![(0, out)], "#Messenger key") {
         Ok(v) => ok(v),
         Err((c, e)) => bad(c, e),
     }
@@ -639,11 +639,11 @@ fn announce(app: &App, p: &Pub, pk: &str, b: &Value) -> Out {
 
 fn message(app: &App, p: &Pub, pk: &str, b: &Value) -> Out {
     let addr = p.accounts.lock().unwrap()[pk]["address"].as_str().unwrap_or("").to_string();
-    let Some(payload) = b["payload"].as_str().and_then(|h| hex::decode(h).ok()) else { return bad(400, "Nachricht fehlt") };
+    let Some(payload) = b["payload"].as_str().and_then(|h| hex::decode(h).ok()) else { return bad(400, "message missing") };
     if !payload.starts_with(b"arcm\x01\x01") || payload.len() < 8 + 120 {
-        return bad(400, "keine versiegelte Nachricht");
+        return bad(400, "not a sealed message");
     }
-    let Some(cp) = coinpub_of(p, pk, b, &addr) else { return bad(400, "oeffentlicher Schluessel des Kontos fehlt") };
+    let Some(cp) = coinpub_of(p, pk, b, &addr) else { return bad(400, "the account's public key is missing") };
     if p.accounts.lock().unwrap()[pk]["coinpub"].is_null() {
         p.accounts.lock().unwrap()[pk]["coinpub"] = json!(hex::encode(&cp));
         p.save(app);
@@ -652,7 +652,7 @@ fn message(app: &App, p: &Pub, pk: &str, b: &Value) -> Out {
         Ok(o) => o,
         Err(e) => return bad(400, e),
     };
-    match fund(app, &addr, outs, "#Nachricht") {
+    match fund(app, &addr, outs, "#Message") {
         Ok(v) => ok(v),
         Err((c, e)) => bad(c, e),
     }
@@ -697,7 +697,7 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
     match (r.method, r.path) {
         ("GET", "/api/challenge") => {
             if !p.limit(&format!("challenge:{}", r.ip), 60, 300) {
-                return bad(429, "zu viele Anfragen");
+                return bad(429, "too many requests");
             }
             let (c, v) = challenge(app);
             if c != 200 {
@@ -722,7 +722,7 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
             (200, json!({"ok": true}), Some(String::new()))
         }
         (_, path) if path.starts_with("/api/") => {
-            let Some(pk) = me_pk else { return bad(401, "bitte anmelden") };
+            let Some(pk) = me_pk else { return bad(401, "please sign in") };
             // Speicher eingeschriebener Seiten (pagestore.rs), vom App-Fenster fuer die Seite gefragt
             if let Some(t) = path.strip_prefix("/api/storage/") {
                 let t = t.to_ascii_lowercase();
@@ -732,7 +732,7 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                         Ok(mut v) => { v["ok"] = json!(true); ok(v) }
                         Err(e) => bad(400, e),
                     },
-                    _ => bad(405, "GET oder POST"),
+                    _ => bad(405, "GET or POST"),
                 };
             }
             // Wallet-Zugriff eingeschriebener Apps (viewer.rs): Zustimmung je Konto und App, Betrachter-Ticket
@@ -742,7 +742,7 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
             if let Some(card) = path.strip_prefix("/api/access/") {
                 let card = card.to_ascii_lowercase();
                 if card.len() != 64 || !card.bytes().all(|c| c.is_ascii_hexdigit()) {
-                    return bad(400, "keine Karte");
+                    return bad(400, "no card");
                 }
                 return match r.method {
                     "GET" => ok(json!({"wallet": crate::viewer::wallet_allowed(app, &pk, &card)})),
@@ -750,7 +750,7 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                         let on = r.body["wallet"].as_bool() == Some(true);
                         // zustimmen nur fuer eine freigeschaltete App; zuruecknehmen immer
                         if on && crate::viewer::enabled_app(app, &card).is_none() {
-                            return bad(404, "diese App ist hier nicht freigeschaltet");
+                            return bad(404, "this app is not enabled here");
                         }
                         match crate::viewer::set_wallet(app, &pk, &card, on) {
                             Ok(()) => {
@@ -760,7 +760,7 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                             Err(e) => bad(500, e),
                         }
                     }
-                    _ => bad(405, "GET oder POST"),
+                    _ => bad(405, "GET or POST"),
                 };
             }
             // Bitten der Apps zu senden (sendreq.rs): das Fenster sieht sie, laesst bauen, sendet nach dem Ja das im
@@ -777,7 +777,7 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                     Some((id, "build")) => crate::sendreq::build(app, &pk, id),
                     Some((id, "send")) => crate::sendreq::send(app, &pk, id, r.body),
                     Some((id, "deny")) => crate::sendreq::deny(app, &pk, id),
-                    _ => Err((404, "unbekannt".to_string())),
+                    _ => Err((404, "unknown".to_string())),
                 };
                 return match res {
                     Ok(v) => ok(v),
@@ -790,14 +790,14 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                     return bad(405, "POST");
                 }
                 if !p.limit(&format!("trade:{pk}"), 120, 3600) {
-                    return bad(429, "zu viele Anfragen");
+                    return bad(429, "too many requests");
                 }
                 let (addr, tag) = {
                     let a = p.accounts.lock().unwrap();
                     (a[pk.as_str()]["address"].as_str().unwrap_or("").to_string(), a[pk.as_str()]["tag"].as_str().map(String::from))
                 };
                 if addr.is_empty() {
-                    return bad(409, "dieses Konto hat keine Adresse");
+                    return bad(409, "this account has no address");
                 }
                 let cp = if op == "build" { coinpub_of(p, &pk, r.body, &addr) } else { None };
                 return match crate::trade::api(app, &addr, tag.as_deref(), cp, op, r.body) {
@@ -807,13 +807,13 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
             }
             if path == "/api/viewer" && r.method == "POST" {
                 if !p.limit(&format!("viewer:{pk}"), 120, 3600) {
-                    return bad(429, "zu viele Anfragen");
+                    return bad(429, "too many requests");
                 }
                 let card = r.body["card"].as_str().unwrap_or("").to_ascii_lowercase();
-                let Some((_, page)) = crate::viewer::enabled_app(app, &card) else { return bad(404, "diese App ist hier nicht freigeschaltet") };
+                let Some((_, page)) = crate::viewer::enabled_app(app, &card) else { return bad(404, "this app is not enabled here") };
                 let addr = p.accounts.lock().unwrap()[pk.as_str()]["address"].as_str().unwrap_or("").to_string();
                 if addr.is_empty() {
-                    return bad(409, "dieses Konto hat keine Adresse");
+                    return bad(409, "this account has no address");
                 }
                 let (ticket, exp) = crate::viewer::mint(app, &pk, &addr, &card, &page);
                 return ok(json!({"ok": true, "ticket": ticket, "page": page, "expires": exp}));
@@ -844,7 +844,7 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                     // "alles senden": kein Betrag, die Box nimmt alles minus Gebuehr
                     let all = b["all"] == true;
                     let amount = if all { Some(0) } else { b["amount"].as_str().and_then(parse_amount) };
-                    let Some(amount) = amount else { return bad(400, "Betrag unlesbar (höchstens 8 Nachkommastellen)") };
+                    let Some(amount) = amount else { return bad(400, "amount unreadable (at most 8 decimal places)") };
                     match crate::wallets::pay_offer(app, &addr, b["chain"].as_str().unwrap_or(""), b["from"].as_str().unwrap_or(""), b["to"].as_str().unwrap_or(""), amount, all, b["fee"].as_u64().unwrap_or(0)) {
                         Ok(v) => ok(v),
                         Err(e) => bad(400, e),
@@ -870,10 +870,10 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                 }
                 ("POST", "/api/announce") => announce(app, p, &pk, r.body),
                 ("POST", "/api/message") => message(app, p, &pk, r.body),
-                _ => bad(404, "unbekannt"),
+                _ => bad(404, "unknown"),
             }
         }
-        _ => bad(404, "unbekannt"),
+        _ => bad(404, "unknown"),
     }
 }
 
