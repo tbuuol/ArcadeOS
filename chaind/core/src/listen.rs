@@ -201,11 +201,8 @@ fn version(c: &Chain, peer: SocketAddr, txs: bool) -> Vec<u8> {
     v.extend_from_slice(&(now() as i64).to_le_bytes());
     net_addr(&mut v, Some(peer), 0);
     net_addr(&mut v, None, services(p));
-    let mut nonce = [0u8; 8];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        let _ = f.read_exact(&mut nonce);
-    }
-    v.extend_from_slice(&nonce);
+    // this node's nonce (the same as in its outgoing versions): if the "peer" is this node itself, it sees it (2026-12-04)
+    v.extend_from_slice(&arcade_chain::p2p::node_nonce().to_le_bytes());
     let ua = p.user_agent().as_bytes();
     write_varint(&mut v, ua.len() as u64);
     v.extend_from_slice(ua);
@@ -336,6 +333,10 @@ fn serve(c: &Chain, l: &Listen, relay: Option<&Relay>, mut s: TcpStream, addr: S
         return Err("no version".into());
     }
     let pv = parse_version(&p).map_err(|e| e.to_string())?;
+    // what it tells of its height counts for the network's height; not from this node itself (2026-12-04)
+    if !pv.is_self() {
+        c.note_peer_height(pv.start_height);
+    }
     let w = Arc::new(Mutex::new(s.try_clone().map_err(|e| e.to_string())?));
     send(&w, magic, "version", &version(c, addr, relay.is_some()))?;
     send(&w, magic, "verack", &[])?;
@@ -557,6 +558,8 @@ mod tests {
         let hs = start(chain.clone(), None, &format!("127.0.0.1:{port}")).unwrap();
         let mut peer = arcade_chain::p2p::Peer::connect_with(p, &format!("127.0.0.1:{port}"), Duration::from_secs(5), false).unwrap();
         assert_eq!(peer.version.services & NODE_NETWORK, NODE_NETWORK);
+        // the listener speaks with this node's nonce: a connection to it from the same process is "this node itself"
+        assert!(peer.version.is_self());
         // from genesis on: nothing above it on disk, an empty headers answer (not a hang)
         peer.send_getheaders(&[p.genesis_hash()]).unwrap();
         assert!(peer.recv_headers().unwrap().is_empty());

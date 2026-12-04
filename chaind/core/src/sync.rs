@@ -31,6 +31,21 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// Blocks the downloaders may run ahead of what is on disk.
+/// Live: how long one header peer may answer "nothing newer" before the next peer is asked (2026-12-04).
+const HEADER_PEER_QUIET: Duration = Duration::from_secs(600);
+
+/// Live, the header peer answered "nothing newer": Some(reason) when the next peer is to be asked instead. Peers tell a
+/// height above our headers (network, the median of their versions): this one is behind or stuck, and its answer must
+/// not confirm our tip. Or it has had nothing newer for HEADER_PEER_QUIET: another one is asked all the same.
+fn leave_header_peer(network: Option<u32>, htip: u32, quiet_for: Duration) -> Option<String> {
+    if let Some(n) = network.filter(|n| *n > htip) {
+        return Some(format!("nothing newer, but peers tell height {n}"));
+    }
+    if quiet_for >= HEADER_PEER_QUIET {
+        return Some(format!("nothing newer for {} min", HEADER_PEER_QUIET.as_secs() / 60));
+    }
+    None
+}
 const WINDOW: u32 = 4000;
 /// Free pool memory a downloader wants before it asks for the next batch.
 const MIN_ROOM: u64 = 8 << 20;
@@ -351,6 +366,9 @@ impl Chain {
                 lease.failed();
                 continue;
             };
+            if self.is_us(&p) {
+                continue;
+            }
             lease.connected();
             let _ = p.set_read_timeout(Duration::from_secs(20));
             match p.get_headers(loc) {
@@ -367,7 +385,8 @@ impl Chain {
         none >= 2 && none * 2 > answered
     }
 
-    fn note_peer_height(&self, h: i32) {
+    /// A height a peer told in its version (header, relay and incoming connections), for network_height().
+    pub(crate) fn note_peer_height(&self, h: i32) {
         if h <= 0 {
             return;
         }
@@ -667,6 +686,7 @@ impl Chain {
             let mut lease = self.book.take(start + i)?;
             // 5 s: many addresses from addr are dead, and a thread waiting 20 s on each stalls the sync (Lauf 4)
             match Peer::connect_with(self.params, lease.addr(), Duration::from_secs(5), false) {
+                Ok(p) if self.is_us(&p) => {}
                 Ok(p) => {
                     lease.connected();
                     let _ = p.set_read_timeout(Duration::from_secs(60));
@@ -680,6 +700,19 @@ impl Chain {
             }
         }
         None
+    }
+
+    /// A connection that reached this node itself (its version carries our own nonce): the address is forgotten for good,
+    /// so it is neither asked for headers nor counted for the network's height. 2026-12-04: Kotia took its headers from
+    /// its own public address for 7 hours, "confirmed" its own tip and stood still while the network went on.
+    fn is_us(&self, p: &Peer) -> bool {
+        if !p.version.is_self() {
+            return false;
+        }
+        let a = p.addr.to_string();
+        self.book.forget(&a);
+        self.log(&format!("peer {a} is this node itself (its own address): forgotten"));
+        true
     }
 
     /// More peers: ask this one which nodes it knows (now and then, while we know fewer than max_peers).
@@ -725,6 +758,8 @@ impl Chain {
             self.discover(&mut peer);
             // a getheaders already sent (pipelined) whose answer has not been read yet
             let mut ahead = false;
+            // since when this peer has had nothing newer (Live), see HEADER_PEER_QUIET
+            let mut quiet: Option<Instant> = None;
             loop {
                 if self.stopping() {
                     return;
@@ -755,6 +790,17 @@ impl Chain {
                         self.log("init: another peer has newer headers, going on with it");
                         break;
                     }
+                    // Live: one header peer is not kept for ever (2026-12-04). Other peers tell a higher height (their
+                    // version, the network's height above our headers): this one gives nothing, so it does not confirm our
+                    // tip, and the next peer is asked. Or it has had nothing newer for HEADER_PEER_QUIET: the next one is
+                    // asked too, so a peer that got stuck (or this node itself) cannot hold the chain still.
+                    if self.is_live() {
+                        let quiet_for = quiet.get_or_insert_with(Instant::now).elapsed();
+                        if let Some(why) = leave_header_peer(self.network_height(), self.htip(), quiet_for) {
+                            self.log(&format!("headers from {}: {why}, asking another peer", peer.addr));
+                            break;
+                        }
+                    }
                     self.headers_caught_up();
                     // this peer has nothing newer than our tip (the locator's top): the tip is confirmed for now
                     if let Some(id) = loc.first() {
@@ -769,6 +815,7 @@ impl Chain {
                     }
                     continue;
                 }
+                quiet = None;
                 let params = self.params;
                 // Pipeline: a full answer (2,000) means more are coming; ask for the next ones from its last header NOW, so
                 // the peer prepares them while we check and write these (one round trip less per batch). If this batch
@@ -1121,6 +1168,19 @@ mod tests {
 
     fn clone_batch(b: &[(Hash256, HeaderEntry)]) -> Vec<(Hash256, HeaderEntry)> {
         b.iter().map(|(id, e)| (*id, HeaderEntry { header: e.header, auxpow: None })).collect()
+    }
+
+    #[test]
+    fn a_quiet_or_lagging_header_peer_is_left() {
+        let m = Duration::from_secs(60);
+        // caught up, peers agree, quiet for a minute: stay
+        assert_eq!(leave_header_peer(Some(100), 100, m), None);
+        assert_eq!(leave_header_peer(None, 100, m), None);
+        // peers tell more than our headers: leave at once (Kotia 2026-12-04: 1,552,798 told, 1,552,616 held)
+        assert!(leave_header_peer(Some(1_552_798), 1_552_616, m).unwrap().contains("1552798"));
+        // 10 minutes of nothing newer: the next peer is asked anyway
+        assert!(leave_header_peer(Some(100), 100, HEADER_PEER_QUIET).is_some());
+        assert!(leave_header_peer(None, 100, HEADER_PEER_QUIET - Duration::from_secs(1)).is_none());
     }
 
     #[test]

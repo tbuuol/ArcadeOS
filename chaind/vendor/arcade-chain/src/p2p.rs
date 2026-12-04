@@ -118,6 +118,24 @@ pub fn public_ip(ip: &std::net::IpAddr) -> bool {
     }
 }
 
+/// This node's nonce, the same in every version message it sends (outgoing and, through chaind's listener, incoming):
+/// random once per process. A version that comes back with it is from this node itself, reached through its own
+/// public address (Core does the same with its nonces). Never 0 (0 is "no nonce").
+pub fn node_nonce() -> u64 {
+    static NONCE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *NONCE.get_or_init(|| {
+        let mut b = [0u8; 8];
+        let ok = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).is_ok();
+        let n = if ok {
+            u64::from_le_bytes(b)
+        } else {
+            let t = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+            t ^ 0x5eed_a5ca_de00_0001 ^ (std::process::id() as u64) << 32
+        };
+        n.max(1)
+    })
+}
+
 pub fn version_payload(params: &ChainParams, peer: Option<SocketAddr>, start_height: i32, relay: bool) -> Vec<u8> {
     let mut p = Vec::new();
     p.extend_from_slice(&params.protocol_version.to_le_bytes());
@@ -126,8 +144,7 @@ pub fn version_payload(params: &ChainParams, peer: Option<SocketAddr>, start_hei
     p.extend_from_slice(&now.to_le_bytes());
     net_addr(&mut p, peer);
     net_addr(&mut p, None);
-    let nonce: u64 = now as u64 ^ 0x5eed_a5ca_de00_0001 ^ (std::process::id() as u64) << 32;
-    p.extend_from_slice(&nonce.to_le_bytes());
+    p.extend_from_slice(&node_nonce().to_le_bytes());
     let ua = params.user_agent().as_bytes();
     write_varint(&mut p, ua.len() as u64);
     p.extend_from_slice(ua);
@@ -142,6 +159,15 @@ pub struct PeerVersion {
     pub services: u64,
     pub user_agent: String,
     pub start_height: i32,
+    /// the sender's nonce: equal to node_nonce() when the "peer" is this node itself
+    pub nonce: u64,
+}
+
+impl PeerVersion {
+    /// Whether this version came from this very node (a connection to its own address).
+    pub fn is_self(&self) -> bool {
+        self.nonce != 0 && self.nonce == node_nonce()
+    }
 }
 
 pub fn parse_version(payload: &[u8]) -> Result<PeerVersion> {
@@ -151,10 +177,10 @@ pub fn parse_version(payload: &[u8]) -> Result<PeerVersion> {
     r.i64()?;
     r.bytes(26)?;
     r.bytes(26)?;
-    r.u64()?;
+    let nonce = r.u64()?;
     let user_agent = String::from_utf8_lossy(r.var_bytes()?).into_owned();
     let start_height = r.i32()?;
-    Ok(PeerVersion { version, services, user_agent, start_height })
+    Ok(PeerVersion { version, services, user_agent, start_height, nonce })
 }
 
 pub fn getheaders_payload(version: i32, locator: &[Hash256], stop: Hash256) -> Vec<u8> {
@@ -399,6 +425,23 @@ impl Peer {
 mod tests {
     use super::*;
     use crate::params::PEPECOIN_TEST;
+
+    #[test]
+    fn own_version_is_recognised_as_self_another_is_not() {
+        let own = version_payload(&PEPECOIN_TEST, None, 5, false);
+        let v = parse_version(&own).unwrap();
+        assert_eq!(v.nonce, node_nonce());
+        assert!(v.is_self());
+        assert_eq!(v.start_height, 5);
+        // the same message from another node: only the nonce differs (bytes 72..80)
+        let mut other = own.clone();
+        other[72..80].copy_from_slice(&(node_nonce() ^ 1).to_le_bytes());
+        assert!(!parse_version(&other).unwrap().is_self());
+        // nonce 0 (a node that sends none) is never "self"
+        other[72..80].copy_from_slice(&0u64.to_le_bytes());
+        assert!(!parse_version(&other).unwrap().is_self());
+        assert_ne!(node_nonce(), 0);
+    }
 
     #[test]
     fn addr_parses_public_only() {

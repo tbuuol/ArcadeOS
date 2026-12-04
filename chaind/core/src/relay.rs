@@ -187,9 +187,11 @@ impl Relay {
         let mut n = 0;
         for i in 0..SEND_TX_PEERS {
             let Some(mut lease) = self.chain.book().take(3000 + i) else { break };
-            let (raw, name) = (raw.to_vec(), self.chain.name.clone());
+            let (raw, name, book) = (raw.to_vec(), self.chain.name.clone(), self.chain.book().clone());
             n += 1;
             std::thread::spawn(move || match arcade_chain::p2p::Peer::connect_with(params, lease.addr(), Duration::from_secs(8), false) {
+                // this node itself (its own address, 2026-12-04): nothing to send, the address is forgotten
+                Ok(p) if p.version.is_self() => book.forget(lease.addr()),
                 Ok(mut p) => {
                     lease.connected();
                     let _ = p.send("tx", &raw);
@@ -218,9 +220,11 @@ impl Relay {
         let mut n = ws.iter().filter(|w| send(w, params.magic, "block", raw)).count();
         for i in 0..SEND_BLOCK_PEERS {
             let Some(mut lease) = self.chain.book().take(2000 + i) else { break };
-            let (raw, name) = (raw.to_vec(), self.chain.name.clone());
+            let (raw, name, book) = (raw.to_vec(), self.chain.name.clone(), self.chain.book().clone());
             n += 1;
             std::thread::spawn(move || match arcade_chain::p2p::Peer::connect_with(params, lease.addr(), Duration::from_secs(8), false) {
+                // this node itself (its own address, 2026-12-04): nothing to send, the address is forgotten
+                Ok(p) if p.version.is_self() => book.forget(lease.addr()),
                 Ok(mut p) => {
                     lease.connected();
                     let _ = p.send("block", &raw);
@@ -344,7 +348,15 @@ impl Relay {
             let m = read_message(&mut s, magic).map_err(|e| e.to_string())?;
             match m.command.as_str() {
                 "version" => {
-                    services = parse_version(&m.payload).map_err(|e| e.to_string())?.services;
+                    let pv = parse_version(&m.payload).map_err(|e| e.to_string())?;
+                    if pv.is_self() {
+                        // this node itself, reached through its own public address (2026-12-04): never again
+                        self.chain.book().forget(addr);
+                        let _ = s.shutdown(Shutdown::Both);
+                        return Err("this node itself (its own address): forgotten".into());
+                    }
+                    services = pv.services;
+                    self.chain.note_peer_height(pv.start_height);
                     us = self.our_address(&m.payload);
                     got_v = true;
                     s.write_all(&encode_message(magic, "verack", &[])).map_err(|e| e.to_string())?;
@@ -361,6 +373,8 @@ impl Relay {
         }
         // our own address, so that nodes can connect to us (only with listen=, and once peers agree on it)
         if let Some((ip, port)) = us {
+            // our own address never becomes a peer (2026-12-04): peers pass it on, and it would come back by addr
+            self.chain.book().forget(&format!("{ip}:{port}"));
             send(&w, magic, "addr", &addr_payload(ip, port, crate::listen::services(params)));
             let mut said = self.said.lock().unwrap();
             if *said != Some((ip, port)) {
