@@ -178,9 +178,11 @@ pub fn sat_range_store(range: SatRange) -> [u8; 11] {
 pub enum Statistic {
   BlessedInscriptions = 1,
   CursedInscriptions = 3,
+  IndexSats = 7,
   LostSats = 10,
   ReservedRunes = 12,
   Runes = 13,
+  SatRanges = 14,
   UnboundInscriptions = 16,
 }
 
@@ -264,6 +266,19 @@ pub mod key {
   /// OUTPOINT_TO_RUNE_BALANCES (Wert: ord's Varint-Liste id.block, id.tx, Betrag)
   pub fn rune_balances(o: &OutPoint) -> Vec<u8> {
     k(b'b', &[&o.store()])
+  }
+  /// OUTPOINT_TO_UTXO_ENTRY, Sat-Teil (Schritt 7, --index-sats): die Sat-Ranges eines unverbrauchten Ausgangs, je 11
+  /// Byte (sat_range_store); Ausgaenge ohne Sats (Wert 0) stehen nicht drin (Nutzer S1: Antwort trotzdem gleich)
+  pub fn sat_ranges(o: &OutPoint) -> Vec<u8> {
+    k(b'R', &[&o.store()])
+  }
+  /// SAT_TO_SATPOINT (nur nicht-gewoehnliche Sats; Wert: SatPoint)
+  pub fn sat_satpoint(sat: u64) -> Vec<u8> {
+    k(b'a', &[&sat.to_be_bytes()])
+  }
+  /// SAT_TO_SEQUENCE_NUMBER (Multimap: Sat + Sequenz, Wert leer)
+  pub fn sat_sequence(sat: u64, seq: u32) -> Vec<u8> {
+    k(b'z', &[&sat.to_be_bytes(), &seq.to_be_bytes()])
   }
   /// STATISTIC_TO_COUNT
   pub fn statistic(s: Statistic) -> Vec<u8> {

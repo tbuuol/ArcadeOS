@@ -54,26 +54,26 @@ impl OrdChain for Context {
 }
 
 impl Context {
-  fn q(&self, m: &str, p: Value) -> Result<Value, RpcErr> {
+  pub(super) fn q(&self, m: &str, p: Value) -> Result<Value, RpcErr> {
     rpc::call(&self.ord, self, m, p.as_array().unwrap()).expect("eine ord-Methode")
   }
 
-  fn ok(&self, m: &str, p: Value) -> Value {
+  pub(super) fn ok(&self, m: &str, p: Value) -> Value {
     self.q(m, p).unwrap_or_else(|e| panic!("{m}: {e:?}"))
   }
 
-  fn addr(&self, txid: &Txid, vout: u32) -> String {
+  pub(super) fn addr(&self, txid: &Txid, vout: u32) -> String {
     let s = self.state.borrow();
     let o = &s.blocks.iter().flatten().find(|t| &t.txid.0 == txid).unwrap().outputs[vout as usize];
     chaind_core::addr::address_of(test_params(), &o.script_pubkey).unwrap().1
   }
 }
 
-fn txh(t: &Txid) -> String {
+pub(super) fn txh(t: &Txid) -> String {
   crate::inscriptions::inscription_id::txid_hex(t)
 }
 
-fn code(r: Result<Value, RpcErr>) -> i64 {
+pub(super) fn code(r: Result<Value, RpcErr>) -> i64 {
   r.expect_err("ein Fehler").0
 }
 
@@ -572,7 +572,7 @@ fn tx_location_is_undone_on_reorg() {
 fn not_an_ord_method() {
   let context = Context::builder().build();
   assert!(rpc::call(&context.ord, &context, "omni_getinfo", &[]).is_none());
-  assert_eq!(rpc::METHODS.len(), 11);
+  assert_eq!(rpc::METHODS.len(), 15);
 }
 
 // ------------------------------------------------------------------ Runen (Schritt 5c)

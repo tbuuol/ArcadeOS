@@ -3,14 +3,15 @@
 //! Eingaenge als (Block, Tx, Ausgang, Witness), Ausgaenge zu gleichen Teilen nach Abzug der Gebuehr, optional OP_RETURN),
 //! mine_blocks (Coinbase = Subsidy + Gebuehren der Mempool-Txs, Zeit = Hoehe), invalidate_tip.
 //! Die Testfaelle sind Zeile fuer Zeile uebernommen; geaendert sind nur die Aufrufe (`context.index.x` / `context.core.x`
-//! -> `context.x`, `compute_txid()` -> `txid.0`). Nicht hier: Faelle, die den Sat-Index brauchen (`--index-sats`,
-//! list_*/find_*/lost_sat_ranges/lost_rare_sats; kommen mit dem Sat-Index), ord-Interna ohne Gegenstueck (Schema,
+//! -> `context.x`, `compute_txid()` -> `txid.0`). Die reinen Sat-Index-Faelle (list_*/find_*/lost_sat_ranges/
+//! lost_rare_sats) stehen in tests/sats.rs (Schritt 7). Nicht hier: ord-Interna ohne Gegenstueck (Schema,
 //! height_limit, --no-index-inscriptions, Event-Kanaele), Adressen und Runes (eigene Schritte).
-//! `Context::configurations()` ist vorerst nur ord's erste Konfiguration (ohne --index-sats).
+//! `Context::configurations()` ist wie bei ord: ohne und mit --index-sats.
 
 mod meta;
 mod rpc;
 mod runes;
+mod sats;
 
 use super::entry::{unbound_outpoint, InscriptionEntry, OutPoint, SatPoint, Statistic};
 use super::{Heights, OrdSink, REGTEST};
@@ -21,7 +22,7 @@ use crate::inscriptions::test_support::{envelope, inscription};
 use crate::inscriptions::{Inscription, InscriptionId};
 use crate::sat::COIN_VALUE;
 use crate::script::{self, opcodes, ScriptBuf, Witness};
-use crate::Charm;
+use crate::{Charm, Sat};
 use arcade_chain::params::ChainParams;
 use arcade_chain::{Block, Hash256, Tx};
 use chaind_core::module::Progress;
@@ -84,6 +85,8 @@ pub enum Chain {
 pub struct ContextBuilder {
   chain: Chain,
   runes: bool,
+  /// --index-sats (Schritt 7)
+  sats: bool,
   /// ord-metaprotocols (Schritt 6) mit Profil standard dazu
   meta: bool,
 }
@@ -94,15 +97,17 @@ impl ContextBuilder {
       Chain::Regtest => REGTEST,
       Chain::Mainnet => super::LTC_MAINNET,
     };
-    let mut context = Context::start_with(heights, self.runes.then(|| self.chain.network()), self.meta.then_some(self.chain));
+    let mut context =
+      Context::start_full(heights, self.runes.then(|| self.chain.network()), self.meta.then_some(self.chain), self.sats);
     context.chain = self.chain;
     context
   }
 
-  /// ord-Argumente: nur --index-runes hat hier eine Bedeutung
+  /// ord-Argumente: --index-runes, --index-sats
   pub fn arg(mut self, arg: &str) -> Self {
     match arg {
       "--index-runes" => self.runes = true,
+      "--index-sats" => self.sats = true,
       _ => panic!("unbekanntes Argument {arg}"),
     }
     self
@@ -202,20 +207,16 @@ impl Drop for Context {
 
 impl Context {
   pub fn builder() -> ContextBuilder {
-    ContextBuilder { chain: Chain::Regtest, runes: false, meta: false }
+    ContextBuilder { chain: Chain::Regtest, runes: false, sats: false, meta: false }
   }
 
-  /// ord: [ohne --index-sats, mit --index-sats]; der Sat-Index kommt spaeter
+  /// ord: [ohne --index-sats, mit --index-sats]
   pub fn configurations() -> Vec<Context> {
-    vec![Context::builder().build()]
+    vec![Context::builder().build(), Context::builder().arg("--index-sats").build()]
   }
 
-  fn start(heights: Heights, runes: Option<Network>) -> Context {
-    Context::start_with(heights, runes, None)
-  }
-
-  /// `meta`: ord-metaprotocols (Profil standard) fuer das Netz dieser Kette dazu
-  fn start_with(heights: Heights, runes: Option<Network>, meta: Option<Chain>) -> Context {
+  /// `meta`: ord-metaprotocols (Profil standard) fuer das Netz dieser Kette dazu; `sats`: --index-sats
+  fn start_full(heights: Heights, runes: Option<Network>, meta: Option<Chain>, sats: bool) -> Context {
     static N: AtomicU32 = AtomicU32::new(0);
     let tag = format!("ord{}", N.fetch_add(1, Ordering::SeqCst));
     let dir = std::env::temp_dir().join(format!("chaind-ord-{tag}-{}", std::process::id()));
@@ -223,6 +224,10 @@ impl Context {
     let ord = match runes {
       Some(network) => OrdSink::with_runes(heights, network),
       None => OrdSink::new(heights),
+    };
+    let ord = match sats {
+      true => ord.with_sats(),
+      false => ord,
     };
     let ord = Arc::new(match meta {
       Some(chain) => ord.with_meta(chain.meta_network(), crate::meta::config::ProtocolProfile::Standard).unwrap(),
@@ -459,9 +464,9 @@ impl Context {
     self.ord.get_children_by_inscription_id(inscription_id)
   }
 
-  /// Index::assert_inscription_location (ohne --index-sats: `sat` wird nicht geprueft)
+  /// Index::assert_inscription_location
   #[track_caller]
-  pub fn assert_inscription_location(&self, inscription_id: InscriptionId, satpoint: SatPoint, _sat: Option<u64>) {
+  pub fn assert_inscription_location(&self, inscription_id: InscriptionId, satpoint: SatPoint, sat: Option<u64>) {
     let sequence_number = self.ord.sequence_number(inscription_id).unwrap().unwrap();
 
     assert_eq!(self.ord.sequence_number_satpoint(sequence_number).unwrap().unwrap(), satpoint);
@@ -473,6 +478,65 @@ impl Context {
       .filter_map(|(seq, offset)| (seq == sequence_number).then_some(offset))
       .collect();
     assert!(satpoint_offsets == [satpoint.offset]);
+
+    match sat {
+      Some(sat) => {
+        if self.index_sats() {
+          // unbound inscriptions should not be assigned to a sat
+          assert_ne!(satpoint.outpoint, unbound_outpoint());
+
+          assert!(self
+            .ord
+            .read(|r, s| Ok(s.get(r, &crate::index::entry::key::sat_sequence(sat, sequence_number))?.is_some()))
+            .unwrap());
+
+          // we do not track common sats (only the sat ranges)
+          if !Sat(sat).common() {
+            assert_eq!(self.ord.rare_sat_satpoint(Sat(sat)).unwrap().unwrap(), satpoint);
+          }
+        }
+      }
+      None => {
+        if self.index_sats() {
+          assert_eq!(satpoint.outpoint, unbound_outpoint())
+        }
+      }
+    }
+  }
+
+  /// ord: index.has_sat_index() / context.index.index_sats
+  pub fn index_sats(&self) -> bool {
+    self.ord.has_sat_index()
+  }
+
+  /// Index::list (Ausgaenge ohne Sats: [] solange unverbraucht, wie ord)
+  pub fn list(&self, outpoint: OutPoint) -> Option<Vec<(u64, u64)>> {
+    let unspent = self.i.coin(&Hash256(outpoint.txid), outpoint.vout).is_some();
+    self.ord.list(outpoint, unspent).unwrap()
+  }
+
+  /// Index::find (ord CLI `ord find`; nur fuer die Tests, kein RPC – Nutzer S2): alle Sat-Ranges durchsuchen
+  pub fn find(&self, sat: Sat) -> Option<SatPoint> {
+    if self.height() as u32 + 1 <= sat.height().0 {
+      return None;
+    }
+    self
+      .ord
+      .read(|r, s| {
+        for (k, v) in s.prefix(r, b"R")? {
+          let outpoint = OutPoint::load(&k[1..]).unwrap();
+          let mut offset = 0;
+          for chunk in v.chunks_exact(11) {
+            let (start, end) = crate::index::entry::sat_range_load(chunk.try_into().unwrap());
+            if start <= sat.n() && sat.n() < end {
+              return Ok(Some(SatPoint { outpoint, offset: offset + sat.n() - start }));
+            }
+            offset += end - start;
+          }
+        }
+        Ok(None)
+      })
+      .unwrap()
   }
 }
 

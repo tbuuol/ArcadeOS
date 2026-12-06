@@ -16,13 +16,17 @@
 //! | ord_parents [id, page?] | /r/parents/{id}[/{page}] |
 //! | ord_runes [page?] | /runes[/{page}] (Schritt 5c) |
 //! | ord_rune [name/"block:tx"/nummer] | /rune/{q} (fehlt sie: null wie ord's 404-Rumpf; Schritt 5c) |
+//! | ord_sat [sat] | /sat/{sat} (Schritt 7) |
+//! | ord_sat_inscriptions [sat, page?] | /r/sat/{sat}[/{page}] (Schritt 7) |
+//! | ord_sat_at [sat, index] | /r/sat/{sat}/at/{index} (Schritt 7) |
+//! | ord_rare [after?] | /rare.txt, seitenweise zu 1000 (Schritt 7, Nutzer: Abweichung, ord gibt alles in einem Stueck) |
 //!
 //! Abweichungen (Nutzer 2026-12-06): A Txs holt ord per txindex; hier aus dem Rohblock ueber den Ort `X`, den der Index
 //! fuer jede Tx mit neuen Inscriptions oder mit Ausgaengen, die Inscriptions tragen, fuehrt (auch nach dem Ausgeben).
 //! B ord_content: {"content_type", "content_encoding", "body" (hex)} statt roher Bytes per HTTP, ohne Entpacken.
 //! C ord_status: started/uptime ab chaind-Start, initial_sync_time 0, unrecoverably_reorged false.
 //! D "indexed": der Ausgang steht im UTXO-Index von chaind.
-//! Ohne Runes-, Sat- und Adress-Index antwortet es wie ord ohne diese Indizes (null/leer, Flags false).
+//! Ohne Runes-, Sat- (OrdSink::with_sats) und Adress-Index antwortet es wie ord ohne diese Indizes (null/leer, Flags false).
 //! u128-Werte (Runen-Mengen, cap) sind JSON-Zahlen wie bei ord's serde; dafuer hat serde_json das Feature
 //! arbitrary_precision. Schluessel-Reihenfolge: serde_json::Map sortiert (ord: Feld-Reihenfolge, meist alphabetisch);
 //! anders stehen nur ord_runes (next vor prev) und die Runen-Map in ord_output (nach Namen statt nach Rune) - inhaltlich gleich.
@@ -35,7 +39,7 @@ use crate::inscriptions::{Inscription, InscriptionId};
 use crate::properties::{Properties, Trait};
 use crate::index::rune_entry::RuneEntry;
 use crate::runes::{Network, Pile, Rune, RuneId, SpacedRune, Terms};
-use crate::{Charm, Height};
+use crate::{Charm, Height, Sat};
 use arcade_chain::params::ChainParams;
 use arcade_chain::{Block, Hash256, Tx};
 use chaind_core::sink::BlockSource;
@@ -55,6 +59,9 @@ const INTERNAL_ERROR: i64 = -32603;
 
 /// ord server.rs PAGE_SIZE
 const PAGE_SIZE: usize = 100;
+
+/// ord_rare: seltene Sats je Aufruf (Abweichung: ord liefert /rare.txt in einem Stueck)
+const RARE_PAGE: usize = 1000;
 
 /// Was die ord-Abfragen von der Kette brauchen (das Ketten-Modul liefert es)
 pub trait OrdChain {
@@ -94,6 +101,10 @@ pub const METHODS: &[&str] = &[
   "ord_parents",
   "ord_runes",
   "ord_rune",
+  "ord_sat",
+  "ord_sat_inscriptions",
+  "ord_sat_at",
+  "ord_rare",
 ];
 
 /// Eine ord_*-Methode beantworten; None = keine ord-Methode
@@ -168,6 +179,30 @@ fn dispatch(sink: &OrdSink, chain: &dyn OrdChain, method: &str, p: &[Value]) -> 
       arity(p, 1, 1, "ord_rune \"name|block:tx|number\"")?;
       q.rune(parse_rune_query(&query_str(&p[0])?)?)
     }
+    "ord_sat" => {
+      arity(p, 1, 1, "ord_sat sat")?;
+      q.sat(parse_sat(&p[0])?)
+    }
+    "ord_sat_inscriptions" => {
+      arity(p, 1, 2, "ord_sat_inscriptions sat ( page )")?;
+      let page = match p.get(1) {
+        Some(v) => get_u64(v, "page")?,
+        None => 0,
+      };
+      q.sat_inscriptions(get_u64(&p[0], "sat")?, page)
+    }
+    "ord_sat_at" => {
+      arity(p, 2, 2, "ord_sat_at sat index")?;
+      q.sat_at(parse_sat(&p[0])?, get_isize(&p[1], "index")?)
+    }
+    "ord_rare" => {
+      arity(p, 0, 1, "ord_rare ( after )")?;
+      let after = match p.first() {
+        Some(Value::Null) | None => None,
+        Some(v) => Some(parse_sat(v)?),
+      };
+      q.rare(after)
+    }
     _ => Err((MISC_ERROR, format!("unknown method {method}"))),
   }
 }
@@ -238,7 +273,7 @@ fn parse_outpoint(s: &str) -> Result<OutPoint, RpcErr> {
 enum InscriptionQuery {
   Id(InscriptionId),
   Number(i32),
-  Sat,
+  Sat(Sat),
 }
 
 fn parse_inscription_query(s: &str) -> Result<InscriptionQuery, RpcErr> {
@@ -254,7 +289,7 @@ fn parse_inscription_query(s: &str) -> Result<InscriptionQuery, RpcErr> {
   } else if is_number {
     Ok(InscriptionQuery::Number(s.parse().map_err(|e| param(format!("{e}")))?))
   } else if is_sat_name {
-    Ok(InscriptionQuery::Sat)
+    Ok(InscriptionQuery::Sat(s.parse::<Sat>().map_err(|e| param(format!("{e}")))?))
   } else {
     Err(param(format!("bad inscription query {s}")))
   }
@@ -488,8 +523,9 @@ fn entry_at(r: &RoTxn, s: &Store, sequence_number: u32) -> Result<InscriptionEnt
 }
 
 impl Q<'_> {
+  /// chain.genesis_block().coinbase() wie ord (fest, nicht aus dem Blockspeicher)
   fn genesis_coinbase(&self) -> Option<Tx> {
-    self.chain.block(0)?.txs.into_iter().next()
+    crate::index::updater::genesis_block().txs.into_iter().next()
   }
 
   /// get_transaction (+ Hoehe): Genesis-Coinbase, sonst der Ort aus `X` (Abweichung A)
@@ -539,7 +575,7 @@ impl Q<'_> {
       "minimum_rune_for_next_block": Rune::minimum_at_height(network(self.chain.chain()), Height(self.chain.tip() + 1)).to_string(),
       "rune_index": self.sink.has_rune_index(),
       "runes": stat(Statistic::Runes)?,
-      "sat_index": false,
+      "sat_index": self.sink.has_sat_index(),
       "started": rfc3339(started),
       "transaction_index": false,
       "unrecoverably_reorged": false,
@@ -550,7 +586,7 @@ impl Q<'_> {
   /// Index::inscription_info (api::Inscription); fehlt sie: null
   fn inscription(&self, q: &str, child: Option<usize>) -> Res {
     let query = match parse_inscription_query(q)? {
-      InscriptionQuery::Sat => return Err(not_found("sat index required: inscription")),
+      InscriptionQuery::Sat(_) if !self.sink.has_sat_index() => return Err(not_found("sat index required: inscription")),
       query => query,
     };
 
@@ -561,7 +597,7 @@ impl Q<'_> {
         let sequence_number = match query {
           InscriptionQuery::Id(id) => s.get(r, &key::id(&id))?.map(|v| be_u32(&v)).transpose()?,
           InscriptionQuery::Number(n) => s.get(r, &key::number(n))?.map(|v| be_u32(&v)).transpose()?,
-          InscriptionQuery::Sat => None,
+          InscriptionQuery::Sat(sat) => s.prefix(r, &key::sat_sequence(sat.n(), 0)[..9])?.first().map(|(k, _)| be_u32(&k[9..13])).transpose()?,
         };
         let Some(sequence_number) = sequence_number else {
           return Ok(None);
@@ -715,7 +751,7 @@ impl Q<'_> {
     Ok(json!({"ids": ids(&inscriptions), "more": more, "page_index": page_index}))
   }
 
-  /// Index::get_output_info (api::Output), ohne Sat- und Runes-Index
+  /// Index::get_output_info (api::Output)
   fn output(&self, outpoint: OutPoint) -> Res {
     let confirmations;
     let indexed;
@@ -723,12 +759,18 @@ impl Q<'_> {
     let value;
     let script_pubkey: Vec<u8>;
 
-    if outpoint == OutPoint::null() || outpoint == unbound_outpoint() {
-      // ohne Sat-Index: keine Sat-Ranges, Wert 0
+    // Index::list (Schritt 7): ein Ausgang ohne gespeicherte Sats steht in ord's Tabelle, wenn er unverbraucht ist
+    let special = outpoint == OutPoint::null() || outpoint == unbound_outpoint();
+    let sat_ranges = self
+      .sink
+      .list(outpoint, !special && self.chain.in_index(&outpoint.txid, outpoint.vout))
+      .map_err(internal)?;
+
+    if special {
       confirmations = 0;
       indexed = true;
       spent = false;
-      value = 0;
+      value = sat_ranges.iter().flatten().map(|(start, end)| end - start).sum();
       script_pubkey = Vec::new();
     } else {
       indexed = self.chain.in_index(&outpoint.txid, outpoint.vout);
@@ -764,7 +806,7 @@ impl Q<'_> {
       "inscriptions": inscriptions.map(|v| ids(&v)),
       "outpoint": outpoint_str(&outpoint),
       "runes": runes.map(|m| m.iter().map(|(r, p)| (r.to_string(), pile_json(p))).collect::<Map<_, _>>()),
-      "sat_ranges": Value::Null,
+      "sat_ranges": sat_ranges.map(|r| r.iter().map(|(s, e)| json!([s, e])).collect::<Vec<_>>()),
       "script_pubkey": hex(&script_pubkey),
       "spent": spent,
       "transaction": txid_hex(&outpoint.txid),
@@ -942,6 +984,141 @@ impl Q<'_> {
   }
 }
 
+// ------------------------------------------------------------------ Sat-Index (Schritt 7)
+
+impl Q<'_> {
+  /// Index::block_time: Kopfzeit bis zur Index-Hoehe, darueber geschaetzt (150 s je Block; Regtest ab Zeit 0)
+  fn block_time(&self, height: u32) -> Result<i64, RpcErr> {
+    let current = self.chain.tip();
+    if height <= current {
+      let time = if height == 0 {
+        match self.chain.block(0) {
+          Some(b) => b.header.time,
+          None => crate::index::updater::genesis_block().header.time,
+        }
+      } else {
+        self.chain.block(height).ok_or_else(|| internal(format!("ord: Block {height} fehlt")))?.header.time
+      };
+      return Ok(i64::from(time));
+    }
+    let base = if self.chain.chain() == "regtest" {
+      0
+    } else {
+      SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64
+    };
+    Ok(base + 150 * i64::from(height - current))
+  }
+
+  /// Das Skript am Ort eines Sats (ord: index.get_transaction(..).output[vout])
+  fn satpoint_script(&self, satpoint: &SatPoint) -> Result<Vec<u8>, RpcErr> {
+    if let Some((_, script, _)) = self.chain.unspent(&satpoint.outpoint.txid, satpoint.outpoint.vout) {
+      return Ok(script);
+    }
+    let (tx, _) = self
+      .transaction(&satpoint.outpoint.txid)?
+      .ok_or_else(|| internal("could not get transaction for sat".to_string()))?;
+    tx.outputs
+      .into_iter()
+      .nth(satpoint.outpoint.vout as usize)
+      .map(|o| o.script_pubkey)
+      .ok_or_else(|| internal("could not get vout for sat".to_string()))
+  }
+
+  /// /sat/{sat} (api::Sat); geht auch ohne Sat-Index (dann ohne satpoint/inscriptions, wie ord)
+  fn sat(&self, sat: Sat) -> Res {
+    let inscriptions = self.sink.get_inscription_ids_by_sat(sat).map_err(internal)?;
+
+    let satpoint = match self.sink.rare_sat_satpoint(sat).map_err(internal)? {
+      Some(satpoint) => Some(satpoint),
+      None => match inscriptions.first() {
+        Some(&first_inscription_id) => self.sink.get_inscription_satpoint_by_id(first_inscription_id).ok().flatten(),
+        None => None,
+      },
+    };
+
+    let timestamp = self.block_time(sat.height().0)?;
+
+    let address = match satpoint {
+      Some(satpoint) if satpoint.outpoint != unbound_outpoint() => address(self.chain.params(), &self.satpoint_script(&satpoint)?),
+      _ => Value::Null,
+    };
+
+    Ok(json!({
+      "address": address,
+      "block": sat.height().0,
+      "charms": Charm::charms(sat.charms()).iter().map(|c| c.to_string()).collect::<Vec<_>>(),
+      "cycle": sat.cycle(),
+      "decimal": sat.decimal().to_string(),
+      "degree": sat.degree().to_string(),
+      "epoch": sat.epoch().0,
+      "inscriptions": ids(&inscriptions),
+      "name": sat.name(),
+      "number": sat.n(),
+      "offset": sat.third(),
+      "percentile": sat.percentile(),
+      "period": sat.period(),
+      "rarity": sat.rarity().to_string(),
+      "satpoint": satpoint.map(|s| satpoint_str(&s)),
+      "timestamp": timestamp,
+    }))
+  }
+
+  /// /rare.txt seitenweise (Nutzer 2026-12-06): ord liefert alle seltenen Sats als Text ("sat<TAB>satpoint" je Zeile),
+  /// auf Mainnet ~3,2 Mio. Zeilen; hier je Aufruf hoechstens RARE_PAGE nach Sat, weiter mit `next` als `after`
+  fn rare(&self, after: Option<Sat>) -> Res {
+    let (rows, more) = self.sink.rare_sat_satpoints_after(after, RARE_PAGE).map_err(internal)?;
+    let next = if more { rows.last().map(|(sat, _)| sat.n()) } else { None };
+    Ok(json!({
+      "rare": rows.iter().map(|(sat, satpoint)| json!({"sat": sat.n(), "satpoint": satpoint_str(satpoint)})).collect::<Vec<_>>(),
+      "more": more,
+      "next": next,
+    }))
+  }
+
+  /// /r/sat/{sat}[/{page}] (api::SatInscriptions)
+  fn sat_inscriptions(&self, sat: u64, page: u64) -> Res {
+    if !self.sink.has_sat_index() {
+      return Err((NOT_FOUND, "this server has no sat index".to_string()));
+    }
+    let (inscriptions, more) =
+      self.sink.get_inscription_ids_by_sat_paginated(Sat(sat), PAGE_SIZE as u64, page).map_err(internal)?;
+    Ok(json!({"ids": ids(&inscriptions), "more": more, "page": page}))
+  }
+
+  /// /r/sat/{sat}/at/{index} (api::SatInscription)
+  fn sat_at(&self, sat: Sat, inscription_index: isize) -> Res {
+    if !self.sink.has_sat_index() {
+      return Err((NOT_FOUND, "this server has no sat index".to_string()));
+    }
+    let id = self.sink.get_inscription_id_by_sat_indexed(sat, inscription_index).map_err(internal)?;
+    Ok(json!({"id": id.map(|id| id.to_string())}))
+  }
+}
+
+/// DeserializeFromStr<Sat>: Zahl, Name, Grad, Dezimal oder Perzentil
+fn parse_sat(v: &Value) -> Result<Sat, RpcErr> {
+  let s = query_str(v)?;
+  s.parse::<Sat>().map_err(|e| param(format!("invalid sat {s}: {e}")))
+}
+
+fn get_u64(v: &Value, name: &str) -> Result<u64, RpcErr> {
+  match v {
+    Value::Number(n) => n.as_u64(),
+    Value::String(s) => s.parse().ok(),
+    _ => None,
+  }
+  .ok_or_else(|| param(format!("{name}: expected an unsigned integer")))
+}
+
+fn get_isize(v: &Value, name: &str) -> Result<isize, RpcErr> {
+  match v {
+    Value::Number(n) => n.as_i64().and_then(|n| isize::try_from(n).ok()),
+    Value::String(s) => s.parse().ok(),
+    _ => None,
+  }
+  .ok_or_else(|| param(format!("{name}: expected an integer")))
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -973,7 +1150,7 @@ mod tests {
     let id = format!("{}i0", "ab".repeat(32));
     assert!(matches!(parse_inscription_query(&id), Ok(InscriptionQuery::Id(_))));
     assert!(matches!(parse_inscription_query("-7"), Ok(InscriptionQuery::Number(-7))));
-    assert!(matches!(parse_inscription_query("nvtdijuwxlp"), Ok(InscriptionQuery::Sat)));
+    assert!(matches!(parse_inscription_query("nvtdijuwxlp"), Ok(InscriptionQuery::Sat(_))));
     assert!(parse_inscription_query("Foo").is_err());
     assert!(parse_inscription_query("").is_err());
   }

@@ -1,7 +1,8 @@
 //! Port von ord 0.29.1 src/index/updater/inscription_updater.rs (ganz) und dem Inscriptions-Teil von
 //! src/index/updater.rs (index_utxo_entries, commit), Zeile fuer Zeile. Unterschiede nur in der Ablage:
 //! - die Betraege der Eingaenge kommen aus dem chaind-Index (`spent`), nicht aus ord's UTXO-Tabelle oder per RPC;
-//! - gespeichert werden nur die Inscriptions-Listen der Ausgaenge (`U`), ein fehlender Eintrag = leere Liste;
+//! - gespeichert werden die Inscriptions-Listen der Ausgaenge (`U`) und, mit Sat-Index (Schritt 7), getrennt deren
+//!   Sat-Ranges (`R`); ein fehlender Eintrag = leere Liste (Ausgaenge ohne Sats stehen nicht drin, Nutzer S1);
 //! - statt ord's utxo_cache wird sofort in die Tabelle geschrieben (gleiche Schreib-Transaktion, gleiches Ergebnis);
 //!   nur die zwei besonderen Ausgaenge (null, unbound) sammelt der Block wie ord und haengt sie am Ende an;
 //! - SEQUENCE_NUMBER_TO_SATPOINT schreibt ord beim Commit fuer jeden Ausgang im Cache: hier beim Schreiben des
@@ -10,7 +11,7 @@
 //! Ein `.unwrap()` von ord (Index haelt an) ist hier ein Fehler (der chaind-Index haelt an).
 
 use super::entry::{
-  is_special_outpoint, key, sat_range_load, unbound_outpoint, InscriptionEntry, OutPoint, SatPoint, Statistic,
+  is_special_outpoint, key, sat_range_load, sat_range_store, unbound_outpoint, InscriptionEntry, OutPoint, SatPoint, Statistic,
 };
 use super::store::{Batch, Store};
 use crate::inscriptions::inscription_id::Txid;
@@ -65,6 +66,8 @@ enum Origin {
 
 /// ParsedUtxoEntry eines Eingangs: Betrag (aus `spent`) und die Inscriptions-Liste
 pub struct InputEntry {
+  /// die Sat-Ranges des Eingangs (nur mit Sat-Index)
+  pub sat_ranges: Vec<u8>,
   pub value: u64,
   pub inscriptions: Vec<u8>,
 }
@@ -444,7 +447,10 @@ impl InscriptionUpdater<'_, '_, '_> {
           Charm::Vindicated.set(&mut charms);
         }
 
-        // SAT_TO_SEQUENCE_NUMBER kommt mit dem Sat-Index (ord schreibt es nur mit --index-sats, sonst ist sat None)
+        // SAT_TO_SEQUENCE_NUMBER (sat ist nur mit Sat-Index gesetzt)
+        if let Some(Sat(n)) = sat {
+          self.b.put(&key::sat_sequence(n, sequence_number), &[])?;
+        }
 
         let mut parent_sequence_numbers = Vec::new();
 
@@ -564,12 +570,15 @@ fn write_output(b: &mut Batch, outpoint: OutPoint, inscriptions: &[u8]) -> R<()>
   Ok(())
 }
 
-/// Ein Block: der Inscriptions-Teil (ab first_inscription) und, wenn eingeschaltet, der Runen-Teil (ab
-/// first_rune_height), in EINEM Batch (ein Rueckweg je Block). `spent[i]` = die Muenzen der Eingaenge von Tx i.
+/// Ein Block: index_utxo_entries (Sat-Fluss ab Genesis, wenn der Sat-Index an ist; Inscriptions ab first_inscription)
+/// und, wenn eingeschaltet, der Runen-Teil (ab first_rune_height), in EINEM Batch (ein Rueckweg je Block).
+/// `spent[i]` = die Muenzen der Eingaenge von Tx i.
+#[allow(clippy::too_many_arguments)]
 pub fn index_block(
   store: &Store,
   w: &mut heed::RwTxn,
   heights: Heights,
+  sats: bool,
   runes: Option<Network>,
   block: &Block,
   height: u32,
@@ -577,8 +586,9 @@ pub fn index_block(
 ) -> R<()> {
   let mut b = store.batch(w, height);
 
-  if height >= heights.first_inscription {
-    index_inscriptions(store, &mut b, heights, block, height, spent)?;
+  // ord: index_utxo_entries laeuft, wenn Inscriptions, Adressen oder Sats indiziert werden; mit Sats ab Genesis
+  if sats || height >= heights.first_inscription {
+    index_utxo_entries(store, &mut b, heights, sats, block, height, spent)?;
   }
 
   if let Some(network) = runes {
@@ -589,6 +599,35 @@ pub fn index_block(
 
   Ok(())
 }
+
+/// Der echte Litecoin-Genesis-Block (mainnet; testnet und regtest haben dieselbe Coinbase), wie ord ihn aus
+/// chain.genesis_block() nimmt
+const GENESIS_BLOCK: &str = include_str!("genesis.hex");
+
+/// Der Litecoin-Genesis-Block (ord: Chain::genesis_block), Kopf von mainnet
+pub fn genesis_block() -> Block {
+  let raw = hex_decode(GENESIS_BLOCK.trim()).expect("genesis.hex");
+  let header = arcade_chain::Header::parse(raw[..80].try_into().unwrap());
+  // ein Tx-Zaehler-Byte (1), dann die Coinbase
+  let coinbase = Tx::parse(&raw[81..]).expect("Genesis-Coinbase");
+  Block { id: arcade_chain::Hash256::ZERO, header, auxpow: None, txs: vec![coinbase], sig: None, extra: Vec::new() }
+}
+
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+  (0..s.len())
+    .step_by(2)
+    .map(|i| s.get(i..i + 2).and_then(|x| u8::from_str_radix(x, 16).ok()))
+    .collect()
+}
+
+/// ord liest Block 0 mit; chaind traegt ab Block 1 ein. Mit Sat-Index traegt der Sink Block 0 beim Anlegen selbst ein
+/// (Coinbase [0, 50 LTC) an den Genesis-Coinbase-Ausgang; die Inscriptions-Seite ab Hoehe 0 auf Regtest).
+pub fn index_genesis(store: &Store, w: &mut heed::RwTxn, heights: Heights) -> R<()> {
+  index_block(store, w, heights, true, None, &genesis_block(), 0, &[Vec::new()])?;
+  // so tief wird nie zurueckgenommen
+  store.forget_block(w, 0)
+}
+
 
 /// updater.rs: der Runen-Teil eines Blocks (RuneUpdater ueber alle Transaktionen, dann update)
 fn index_runes(b: &mut Batch, network: Network, block: &Block, height: u32, spent: &[Vec<Coin>]) -> R<()> {
@@ -611,9 +650,28 @@ fn index_runes(b: &mut Batch, network: Network, block: &Block, height: u32, spen
   rune_updater.update()
 }
 
-/// index_utxo_entries (Inscriptions-Teil, ohne Sat- und Adress-Index) + commit fuer einen Block
-fn index_inscriptions(store: &Store, b: &mut Batch, heights: Heights, block: &Block, height: u32, spent: &[Vec<Coin>]) -> R<()> {
-  let lost_sats = get_u64(b, &key::statistic(Statistic::LostSats))?.unwrap_or(0);
+/// Die Sat-Ranges eines Ausgangs schreiben (Sat-Index; Ausgaenge ohne Sats nicht, Nutzer S1)
+fn write_sat_ranges(b: &mut Batch, outpoint: OutPoint, sat_ranges: &[u8]) -> R<()> {
+  if sat_ranges.is_empty() {
+    return Ok(());
+  }
+  b.put(&key::sat_ranges(&outpoint), sat_ranges)
+}
+
+/// index_utxo_entries (Inscriptions- und Sat-Teil, ohne Adress-Index) + commit fuer einen Block
+#[allow(clippy::too_many_arguments)]
+fn index_utxo_entries(
+  store: &Store,
+  b: &mut Batch,
+  heights: Heights,
+  sats: bool,
+  block: &Block,
+  height: u32,
+  spent: &[Vec<Coin>],
+) -> R<()> {
+  let index_inscriptions = height >= heights.first_inscription;
+
+  let mut lost_sats = get_u64(b, &key::statistic(Statistic::LostSats))?.unwrap_or(0);
   let cursed_inscription_count = get_u64(b, &key::statistic(Statistic::CursedInscriptions))?.unwrap_or(0);
   let blessed_inscription_count = get_u64(b, &key::statistic(Statistic::BlessedInscriptions))?.unwrap_or(0);
   let unbound_inscriptions = get_u64(b, &key::statistic(Statistic::UnboundInscriptions))?.unwrap_or(0);
@@ -641,6 +699,20 @@ fn index_inscriptions(store: &Store, b: &mut Batch, heights: Heights, block: &Bl
     special: BTreeMap::new(),
   };
 
+  // Updater::sat_ranges_since_flush (Statistik SatRanges)
+  let mut sat_ranges_since_flush = 0u64;
+  let mut coinbase_inputs = Vec::new();
+  let mut lost_sat_ranges = Vec::new();
+
+  if sats {
+    let h = Height(height);
+    if h.subsidy() > 0 {
+      let start = h.starting_sat();
+      coinbase_inputs.extend(sat_range_store((start.n(), (start + h.subsidy()).n())));
+      sat_ranges_since_flush += 1;
+    }
+  }
+
   for (tx_offset, tx) in block.txs.iter().enumerate().skip(1).chain(block.txs.iter().enumerate().take(1)) {
     let txid = tx.txid.0;
 
@@ -654,49 +726,127 @@ fn index_inscriptions(store: &Store, b: &mut Batch, heights: Heights, block: &Bl
       let mut entries = Vec::with_capacity(tx.inputs.len());
       for (input, coin) in tx.inputs.iter().zip(values) {
         let value = coin.value;
-        let k = key::utxo(&OutPoint { txid: input.prevout.txid.0, vout: input.prevout.vout });
-        let inscriptions = inscription_updater.b.get(&k)?.unwrap_or_default();
-        if !inscriptions.is_empty() {
-          inscription_updater.b.delete(&k)?;
-        }
-        entries.push(InputEntry { value, inscriptions });
+        let outpoint = OutPoint { txid: input.prevout.txid.0, vout: input.prevout.vout };
+        // vor der ersten Inscription-Hoehe gibt es keine Inscriptions-Listen (spart die Abfrage)
+        let inscriptions = if index_inscriptions {
+          let k = key::utxo(&outpoint);
+          let inscriptions = inscription_updater.b.get(&k)?.unwrap_or_default();
+          if !inscriptions.is_empty() {
+            inscription_updater.b.delete(&k)?;
+          }
+          inscriptions
+        } else {
+          Vec::new()
+        };
+        let sat_ranges = if sats {
+          let k = key::sat_ranges(&outpoint);
+          match inscription_updater.b.get(&k)? {
+            Some(ranges) => {
+              inscription_updater.b.delete(&k)?;
+              ranges
+            }
+            None if value == 0 => Vec::new(),
+            None => {
+              return Err(format!(
+                "ord: Sat-Ranges fuer {}:{} fehlen (Tx {tx_offset}, Hoehe {height})",
+                crate::inscriptions::inscription_id::txid_hex(&outpoint.txid),
+                outpoint.vout
+              ))
+            }
+          }
+        } else {
+          Vec::new()
+        };
+        entries.push(InputEntry { value, inscriptions, sat_ranges });
       }
       entries
     };
 
     let mut output_utxo_entries = tx.outputs.iter().map(|_| Vec::new()).collect::<Vec<Vec<u8>>>();
+    let mut output_sat_ranges = tx.outputs.iter().map(|_| Vec::new()).collect::<Vec<Vec<u8>>>();
 
-    inscription_updater.index_inscriptions(
-      tx,
-      txid,
-      u32::try_from(tx_offset).unwrap(),
-      &input_utxo_entries,
-      &mut output_utxo_entries,
-      None,
-    )?;
+    let input_sat_ranges: Option<Vec<&[u8]>>;
+    if sats {
+      let leftover_sat_ranges;
 
-    // Nutzer 2026-12-06 (Schritt 3, A): der Ort JEDER Tx, die einen Ausgang mit Inscriptions schafft, auch nach dem
-    // Ausgeben (ord_output, inscription_info: ord holt diese Txs per txindex); nur fuer Inscriptions, kein voller txindex
-    if output_utxo_entries.iter().any(|e| !e.is_empty()) {
-      let mut at = height.to_be_bytes().to_vec();
-      at.extend(u32::try_from(tx_offset).unwrap().to_be_bytes());
-      inscription_updater.b.put(&key::tx(&txid), &at)?;
+      if tx_offset == 0 {
+        input_sat_ranges = Some(vec![coinbase_inputs.as_slice()]);
+        leftover_sat_ranges = &mut lost_sat_ranges;
+      } else {
+        input_sat_ranges = Some(input_utxo_entries.iter().map(|entry| entry.sat_ranges.as_slice()).collect());
+        leftover_sat_ranges = &mut coinbase_inputs;
+      }
+
+      let mut leftover = Vec::new();
+      index_transaction_sats(
+        inscription_updater.b,
+        tx,
+        txid,
+        &mut output_sat_ranges,
+        input_sat_ranges.as_ref().unwrap(),
+        &mut leftover,
+        &mut sat_ranges_since_flush,
+      )?;
+      // die Coinbase-Eingaenge selbst sind ausgeliehen: der Rest wird danach angehaengt
+      leftover_sat_ranges.extend(leftover);
+    } else {
+      input_sat_ranges = None;
     }
 
-    for (vout, output_utxo_entry) in output_utxo_entries.into_iter().enumerate() {
+    if index_inscriptions {
+      inscription_updater.index_inscriptions(
+        tx,
+        txid,
+        u32::try_from(tx_offset).unwrap(),
+        &input_utxo_entries,
+        &mut output_utxo_entries,
+        input_sat_ranges.as_ref(),
+      )?;
+
+      // Nutzer 2026-12-06 (Schritt 3, A): der Ort JEDER Tx, die einen Ausgang mit Inscriptions schafft, auch nach dem
+      // Ausgeben (ord_output, inscription_info: ord holt diese Txs per txindex); nur fuer Inscriptions, kein voller txindex
+      if output_utxo_entries.iter().any(|e| !e.is_empty()) {
+        let mut at = height.to_be_bytes().to_vec();
+        at.extend(u32::try_from(tx_offset).unwrap().to_be_bytes());
+        inscription_updater.b.put(&key::tx(&txid), &at)?;
+      }
+    }
+
+    for (vout, (output_utxo_entry, sat_ranges)) in output_utxo_entries.into_iter().zip(output_sat_ranges).enumerate() {
       let vout = u32::try_from(vout).unwrap();
       write_output(inscription_updater.b, OutPoint { txid, vout }, &output_utxo_entry)?;
+      write_sat_ranges(inscription_updater.b, OutPoint { txid, vout }, &sat_ranges)?;
     }
   }
 
   let special = std::mem::take(&mut inscription_updater.special);
-  let lost = inscription_updater.lost_sats;
+  let inscription_lost_sats = inscription_updater.lost_sats;
   let cursed = inscription_updater.cursed_inscription_count;
   let blessed = inscription_updater.blessed_inscription_count;
   let unbound = inscription_updater.unbound_inscriptions;
   let next = inscription_updater.next_sequence_number;
 
-  b.put(&key::height_last(height), &next.to_be_bytes())?;
+  if index_inscriptions {
+    b.put(&key::height_last(height), &next.to_be_bytes())?;
+  }
+
+  if !lost_sat_ranges.is_empty() {
+    // der Lost-Ausgang (OutPoint null) wird mehrfach beschrieben: die neuen Ranges an die bestehenden anhaengen
+    // (commit: UtxoEntryBuf::merged)
+    for chunk in lost_sat_ranges.chunks_exact(11) {
+      let (start, end) = sat_range_load(chunk.try_into().unwrap());
+      if !Sat(start).common() {
+        b.put(&key::sat_satpoint(start), &SatPoint { outpoint: OutPoint::null(), offset: lost_sats }.store())?;
+      }
+
+      lost_sats += end - start;
+    }
+
+    let k = key::sat_ranges(&OutPoint::null());
+    let mut merged = b.get(&k)?.unwrap_or_default();
+    merged.extend(&lost_sat_ranges);
+    b.put(&k, &merged)?;
+  }
 
   // commit(): die besonderen Ausgaenge mit dem bestehenden Eintrag zusammenlegen (UtxoEntryBuf::merged)
   for (outpoint, entry) in special {
@@ -705,10 +855,77 @@ fn index_inscriptions(store: &Store, b: &mut Batch, heights: Heights, block: &Bl
     write_output(b, outpoint, &merged)?;
   }
 
+  let lost = if sats { lost_sats } else { inscription_lost_sats };
   b.put(&key::statistic(Statistic::LostSats), &lost.to_be_bytes())?;
   b.put(&key::statistic(Statistic::CursedInscriptions), &cursed.to_be_bytes())?;
   b.put(&key::statistic(Statistic::BlessedInscriptions), &blessed.to_be_bytes())?;
   b.put(&key::statistic(Statistic::UnboundInscriptions), &unbound.to_be_bytes())?;
+
+  if sat_ranges_since_flush > 0 {
+    // commit(): Index::increment_statistic(SatRanges)
+    let k = key::statistic(Statistic::SatRanges);
+    let n = get_u64(b, &k)?.unwrap_or(0) + sat_ranges_since_flush;
+    b.put(&k, &n.to_be_bytes())?;
+  }
+
+  Ok(())
+}
+
+/// Updater::index_transaction_sats: die Ranges der Eingaenge der Reihe nach auf die Ausgaenge verteilen, der Rest
+/// (Gebuehr) nach `leftover_sat_ranges`
+fn index_transaction_sats(
+  b: &mut Batch,
+  tx: &Tx,
+  txid: Txid,
+  output_sat_ranges: &mut [Vec<u8>],
+  input_sat_ranges: &[&[u8]],
+  leftover_sat_ranges: &mut Vec<u8>,
+  sat_ranges_since_flush: &mut u64,
+) -> R<()> {
+  let mut pending_input_sat_range = None;
+  let mut input_sat_ranges_iter = input_sat_ranges.iter().flat_map(|slice| slice.chunks_exact(11));
+
+  for (vout, output) in tx.outputs.iter().enumerate() {
+    let outpoint = OutPoint { vout: vout.try_into().unwrap(), txid };
+
+    let mut remaining = output.value;
+    while remaining > 0 {
+      let range = match pending_input_sat_range.take() {
+        Some(range) => range,
+        None => sat_range_load(
+          input_sat_ranges_iter
+            .next()
+            .ok_or("ord: insufficient inputs for transaction outputs")?
+            .try_into()
+            .unwrap(),
+        ),
+      };
+
+      if !Sat(range.0).common() {
+        b.put(&key::sat_satpoint(range.0), &SatPoint { outpoint, offset: output.value - remaining }.store())?;
+      }
+
+      let count = range.1 - range.0;
+
+      let assigned = if count > remaining {
+        *sat_ranges_since_flush += 1;
+        let middle = range.0 + remaining;
+        pending_input_sat_range = Some((middle, range.1));
+        (range.0, middle)
+      } else {
+        range
+      };
+
+      output_sat_ranges[vout].extend_from_slice(&sat_range_store(assigned));
+
+      remaining -= assigned.1 - assigned.0;
+    }
+  }
+
+  if let Some(range) = pending_input_sat_range {
+    leftover_sat_ranges.extend(&sat_range_store(range));
+  }
+  leftover_sat_ranges.extend(input_sat_ranges_iter.flatten());
 
   Ok(())
 }

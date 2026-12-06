@@ -28,6 +28,8 @@ pub struct OrdSink {
   heights: Heights,
   /// Runen-Index (ord --index-runes) mit den Regeln dieses Netzes
   runes: Option<Network>,
+  /// Sat-Index (ord --index-sats, Schritt 7): Sat-Ranges je Ausgang ab Genesis; nur beim Anlegen waehlbar
+  sats: bool,
   db: OnceLock<(Env, Store)>,
   /// ord-metaprotocols (LTC-20, .ltc, .litemap; Schritt 6): eigene Engine, Tabellen `meta`/`meta_undo`
   meta: Option<Meta>,
@@ -36,16 +38,26 @@ pub struct OrdSink {
 impl OrdSink {
   /// Nur Inscriptions (ord ohne --index-runes)
   pub fn new(heights: Heights) -> OrdSink {
-    OrdSink { heights, runes: None, db: OnceLock::new(), meta: None }
+    OrdSink { heights, runes: None, sats: false, db: OnceLock::new(), meta: None }
   }
 
   /// Inscriptions und Runen (ord --index-runes)
   pub fn with_runes(heights: Heights, network: Network) -> OrdSink {
-    OrdSink { heights, runes: Some(network), db: OnceLock::new(), meta: None }
+    OrdSink { heights, runes: Some(network), sats: false, db: OnceLock::new(), meta: None }
   }
 
   pub fn has_rune_index(&self) -> bool {
     self.runes.is_some()
+  }
+
+  /// Dazu der Sat-Index (ord --index-sats)
+  pub fn with_sats(mut self) -> OrdSink {
+    self.sats = true;
+    self
+  }
+
+  pub fn has_sat_index(&self) -> bool {
+    self.sats
   }
 
   pub fn db(&self) -> Result<&(Env, Store), String> {
@@ -148,6 +160,24 @@ impl BlockSink for OrdSink {
 
   fn open(&self, env: &Env, w: &mut RwTxn) -> Result<(), String> {
     let s = Store::open(env, w)?;
+    // ord: index_sats wird beim Anlegen festgelegt (Statistik IndexSats) und laesst sich spaeter nicht aendern
+    let fresh = s.len(w)? == 0;
+    let index_sats_key = entry::key::statistic(entry::Statistic::IndexSats);
+    if fresh {
+      s.put_raw(w, &index_sats_key, &u64::from(self.sats).to_be_bytes())?;
+    } else {
+      let stored = s.get(w, &index_sats_key)?.map(|v| v.as_slice() == 1u64.to_be_bytes()).unwrap_or(false);
+      if stored != self.sats {
+        return Err(format!(
+          "ord: der Index wurde {} Sat-Index angelegt; Umschalten braucht einen Neuaufbau",
+          if stored { "mit" } else { "ohne" }
+        ));
+      }
+    }
+    if fresh && self.sats {
+      // ord liest Block 0 mit, chaind beginnt bei Block 1
+      updater::index_genesis(&s, w, self.heights)?;
+    }
     // ord index.rs: beim Anlegen des Index mit --index-runes auf Mainnet die Genesis-Rune (Hoehe 0, kein Rueckweg noetig:
     // so tief wird nie zurueckgenommen)
     if self.runes == Some(Network::Bitcoin) && s.get(w, &entry::key::statistic(entry::Statistic::Runes))?.is_none() {
@@ -165,7 +195,7 @@ impl BlockSink for OrdSink {
 
   fn connect(&self, w: &mut RwTxn, block: &Block, height: u32, spent: &[Vec<Coin>]) -> Result<(), String> {
     let (_, store) = self.db()?;
-    updater::index_block(store, w, self.heights, self.runes, block, height, spent)?;
+    updater::index_block(store, w, self.heights, self.sats, self.runes, block, height, spent)?;
     if height > UNDO_KEEP {
       store.forget_block(w, height - UNDO_KEEP)?;
     }

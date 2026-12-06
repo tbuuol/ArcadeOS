@@ -2,7 +2,8 @@
 //! get_inscription_by_id, get_inscriptions_for_output, get_inscriptions_paginated, get_parents_by_inscription_id,
 //! statistic). Grundlage fuer die JSON-Methoden (Schritt 3) und fuer die portierten Tests.
 
-use super::entry::{key, InscriptionEntry, OutPoint, SatPoint, Statistic};
+use super::entry::{is_special_outpoint, key, sat_range_load, InscriptionEntry, OutPoint, SatPoint, Statistic};
+use crate::Sat;
 use super::updater::parse_inscriptions;
 use super::rune_entry::{rune_id_load, RuneEntry};
 use super::rune_updater::decode_rune_balance;
@@ -231,6 +232,136 @@ impl OrdSink {
         .map(|v| SatPoint::load(&v).ok_or_else(|| "ord: SatPoint unlesbar".to_string()))
         .transpose()
     })
+  }
+
+  // ---------------------------------------------------------------- Sat-Index (Schritt 7, ord index.rs)
+
+  /// Index::list: die Sat-Ranges eines Ausgangs; None ohne Sat-Index oder wenn der Ausgang nicht in ord's UTXO-Tabelle
+  /// stuende. Ausgaenge ohne Sats speichert dieser Index nicht (Nutzer S1): `unspent` sagt, ob der Ausgang
+  /// unverbraucht im Index steht (dann [] wie bei ord); die besonderen Ausgaenge (null, unbound) hat ord, sobald etwas
+  /// dorthin ging (Sats oder Inscriptions).
+  pub fn list(&self, outpoint: OutPoint, unspent: bool) -> R<Option<Vec<(u64, u64)>>> {
+    if !self.has_sat_index() {
+      return Ok(None);
+    }
+    self.read(|r, s| {
+      if let Some(ranges) = s.get(r, &key::sat_ranges(&outpoint))? {
+        return Ok(Some(ranges.chunks_exact(11).map(|c| sat_range_load(c.try_into().unwrap())).collect()));
+      }
+      let present = if is_special_outpoint(outpoint) { s.get(r, &key::utxo(&outpoint))?.is_some() } else { unspent };
+      Ok(present.then(Vec::new))
+    })
+  }
+
+  /// Index::rare_sat_satpoint
+  pub fn rare_sat_satpoint(&self, sat: Sat) -> R<Option<SatPoint>> {
+    self.read(|r, s| {
+      s.get(r, &key::sat_satpoint(sat.n()))?
+        .map(|v| SatPoint::load(&v).ok_or_else(|| "ord: SatPoint unlesbar".to_string()))
+        .transpose()
+    })
+  }
+
+  /// Index::rare_sat_satpoints (alle, nach Sat)
+  pub fn rare_sat_satpoints(&self) -> R<Vec<(Sat, SatPoint)>> {
+    self.read(|r, s| {
+      s.prefix(r, b"a")?
+        .into_iter()
+        .map(|(k, v)| {
+          let sat = u64::from_be_bytes(k.get(1..9).and_then(|x| x.try_into().ok()).ok_or("ord: Sat-Schluessel unlesbar")?);
+          Ok((Sat(sat), SatPoint::load(&v).ok_or("ord: SatPoint unlesbar")?))
+        })
+        .collect()
+    })
+  }
+
+  /// Index::rare_sat_satpoints seitenweise (ord_rare, Nutzer 2026-12-06 "Mit Seiten bauen"): ab dem Sat nach `after`,
+  /// hoechstens `limit`; true = es folgen weitere
+  pub fn rare_sat_satpoints_after(&self, after: Option<Sat>, limit: usize) -> R<(Vec<(Sat, SatPoint)>, bool)> {
+    self.read(|r, s| {
+      let lower = match after {
+        Some(sat) => match sat.n().checked_add(1) {
+          Some(n) => key::sat_satpoint(n),
+          None => return Ok((Vec::new(), false)),
+        },
+        None => b"a".to_vec(),
+      };
+      let mut rows = Vec::new();
+      let mut more = false;
+      let mut failed = None;
+      s.visit(r, &lower, std::ops::Bound::Excluded(b"b"), false, &mut |k, v| {
+        if rows.len() == limit {
+          more = true;
+          return Ok(false);
+        }
+        let sat = k.get(1..9).and_then(|x| x.try_into().ok()).map(u64::from_be_bytes);
+        match (sat, SatPoint::load(v)) {
+          (Some(sat), Some(satpoint)) => rows.push((Sat(sat), satpoint)),
+          _ => {
+            failed = Some("ord: seltener Sat unlesbar".to_string());
+            return Ok(false);
+          }
+        }
+        Ok(true)
+      })?;
+      if let Some(e) = failed {
+        return Err(e);
+      }
+      Ok((rows, more))
+    })
+  }
+
+  /// SAT_TO_SEQUENCE_NUMBER.get(sat): die Sequenzen auf einem Sat, aufsteigend
+  fn sat_sequence_numbers(r: &RoTxn, s: &super::store::Store, sat: Sat) -> R<Vec<u32>> {
+    s.prefix(r, &key::sat_sequence(sat.n(), 0)[..9])?.into_iter().map(|(k, _)| be_u32(&k[9..13])).collect()
+  }
+
+  /// Index::get_inscription_ids_by_sat
+  pub fn get_inscription_ids_by_sat(&self, sat: Sat) -> R<Vec<InscriptionId>> {
+    self.read(|r, s| {
+      Self::sat_sequence_numbers(r, s, sat)?
+        .into_iter()
+        .map(|n| Ok(Self::entry_by_sequence_number(r, s, n)?.id))
+        .collect()
+    })
+  }
+
+  /// Index::get_inscription_ids_by_sat_paginated
+  pub fn get_inscription_ids_by_sat_paginated(&self, sat: Sat, page_size: u64, page_index: u64) -> R<(Vec<InscriptionId>, bool)> {
+    self.read(|r, s| {
+      let mut ids = Self::sat_sequence_numbers(r, s, sat)?
+        .into_iter()
+        .skip(usize::try_from(page_index.saturating_mul(page_size)).unwrap_or(usize::MAX))
+        .take(usize::try_from(page_size.saturating_add(1)).unwrap_or(usize::MAX))
+        .map(|n| Ok(Self::entry_by_sequence_number(r, s, n)?.id))
+        .collect::<R<Vec<InscriptionId>>>()?;
+
+      let more = ids.len() as u64 > page_size;
+
+      if more {
+        ids.pop();
+      }
+
+      Ok((ids, more))
+    })
+  }
+
+  /// Index::get_inscription_id_by_sat_indexed (negativer Index: von hinten)
+  pub fn get_inscription_id_by_sat_indexed(&self, sat: Sat, inscription_index: isize) -> R<Option<InscriptionId>> {
+    self.read(|r, s| {
+      let numbers = Self::sat_sequence_numbers(r, s, sat)?;
+      let n = if inscription_index < 0 {
+        numbers.iter().nth_back((inscription_index + 1).unsigned_abs())
+      } else {
+        numbers.get(inscription_index.unsigned_abs())
+      };
+      n.map(|n| Ok(Self::entry_by_sequence_number(r, s, *n)?.id)).transpose()
+    })
+  }
+
+  /// inscription_info mit query::Inscription::Sat: die erste Sequenz auf dem Sat
+  pub fn first_sequence_number_on_sat(&self, sat: Sat) -> R<Option<u32>> {
+    self.read(|r, s| Ok(Self::sat_sequence_numbers(r, s, sat)?.into_iter().next()))
   }
 
   // ---------------------------------------------------------------- Runen (ord index.rs)
