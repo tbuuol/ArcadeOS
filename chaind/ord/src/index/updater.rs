@@ -17,7 +17,10 @@ use crate::inscriptions::inscription_id::Txid;
 use crate::inscriptions::{InscriptionId, ParsedEnvelope};
 use crate::{varint, Charm, Height, Sat};
 use arcade_chain::{Block, Tx};
-use std::collections::{BTreeMap, HashSet};
+use super::rune_updater::RuneUpdater;
+use crate::runes::{Network, Rune, Transaction};
+use chaind_core::mempool::Coin;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 type R<T> = Result<T, String>;
 
@@ -561,21 +564,59 @@ fn write_output(b: &mut Batch, outpoint: OutPoint, inscriptions: &[u8]) -> R<()>
   Ok(())
 }
 
-/// index_utxo_entries (Inscriptions-Teil, ohne Sat- und Adress-Index) + commit fuer einen Block.
-/// `spent[i]` = Betraege der Eingaenge von Tx i (chaind BlockSink).
-pub fn index_block(store: &Store, w: &mut heed::RwTxn, heights: Heights, block: &Block, height: u32, spent: &[Vec<u64>]) -> R<()> {
+/// Ein Block: der Inscriptions-Teil (ab first_inscription) und, wenn eingeschaltet, der Runen-Teil (ab
+/// first_rune_height), in EINEM Batch (ein Rueckweg je Block). `spent[i]` = die Muenzen der Eingaenge von Tx i.
+pub fn index_block(
+  store: &Store,
+  w: &mut heed::RwTxn,
+  heights: Heights,
+  runes: Option<Network>,
+  block: &Block,
+  height: u32,
+  spent: &[Vec<Coin>],
+) -> R<()> {
   let mut b = store.batch(w, height);
 
-  let index_inscriptions = height >= heights.first_inscription;
-
-  if !index_inscriptions {
-    return Ok(());
+  if height >= heights.first_inscription {
+    index_inscriptions(store, &mut b, heights, block, height, spent)?;
   }
 
-  let lost_sats = get_u64(&b, &key::statistic(Statistic::LostSats))?.unwrap_or(0);
-  let cursed_inscription_count = get_u64(&b, &key::statistic(Statistic::CursedInscriptions))?.unwrap_or(0);
-  let blessed_inscription_count = get_u64(&b, &key::statistic(Statistic::BlessedInscriptions))?.unwrap_or(0);
-  let unbound_inscriptions = get_u64(&b, &key::statistic(Statistic::UnboundInscriptions))?.unwrap_or(0);
+  if let Some(network) = runes {
+    if height >= Rune::first_rune_height(network) {
+      index_runes(&mut b, network, block, height, spent)?;
+    }
+  }
+
+  Ok(())
+}
+
+/// updater.rs: der Runen-Teil eines Blocks (RuneUpdater ueber alle Transaktionen, dann update)
+fn index_runes(b: &mut Batch, network: Network, block: &Block, height: u32, spent: &[Vec<Coin>]) -> R<()> {
+  let runes = get_u64(b, &key::statistic(Statistic::Runes))?.unwrap_or(0);
+
+  let mut rune_updater = RuneUpdater {
+    b,
+    block_time: block.header.time,
+    burned: HashMap::new(),
+    height,
+    minimum: Rune::minimum_at_height(network, Height(height)),
+    runes,
+  };
+
+  for (i, tx) in block.txs.iter().enumerate() {
+    let coins = spent.get(i).map(Vec::as_slice).unwrap_or_default();
+    rune_updater.index_runes(u32::try_from(i).unwrap(), &Transaction::from_tx(tx), tx.txid.0, coins)?;
+  }
+
+  rune_updater.update()
+}
+
+/// index_utxo_entries (Inscriptions-Teil, ohne Sat- und Adress-Index) + commit fuer einen Block
+fn index_inscriptions(store: &Store, b: &mut Batch, heights: Heights, block: &Block, height: u32, spent: &[Vec<Coin>]) -> R<()> {
+  let lost_sats = get_u64(b, &key::statistic(Statistic::LostSats))?.unwrap_or(0);
+  let cursed_inscription_count = get_u64(b, &key::statistic(Statistic::CursedInscriptions))?.unwrap_or(0);
+  let blessed_inscription_count = get_u64(b, &key::statistic(Statistic::BlessedInscriptions))?.unwrap_or(0);
+  let unbound_inscriptions = get_u64(b, &key::statistic(Statistic::UnboundInscriptions))?.unwrap_or(0);
 
   let next_sequence_number = match store.prefix_rev(b.w, b"S", 1)?.into_iter().next() {
     Some((k, _)) => u32::from_be_bytes(k[1..5].try_into().map_err(|_| "ord: S-Schluessel unlesbar")?) + 1,
@@ -585,7 +626,7 @@ pub fn index_block(store: &Store, w: &mut heed::RwTxn, heights: Heights, block: 
   let home_inscription_count = store.count(b.w, b"M")?;
 
   let mut inscription_updater = InscriptionUpdater {
-    b: &mut b,
+    b: &mut *b,
     blessed_inscription_count,
     cursed_inscription_count,
     flotsam: Vec::new(),
@@ -611,7 +652,8 @@ pub fn index_block(store: &Store, w: &mut heed::RwTxn, heights: Heights, block: 
         return Err(format!("ord: Tx {tx_offset}: {} Eingaenge, {} Muenzen", tx.inputs.len(), values.len()));
       }
       let mut entries = Vec::with_capacity(tx.inputs.len());
-      for (input, &value) in tx.inputs.iter().zip(values) {
+      for (input, coin) in tx.inputs.iter().zip(values) {
+        let value = coin.value;
         let k = key::utxo(&OutPoint { txid: input.prevout.txid.0, vout: input.prevout.vout });
         let inscriptions = inscription_updater.b.get(&k)?.unwrap_or_default();
         if !inscriptions.is_empty() {
@@ -660,7 +702,7 @@ pub fn index_block(store: &Store, w: &mut heed::RwTxn, heights: Heights, block: 
   for (outpoint, entry) in special {
     let mut merged = b.get(&key::utxo(&outpoint))?.unwrap_or_default();
     merged.extend(entry);
-    write_output(&mut b, outpoint, &merged)?;
+    write_output(b, outpoint, &merged)?;
   }
 
   b.put(&key::statistic(Statistic::LostSats), &lost.to_be_bytes())?;

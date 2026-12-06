@@ -17,7 +17,10 @@ impl OrdChain for Context {
     self.i.indexed()
   }
   fn chain(&self) -> &'static str {
-    "regtest"
+    match self.chain {
+      Chain::Regtest => "regtest",
+      Chain::Mainnet => "mainnet",
+    }
   }
   fn block_hash(&self, height: u32) -> Option<Hash256> {
     self.store.id_at(height)
@@ -489,7 +492,7 @@ fn get_status() {
       "inscriptions": 1,
       "json_api": true,
       "lost_sats": 0,
-      "minimum_rune_for_next_block": null,
+      "minimum_rune_for_next_block": crate::runes::Rune::minimum_at_height(Network::Regtest, crate::Height(3)).to_string(),
       "rune_index": false,
       "runes": 0,
       "sat_index": false,
@@ -569,5 +572,185 @@ fn tx_location_is_undone_on_reorg() {
 fn not_an_ord_method() {
   let context = Context::builder().build();
   assert!(rpc::call(&context.ord, &context, "omni_getinfo", &[]).is_none());
-  assert_eq!(rpc::METHODS.len(), 9);
+  assert_eq!(rpc::METHODS.len(), 11);
+}
+
+// ------------------------------------------------------------------ Runen (Schritt 5c)
+
+use crate::runes::{Etching, Rune, SpacedRune};
+
+const RUNE: u128 = 99246114928149462;
+
+impl Context {
+  /// ord's Wallet-Etching (json_api.rs etch): Symbol '¢', Premine 1000, die Reveal-Tx traegt eine Inscription (die
+  /// Eltern-Inscription der Rune) und im selben Leaf-Skript die Rune-Verpflichtung
+  fn etch_with_parent(&self, rune: Rune) -> (Txid, RuneId) {
+    let block_count = self.block_count();
+    self.mine_blocks(1);
+    self.broadcast_tx(TransactionTemplate { inputs: &[(block_count, 0, 0, Witness::new())], p2tr: true, ..default() });
+    self.mine_blocks(Runestone::COMMIT_CONFIRMATIONS.into());
+
+    let runestone = Runestone {
+      etching: Some(Etching { rune: Some(rune), symbol: Some('¢'), premine: Some(1000), ..default() }),
+      ..default()
+    };
+    let builder = script::Builder::new().push_slice(rune.commitment().as_slice()).push_opcode(0x75); // OP_DROP
+    let mut witness = Witness::new();
+    witness.push(inscription("text/plain", "rune").append_reveal_script(builder));
+    witness.push([]);
+
+    let txid = self.broadcast_tx(TransactionTemplate {
+      inputs: &[(block_count + 1, 1, 0, witness)],
+      op_return: Some(runestone.encipher()),
+      outputs: 1,
+      ..default()
+    });
+    self.mine_blocks(1);
+    let block = u64::try_from(block_count + usize::from(Runestone::COMMIT_CONFIRMATIONS) + 1).unwrap();
+    (txid, RuneId { block, tx: 1 })
+  }
+}
+
+fn entry_json(id: RuneId, etching: &Txid, number: u64, rune: u128) -> Value {
+  json!({
+    "block": id.block,
+    "burned": 0,
+    "divisibility": 0,
+    "etching": txh(etching),
+    "mints": 0,
+    "number": number,
+    "premine": 1000,
+    "spaced_rune": SpacedRune { rune: Rune(rune), spacers: 0 }.to_string(),
+    "symbol": "¢",
+    "terms": null,
+    "timestamp": id.block,
+    "turbo": false,
+  })
+}
+
+/// json_api.rs get_runes: ord_rune nach Name, ord_runes (neueste zuerst); dazu Id- und Nummer-Abfrage und Fehler
+#[test]
+fn get_runes() {
+  let context = Context::builder().arg("--index-runes").build();
+  context.mine_blocks(3);
+
+  let (a, a_id) = context.etch_with_parent(Rune(RUNE));
+  let (b, b_id) = context.etch_with_parent(Rune(RUNE + 1));
+  let (c, c_id) = context.etch_with_parent(Rune(RUNE + 2));
+  context.mine_blocks(1);
+
+  let name = |r: u128| SpacedRune { rune: Rune(r), spacers: 0 }.to_string();
+
+  assert_eq!(
+    context.ok("ord_rune", json!([name(RUNE)])),
+    json!({
+      "entry": entry_json(a_id, &a, 0, RUNE),
+      "id": a_id.to_string(),
+      "mintable": false,
+      "parent": format!("{}i0", txh(&a)),
+    })
+  );
+
+  assert_eq!(
+    context.ok("ord_runes", json!([])),
+    json!({
+      "entries": [
+        [c_id.to_string(), entry_json(c_id, &c, 2, RUNE + 2)],
+        [b_id.to_string(), entry_json(b_id, &b, 1, RUNE + 1)],
+        [a_id.to_string(), entry_json(a_id, &a, 0, RUNE)],
+      ],
+      "more": false,
+      "next": null,
+      "prev": null,
+    })
+  );
+
+  // query::Rune: Id und Nummer
+  assert_eq!(context.ok("ord_rune", json!([b_id.to_string()]))["id"], json!(b_id.to_string()));
+  assert_eq!(context.ok("ord_rune", json!([1]))["id"], json!(b_id.to_string()));
+  assert_eq!(context.ok("ord_rune", json!(["2"]))["id"], json!(c_id.to_string()));
+
+  // unbekannte Rune: null (ord: 404 ohne Rumpf); unbekannte Id/Nummer: nicht gefunden; kaputte Abfrage: Parameter
+  assert_eq!(context.ok("ord_rune", json!([name(RUNE + 3)])), Value::Null);
+  assert_eq!(code(context.q("ord_rune", json!(["99:1"]))), -5);
+  assert_eq!(code(context.q("ord_rune", json!([3]))), -5);
+  assert_eq!(code(context.q("ord_rune", json!(["-1"]))), -8);
+  assert_eq!(code(context.q("ord_rune", json!(["abc"]))), -8);
+  assert_eq!(code(context.q("ord_rune", json!([]))), -1);
+  assert_eq!(code(context.q("ord_runes", json!(["x"]))), -8);
+  assert_eq!(context.ok("ord_runes", json!([1])), json!({"entries": [], "more": false, "next": null, "prev": 0}));
+
+  // die Runen in den anderen Antworten: Ausgang, Block, Inscription
+  assert_eq!(
+    context.ok("ord_output", json!([format!("{}:0", txh(&a))]))["runes"],
+    json!({ name(RUNE): {"amount": 1000, "divisibility": 0, "symbol": "¢"} })
+  );
+  assert_eq!(context.ok("ord_output", json!([format!("{}:1", txh(&a))]))["runes"], json!({}));
+  assert_eq!(context.ok("ord_block", json!([a_id.block]))["runes"], json!([name(RUNE)]));
+  assert_eq!(context.ok("ord_block", json!([a_id.block - 1]))["runes"], json!([]));
+  assert_eq!(context.ok("ord_inscription", json!([format!("{}i0", txh(&a))]))["rune"], json!(name(RUNE)));
+}
+
+/// Ohne Runen-Index: ord_rune nicht gefunden, ord_runes leer, runes in ord_output null
+#[test]
+fn runes_without_rune_index() {
+  let context = Context::builder().build();
+  context.mine_blocks(1);
+  assert_eq!(code(context.q("ord_rune", json!(["A"]))), -5);
+  assert_eq!(context.ok("ord_runes", json!([])), json!({"entries": [], "more": false, "next": null, "prev": null}));
+  let coinbase = context.tx(1, 0).txid.0;
+  assert_eq!(context.ok("ord_output", json!([format!("{}:0", txh(&coinbase))]))["runes"], Value::Null);
+  assert_eq!(context.ok("ord_status", json!([]))["rune_index"], json!(false));
+}
+
+/// json_api.rs get_status mit --index-runes: Hoehe 3, minimum_rune_for_next_block Rune(99239298574102199)
+#[test]
+fn get_status_with_runes() {
+  let context = Context::builder().arg("--index-runes").build();
+  context.mine_blocks(3);
+  let v = context.ok("ord_status", json!([]));
+  assert_eq!(v["height"], json!(3));
+  assert_eq!(v["minimum_rune_for_next_block"], json!(Rune(99239298574102199).to_string()));
+  assert_eq!(v["rune_index"], json!(true));
+  assert_eq!(v["runes"], json!(0));
+
+  context.etch_with_parent(Rune(RUNE));
+  assert_eq!(context.ok("ord_status", json!([]))["runes"], json!(1));
+}
+
+/// Die Genesis-Rune auf LTC mainnet: u128-Werte (cap = u128::MAX) als JSON-Zahl wie ord's serde
+#[test]
+fn genesis_rune_json() {
+  let context = Context::builder().chain(Chain::Mainnet).arg("--index-runes").build();
+  let v = context.ok("ord_rune", json!(["1:0"]));
+  assert_eq!(
+    v,
+    json!({
+      "entry": {
+        "block": 1,
+        "burned": 0,
+        "divisibility": 0,
+        "etching": "0000000000000000000000000000000000000000000000000000000000000000",
+        "mints": 0,
+        "number": 0,
+        "premine": 0,
+        "spaced_rune": "UNCOMMON•GOODS",
+        "symbol": "⧉",
+        "terms": {
+          "amount": 1,
+          "cap": u128::MAX,
+          "height": [2675600, 2675600 + 840000],
+          "offset": [null, null],
+        },
+        "timestamp": 0,
+        "turbo": true,
+      },
+      "id": "1:0",
+      "mintable": false,
+      "parent": null,
+    })
+  );
+  assert!(serde_json::to_string(&v).unwrap().contains("\"cap\":340282366920938463463374607431768211455,"));
+  assert_eq!(context.ok("ord_rune", json!(["UNCOMMON.GOODS"]))["id"], json!("1:0"));
+  assert_eq!(context.ok("ord_rune", json!([0]))["id"], json!("1:0"));
 }

@@ -4,7 +4,11 @@
 
 use super::entry::{key, InscriptionEntry, OutPoint, SatPoint, Statistic};
 use super::updater::parse_inscriptions;
+use super::rune_entry::{rune_id_load, RuneEntry};
+use super::rune_updater::decode_rune_balance;
 use super::OrdSink;
+use crate::runes::{Pile, Rune, RuneId, SpacedRune};
+use std::collections::BTreeMap;
 use crate::inscriptions::{Inscription, InscriptionId, ParsedEnvelope};
 use chaind_core::sink::BlockSource;
 use heed::RoTxn;
@@ -226,6 +230,132 @@ impl OrdSink {
       s.get(r, &key::satpoint(sequence_number))?
         .map(|v| SatPoint::load(&v).ok_or_else(|| "ord: SatPoint unlesbar".to_string()))
         .transpose()
+    })
+  }
+
+  // ---------------------------------------------------------------- Runen (ord index.rs)
+
+  /// Index::runes: alle Runen nach RuneId
+  pub fn runes(&self) -> R<Vec<(RuneId, RuneEntry)>> {
+    self.read(|r, s| {
+      s.prefix(r, b"r")?
+        .into_iter()
+        .map(|(k, v)| {
+          Ok((
+            rune_id_load(&k[1..]).ok_or("ord: RuneId unlesbar")?,
+            RuneEntry::load(&v).ok_or("ord: RuneEntry unlesbar")?,
+          ))
+        })
+        .collect()
+    })
+  }
+
+  /// Index::runes_paginated: neueste zuerst
+  pub fn runes_paginated(&self, page_size: usize, page_index: usize) -> R<(Vec<(RuneId, RuneEntry)>, bool)> {
+    let entries = self
+      .runes()?
+      .into_iter()
+      .rev()
+      .skip(page_index.saturating_mul(page_size))
+      .take(page_size.saturating_add(1))
+      .collect::<Vec<_>>();
+
+    let more = entries.len() > page_size;
+
+    // wie ord: die Liste behaelt den ueberzaehligen Eintrag (der Server schneidet nicht ab)
+
+    Ok((entries, more))
+  }
+
+  pub fn rune_entry(&self, id: RuneId) -> R<Option<RuneEntry>> {
+    self.read(|r, s| s.get(r, &key::rune_entry(id))?.map(|v| RuneEntry::load(&v).ok_or_else(|| "ord: RuneEntry unlesbar".to_string())).transpose())
+  }
+
+  /// Index::get_rune_by_number: die n-te Rune nach RuneId
+  pub fn get_rune_by_number(&self, number: usize) -> R<Option<Rune>> {
+    Ok(self.runes()?.into_iter().nth(number).map(|(_, entry)| entry.spaced_rune.rune))
+  }
+
+  /// Index::get_rune_by_id
+  pub fn get_rune_by_id(&self, id: RuneId) -> R<Option<Rune>> {
+    Ok(self.rune_entry(id)?.map(|entry| entry.spaced_rune.rune))
+  }
+
+  /// Index::rune: (Id, Eintrag, Eltern-Inscription = <etching>i0, wenn es sie gibt)
+  pub fn rune(&self, rune: Rune) -> R<Option<(RuneId, RuneEntry, Option<InscriptionId>)>> {
+    self.read(|r, s| {
+      let Some(id) = s.get(r, &key::rune_to_id(rune))? else {
+        return Ok(None);
+      };
+      let id = rune_id_load(&id).ok_or("ord: RuneId unlesbar")?;
+      let entry = RuneEntry::load(&s.get(r, &key::rune_entry(id))?.ok_or("ord: RuneEntry fehlt")?).ok_or("ord: RuneEntry unlesbar")?;
+      let parent = InscriptionId { txid: entry.etching, index: 0 };
+      let parent = s.get(r, &key::id(&parent))?.is_some().then_some(parent);
+      Ok(Some((id, entry, parent)))
+    })
+  }
+
+  /// Index::get_rune_balances: alle Ausgaenge mit Runen (sortiert nach Ausgang)
+  pub fn get_rune_balances(&self) -> R<Vec<(OutPoint, Vec<(RuneId, u128)>)>> {
+    self.read(|r, s| {
+      s.prefix(r, b"b")?
+        .into_iter()
+        .map(|(k, v)| {
+          let outpoint = OutPoint::load(&k[1..]).ok_or("ord: Ausgang unlesbar")?;
+          let mut balances = Vec::new();
+          let mut i = 0;
+          while i < v.len() {
+            let ((id, balance), length) = decode_rune_balance(&v[i..])?;
+            i += length;
+            balances.push((id, balance));
+          }
+          Ok((outpoint, balances))
+        })
+        .collect()
+    })
+  }
+
+  /// Index::get_rune_balances_for_output: None ohne Runen-Index, sonst SpacedRune -> Pile (sortiert)
+  pub fn get_rune_balances_for_output(&self, outpoint: OutPoint) -> R<Option<BTreeMap<SpacedRune, Pile>>> {
+    if !self.has_rune_index() {
+      return Ok(None);
+    }
+    self.read(|r, s| {
+      let Some(buffer) = s.get(r, &key::rune_balances(&outpoint))? else {
+        return Ok(Some(BTreeMap::new()));
+      };
+      let mut balances = BTreeMap::new();
+      let mut i = 0;
+      while i < buffer.len() {
+        let ((id, amount), length) = decode_rune_balance(&buffer[i..])?;
+        i += length;
+        let entry = RuneEntry::load(&s.get(r, &key::rune_entry(id))?.ok_or("ord: RuneEntry fehlt")?).ok_or("ord: RuneEntry unlesbar")?;
+        balances.insert(entry.spaced_rune, Pile { amount, divisibility: entry.divisibility, symbol: entry.symbol });
+      }
+      Ok(Some(balances))
+    })
+  }
+
+  /// Index::get_runes_in_block
+  pub fn get_runes_in_block(&self, block_height: u64) -> R<Vec<SpacedRune>> {
+    self.read(|r, s| {
+      let mut pre = vec![b'r'];
+      pre.extend(block_height.to_be_bytes());
+      s.prefix(r, &pre)?
+        .into_iter()
+        .map(|(_, v)| Ok(RuneEntry::load(&v).ok_or("ord: RuneEntry unlesbar")?.spaced_rune))
+        .collect()
+    })
+  }
+
+  /// SEQUENCE_NUMBER_TO_RUNE_ID: die Rune, die eine Inscription geaetzt hat
+  pub fn rune_of_sequence(&self, sequence_number: u32) -> R<Option<SpacedRune>> {
+    self.read(|r, s| {
+      let Some(id) = s.get(r, &key::sequence_rune(sequence_number))? else {
+        return Ok(None);
+      };
+      let id = rune_id_load(&id).ok_or("ord: RuneId unlesbar")?;
+      Ok(s.get(r, &key::rune_entry(id))?.and_then(|v| RuneEntry::load(&v)).map(|e| e.spaced_rune))
     })
   }
 }

@@ -173,12 +173,14 @@ pub fn sat_range_store(range: SatRange) -> [u8; 11] {
   n.to_le_bytes()[0..11].try_into().unwrap()
 }
 
-/// Die Statistik-Nummern von ord (index.rs `Statistic`), soweit Schritt 2 sie fuehrt
+/// Die Statistik-Nummern von ord (index.rs `Statistic`), soweit der Index sie fuehrt
 #[derive(Debug, Clone, Copy)]
 pub enum Statistic {
   BlessedInscriptions = 1,
   CursedInscriptions = 3,
   LostSats = 10,
+  ReservedRunes = 12,
+  Runes = 13,
   UnboundInscriptions = 16,
 }
 
@@ -242,6 +244,26 @@ pub mod key {
   /// mit Inscriptions schafft (Hoehe u32 + Position u32, BE); bleibt nach dem Ausgeben (Nutzer 2026-12-06)
   pub fn tx(txid: &Txid) -> Vec<u8> {
     k(b'X', &[txid])
+  }
+  /// RUNE_ID_TO_RUNE_ENTRY (Wert: RuneEntry::store)
+  pub fn rune_entry(id: crate::runes::RuneId) -> Vec<u8> {
+    k(b'r', &[&super::super::rune_entry::rune_id_store(id)])
+  }
+  /// RUNE_TO_RUNE_ID (Wert: RuneId 12 Byte)
+  pub fn rune_to_id(rune: crate::runes::Rune) -> Vec<u8> {
+    k(b'n', &[&rune.0.to_be_bytes()])
+  }
+  /// SEQUENCE_NUMBER_TO_RUNE_ID
+  pub fn sequence_rune(seq: u32) -> Vec<u8> {
+    k(b'q', &[&seq.to_be_bytes()])
+  }
+  /// TRANSACTION_ID_TO_RUNE (Wert: Rune u128 BE)
+  pub fn tx_rune(txid: &Txid) -> Vec<u8> {
+    k(b't', &[txid])
+  }
+  /// OUTPOINT_TO_RUNE_BALANCES (Wert: ord's Varint-Liste id.block, id.tx, Betrag)
+  pub fn rune_balances(o: &OutPoint) -> Vec<u8> {
+    k(b'b', &[&o.store()])
   }
   /// STATISTIC_TO_COUNT
   pub fn statistic(s: Statistic) -> Vec<u8> {

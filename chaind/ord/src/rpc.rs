@@ -14,13 +14,18 @@
 //! | ord_block [hoehe/hash] | /block/{q} |
 //! | ord_children [id, page?] | /r/children/{id}[/{page}] |
 //! | ord_parents [id, page?] | /r/parents/{id}[/{page}] |
+//! | ord_runes [page?] | /runes[/{page}] (Schritt 5c) |
+//! | ord_rune [name/"block:tx"/nummer] | /rune/{q} (fehlt sie: null wie ord's 404-Rumpf; Schritt 5c) |
 //!
 //! Abweichungen (Nutzer 2026-12-06): A Txs holt ord per txindex; hier aus dem Rohblock ueber den Ort `X`, den der Index
 //! fuer jede Tx mit neuen Inscriptions oder mit Ausgaengen, die Inscriptions tragen, fuehrt (auch nach dem Ausgeben).
 //! B ord_content: {"content_type", "content_encoding", "body" (hex)} statt roher Bytes per HTTP, ohne Entpacken.
-//! C ord_status: started/uptime ab chaind-Start, initial_sync_time 0, unrecoverably_reorged false,
-//! minimum_rune_for_next_block null bis Schritt 5 (Runes). D "indexed": der Ausgang steht im UTXO-Index von chaind.
+//! C ord_status: started/uptime ab chaind-Start, initial_sync_time 0, unrecoverably_reorged false.
+//! D "indexed": der Ausgang steht im UTXO-Index von chaind.
 //! Ohne Runes-, Sat- und Adress-Index antwortet es wie ord ohne diese Indizes (null/leer, Flags false).
+//! u128-Werte (Runen-Mengen, cap) sind JSON-Zahlen wie bei ord's serde; dafuer hat serde_json das Feature
+//! arbitrary_precision. Schluessel-Reihenfolge: serde_json::Map sortiert (ord: Feld-Reihenfolge, meist alphabetisch);
+//! anders stehen nur ord_runes (next vor prev) und die Runen-Map in ord_output (nach Namen statt nach Rune) - inhaltlich gleich.
 
 use crate::index::entry::{key, unbound_outpoint, InscriptionEntry, OutPoint, SatPoint, Statistic};
 use crate::index::store::Store;
@@ -28,7 +33,9 @@ use crate::index::OrdSink;
 use crate::inscriptions::inscription_id::{txid_from_hex, txid_hex, Txid};
 use crate::inscriptions::{Inscription, InscriptionId};
 use crate::properties::{Properties, Trait};
-use crate::Charm;
+use crate::index::rune_entry::RuneEntry;
+use crate::runes::{Network, Pile, Rune, RuneId, SpacedRune, Terms};
+use crate::{Charm, Height};
 use arcade_chain::params::ChainParams;
 use arcade_chain::{Block, Hash256, Tx};
 use chaind_core::sink::BlockSource;
@@ -85,6 +92,8 @@ pub const METHODS: &[&str] = &[
   "ord_block",
   "ord_children",
   "ord_parents",
+  "ord_runes",
+  "ord_rune",
 ];
 
 /// Eine ord_*-Methode beantworten; None = keine ord-Methode
@@ -146,6 +155,18 @@ fn dispatch(sink: &OrdSink, chain: &dyn OrdChain, method: &str, p: &[Value]) -> 
         None => 0,
       };
       q.parents(parse_id(get_str(&p[0])?)?, page)
+    }
+    "ord_runes" => {
+      arity(p, 0, 1, "ord_runes ( page )")?;
+      let page = match p.first() {
+        Some(v) => get_usize(v, "page")?,
+        None => 0,
+      };
+      q.runes(page)
+    }
+    "ord_rune" => {
+      arity(p, 1, 1, "ord_rune \"name|block:tx|number\"")?;
+      q.rune(parse_rune_query(&query_str(&p[0])?)?)
     }
     _ => Err((MISC_ERROR, format!("unknown method {method}"))),
   }
@@ -239,6 +260,35 @@ fn parse_inscription_query(s: &str) -> Result<InscriptionQuery, RpcErr> {
   }
 }
 
+
+/// query::Rune: mit ':' eine RuneId, auf re::RUNE_NUMBER (`-?[0-9]+`, ganze Zeichenkette) eine Nummer, sonst SpacedRune
+enum RuneQuery {
+  Spaced(SpacedRune),
+  Id(RuneId),
+  Number(u64),
+}
+
+fn parse_rune_query(s: &str) -> Result<RuneQuery, RpcErr> {
+  let digits = s.strip_prefix('-').unwrap_or(s);
+  if s.contains(':') {
+    Ok(RuneQuery::Id(s.parse().map_err(|e| param(format!("{e}")))?))
+  } else if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+    Ok(RuneQuery::Number(s.parse().map_err(|e| param(format!("{e}")))?))
+  } else {
+    Ok(RuneQuery::Spaced(s.parse().map_err(|e| param(format!("{e}")))?))
+  }
+}
+
+/// Chain::network von ord's Chain-Namen
+fn network(chain: &str) -> Network {
+  match chain {
+    "mainnet" => Network::Bitcoin,
+    "testnet" => Network::Testnet,
+    "testnet4" => Network::Testnet4,
+    "signet" => Network::Signet,
+    _ => Network::Regtest,
+  }
+}
 // ------------------------------------------------------------------ Darstellungen wie ord (serde)
 
 fn hex(b: &[u8]) -> String {
@@ -365,6 +415,44 @@ fn rfc3339(t: SystemTime) -> String {
   format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}{frac}Z", rem / 3600, rem / 60 % 60, rem % 60)
 }
 
+/// Option<char> serde: Zeichen als Text oder null
+fn symbol_json(symbol: Option<char>) -> Value {
+  symbol.map(|c| Value::String(c.to_string())).unwrap_or(Value::Null)
+}
+
+/// Terms (serde derive; die Tupel (Option, Option) als Array)
+fn terms_json(t: &Terms) -> Value {
+  json!({
+    "amount": t.amount,
+    "cap": t.cap,
+    "height": [t.height.0, t.height.1],
+    "offset": [t.offset.0, t.offset.1],
+  })
+}
+
+/// RuneEntry (serde derive; etching als Txid-Text, spaced_rune als Anzeige)
+fn rune_entry_json(e: &RuneEntry) -> Value {
+  json!({
+    "block": e.block,
+    "burned": e.burned,
+    "divisibility": e.divisibility,
+    "etching": txid_hex(&e.etching),
+    "mints": e.mints,
+    "number": e.number,
+    "premine": e.premine,
+    "spaced_rune": e.spaced_rune.to_string(),
+    "symbol": symbol_json(e.symbol),
+    "terms": e.terms.as_ref().map(terms_json),
+    "timestamp": e.timestamp,
+    "turbo": e.turbo,
+  })
+}
+
+/// Pile (serde derive)
+fn pile_json(p: &Pile) -> Value {
+  json!({"amount": p.amount, "divisibility": p.divisibility, "symbol": symbol_json(p.symbol)})
+}
+
 /// std::time::Duration serde
 fn duration_json(d: std::time::Duration) -> Value {
   json!({"secs": d.as_secs(), "nanos": d.subsec_nanos()})
@@ -448,9 +536,9 @@ impl Q<'_> {
       "inscriptions": blessed + cursed,
       "json_api": true,
       "lost_sats": stat(Statistic::LostSats)?,
-      "minimum_rune_for_next_block": Value::Null,
-      "rune_index": false,
-      "runes": 0,
+      "minimum_rune_for_next_block": Rune::minimum_at_height(network(self.chain.chain()), Height(self.chain.tip() + 1)).to_string(),
+      "rune_index": self.sink.has_rune_index(),
+      "runes": stat(Statistic::Runes)?,
       "sat_index": false,
       "started": rfc3339(started),
       "transaction_index": false,
@@ -519,13 +607,15 @@ impl Q<'_> {
           .map(|parent| Ok(entry_at(r, s, *parent)?.id))
           .collect::<Result<Vec<InscriptionId>, String>>()?;
 
-        Ok(Some((entry, satpoint, previous, next, child_count, children, parents)))
+        Ok(Some((sequence_number, entry, satpoint, previous, next, child_count, children, parents)))
       })
       .map_err(internal)?;
 
-    let Some((entry, satpoint, previous, next, child_count, children, parents)) = found else {
+    let Some((sequence_number, entry, satpoint, previous, next, child_count, children, parents)) = found else {
       return Ok(Value::Null);
     };
+
+    let rune = self.sink.rune_of_sequence(sequence_number).map_err(internal)?;
 
     let Some(inscription) = self.get_inscription_by_id(entry.id)? else {
       return Ok(Value::Null);
@@ -572,7 +662,7 @@ impl Q<'_> {
       "parents": ids(&parents),
       "previous": previous.map(|id| id.to_string()),
       "properties": properties_json(&inscription.properties()),
-      "rune": Value::Null,
+      "rune": rune.map(|r| r.to_string()),
       "sat": entry.sat.map(|sat| sat.n()),
       "satpoint": satpoint_str(&satpoint),
       "timestamp": i64::from(entry.timestamp),
@@ -665,13 +755,15 @@ impl Q<'_> {
 
     let inscriptions = self.sink.get_inscriptions_for_output(outpoint).map_err(internal)?;
 
+    let runes = self.sink.get_rune_balances_for_output(outpoint).map_err(internal)?;
+
     Ok(json!({
       "address": address(self.chain.params(), &script_pubkey),
       "confirmations": confirmations,
       "indexed": indexed,
       "inscriptions": inscriptions.map(|v| ids(&v)),
       "outpoint": outpoint_str(&outpoint),
-      "runes": Value::Null,
+      "runes": runes.map(|m| m.iter().map(|(r, p)| (r.to_string(), pile_json(p))).collect::<Map<_, _>>()),
       "sat_ranges": Value::Null,
       "script_pubkey": hex(&script_pubkey),
       "spent": spent,
@@ -734,14 +826,61 @@ impl Q<'_> {
 
     let inscriptions = self.inscriptions_in_block_all(height)?;
 
+    let runes = self.sink.get_runes_in_block(u64::from(height)).map_err(internal)?;
+
     Ok(json!({
       "best_height": self.chain.tip(),
       "hash": hash.to_hex(),
       "height": height,
       "inscriptions": ids(&inscriptions),
-      "runes": [],
+      "runes": runes.iter().map(|r| r.to_string()).collect::<Vec<_>>(),
       "target": target_hex(block.header.bits),
       "transactions": block.txs.iter().map(tx_json).collect::<Vec<_>>(),
+    }))
+  }
+
+  /// /runes/{page} (api::Runes): runes_paginated(50, page)
+  fn runes(&self, page_index: usize) -> Res {
+    let (entries, more) = self.sink.runes_paginated(50, page_index).map_err(internal)?;
+    let prev = page_index.checked_sub(1);
+    let next = more.then_some(page_index + 1);
+    Ok(json!({
+      "entries": entries.iter().map(|(id, entry)| json!([id.to_string(), rune_entry_json(entry)])).collect::<Vec<_>>(),
+      "more": more,
+      "prev": prev,
+      "next": next,
+    }))
+  }
+
+  /// /rune/{query} (api::Rune); fehlt die Rune: null wie ord's 404-Rumpf
+  fn rune(&self, query: RuneQuery) -> Res {
+    if !self.sink.has_rune_index() {
+      return Err(not_found("this server has no rune index"));
+    }
+
+    let rune = match query {
+      RuneQuery::Spaced(spaced_rune) => spaced_rune.rune,
+      RuneQuery::Id(rune_id) => {
+        self.sink.get_rune_by_id(rune_id).map_err(internal)?.ok_or_else(|| not_found(format!("rune {rune_id}")))?
+      }
+      RuneQuery::Number(number) => self
+        .sink
+        .get_rune_by_number(usize::try_from(number).map_err(|_| param("rune number out of range"))?)
+        .map_err(internal)?
+        .ok_or_else(|| not_found(format!("rune number {number}")))?,
+    };
+
+    let Some((id, entry, parent)) = self.sink.rune(rune).map_err(internal)? else {
+      return Ok(Value::Null);
+    };
+
+    let mintable = entry.mintable(u64::from(self.chain.tip()) + 1).is_ok();
+
+    Ok(json!({
+      "entry": rune_entry_json(&entry),
+      "id": id.to_string(),
+      "mintable": mintable,
+      "parent": parent.map(|p| p.to_string()),
     }))
   }
 

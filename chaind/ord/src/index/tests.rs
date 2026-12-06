@@ -9,9 +9,13 @@
 //! `Context::configurations()` ist vorerst nur ord's erste Konfiguration (ohne --index-sats).
 
 mod rpc;
+mod runes;
 
 use super::entry::{unbound_outpoint, InscriptionEntry, OutPoint, SatPoint, Statistic};
 use super::{Heights, OrdSink, REGTEST};
+use super::rune_entry::RuneEntry;
+use crate::runes::{Network, RuneId, Runestone};
+use std::collections::HashMap;
 use crate::inscriptions::test_support::{envelope, inscription};
 use crate::inscriptions::{Inscription, InscriptionId};
 use crate::sat::COIN_VALUE;
@@ -78,14 +82,27 @@ pub enum Chain {
 
 pub struct ContextBuilder {
   chain: Chain,
+  runes: bool,
 }
 
 impl ContextBuilder {
   pub fn build(self) -> Context {
-    Context::start(match self.chain {
+    let heights = match self.chain {
       Chain::Regtest => REGTEST,
       Chain::Mainnet => super::LTC_MAINNET,
-    })
+    };
+    let mut context = Context::start(heights, self.runes.then(|| self.chain.network()));
+    context.chain = self.chain;
+    context
+  }
+
+  /// ord-Argumente: nur --index-runes hat hier eine Bedeutung
+  pub fn arg(mut self, arg: &str) -> Self {
+    match arg {
+      "--index-runes" => self.runes = true,
+      _ => panic!("unbekanntes Argument {arg}"),
+    }
+    self
   }
 
   pub fn chain(mut self, chain: Chain) -> Self {
@@ -156,6 +173,8 @@ pub struct Context {
   progress: Arc<Progress>,
   run: Option<std::thread::JoinHandle<()>>,
   state: RefCell<State>,
+  /// ord's Chain (fuer OrdChain::chain in den RPC-Tests)
+  chain: Chain,
 }
 
 impl Drop for Context {
@@ -165,13 +184,16 @@ impl Drop for Context {
     if let Some(t) = self.run.take() {
       let _ = t.join();
     }
+    // heed 0.20 haelt jede offene Umgebung in seiner globalen Tabelle fest; ohne prepare_for_closing bliebe die
+    // 64-GiB-Abbildung jedes Tests bis zum Prozessende stehen (nach ~126 Tests: mmap EAGAIN)
+    let _ = self.i.env.clone().prepare_for_closing();
     let _ = std::fs::remove_dir_all(&self.dir);
   }
 }
 
 impl Context {
   pub fn builder() -> ContextBuilder {
-    ContextBuilder { chain: Chain::Regtest }
+    ContextBuilder { chain: Chain::Regtest, runes: false }
   }
 
   /// ord: [ohne --index-sats, mit --index-sats]; der Sat-Index kommt spaeter
@@ -179,12 +201,15 @@ impl Context {
     vec![Context::builder().build()]
   }
 
-  fn start(heights: Heights) -> Context {
+  fn start(heights: Heights, runes: Option<Network>) -> Context {
     static N: AtomicU32 = AtomicU32::new(0);
     let tag = format!("ord{}", N.fetch_add(1, Ordering::SeqCst));
     let dir = std::env::temp_dir().join(format!("chaind-ord-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let ord = Arc::new(OrdSink::new(heights));
+    let ord = Arc::new(match runes {
+      Some(network) => OrdSink::with_runes(heights, network),
+      None => OrdSink::new(heights),
+    });
     let i = Arc::new(Index::open_with(&dir, vec![ord.clone() as Arc<dyn BlockSink>]).unwrap());
     let store = Arc::new(ChainStore::open(&dir.join("blocks")).unwrap());
     let progress = Arc::new(Progress::default());
@@ -205,7 +230,16 @@ impl Context {
     };
     let idx = i.clone();
     let run = Some(std::thread::spawn(move || chaind_ltc::run(view, idx)));
-    Context { i, ord, dir, store, progress, run, state: RefCell::new(State { blocks: vec![Vec::new()], mempool: Vec::new(), nonce: 0 }) }
+    Context {
+      i,
+      ord,
+      dir,
+      store,
+      progress,
+      run,
+      state: RefCell::new(State { blocks: vec![Vec::new()], mempool: Vec::new(), nonce: 0 }),
+      chain: Chain::Regtest,
+    }
   }
 
   /// core.height()
@@ -3700,4 +3734,97 @@ fn lost_sats_are_tracked_without_sat_index() {
   context.invalidate_tip();
   context.invalidate_tip();
   assert_eq!(context.statistic(Statistic::LostSats), 50 * COIN_VALUE);
+}
+
+// ================================================================== Runen (ord src/index/testing.rs)
+
+impl Chain {
+  /// Chain::network
+  pub fn network(self) -> Network {
+    match self {
+      Chain::Regtest => Network::Regtest,
+      Chain::Mainnet => Network::Bitcoin,
+    }
+  }
+}
+
+impl Context {
+  /// index.block_count(): Bloecke einschliesslich ord's Genesis (Hoehe + 1)
+  pub fn block_count(&self) -> usize {
+    self.state.borrow().blocks.len()
+  }
+
+  /// mine_blocks_with_update(n, update): chaind indexiert jeden Block, sobald er da ist; ord's `update == false`
+  /// (Kern dem Index voraus) laesst sich hier nicht nachstellen
+  pub fn mine_blocks_with_update(&self, n: u64, _update: bool) -> Vec<Block> {
+    self.mine_blocks(n)
+  }
+
+  pub fn assert_runes(
+    &self,
+    mut runes: impl AsMut<[(RuneId, RuneEntry)]>,
+    mut balances: impl AsMut<[(OutPoint, Vec<(RuneId, u128)>)]>,
+  ) {
+    let runes = runes.as_mut();
+    runes.sort_by_key(|(id, _)| *id);
+
+    let balances = balances.as_mut();
+    balances.sort_by_key(|(outpoint, _)| *outpoint);
+
+    for (_, balances) in balances.iter_mut() {
+      balances.sort_by_key(|(id, _)| *id);
+    }
+
+    assert_eq!(runes, self.ord.runes().unwrap());
+
+    assert_eq!(balances, self.ord.get_rune_balances().unwrap());
+
+    let mut outstanding: HashMap<RuneId, u128> = HashMap::new();
+
+    for (_, balances) in balances {
+      for (id, balance) in balances {
+        *outstanding.entry(*id).or_default() += *balance;
+      }
+    }
+
+    for (id, entry) in runes {
+      assert_eq!(outstanding.get(id).copied().unwrap_or_default(), entry.supply() - entry.burned);
+    }
+  }
+
+  pub fn etch(&self, runestone: Runestone, outputs: usize) -> (Txid, RuneId) {
+    let block_count = self.block_count();
+
+    self.mine_blocks(1);
+
+    self.broadcast_tx(TransactionTemplate { inputs: &[(block_count, 0, 0, Witness::new())], p2tr: true, ..default() });
+
+    self.mine_blocks(Runestone::COMMIT_CONFIRMATIONS.into());
+
+    let mut witness = Witness::new();
+
+    if let Some(etching) = runestone.etching {
+      let tapscript = script::Builder::new().push_slice(etching.rune.unwrap().commitment().as_slice()).into_script();
+
+      witness.push(tapscript);
+    } else {
+      witness.push(ScriptBuf::new());
+    }
+
+    witness.push([]);
+
+    let txid = self.broadcast_tx(TransactionTemplate {
+      inputs: &[(block_count + 1, 1, 0, witness)],
+      op_return: Some(runestone.encipher()),
+      outputs,
+      ..default()
+    });
+
+    self.mine_blocks(1);
+
+    (
+      txid,
+      RuneId { block: u64::try_from(block_count + usize::from(Runestone::COMMIT_CONFIRMATIONS) + 1).unwrap(), tx: 1 },
+    )
+  }
 }

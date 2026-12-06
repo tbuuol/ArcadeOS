@@ -163,8 +163,17 @@ impl ScriptBuf {
   pub fn new() -> Self {
     Self(Vec::new())
   }
+  pub fn from_bytes(bytes: Vec<u8>) -> Self {
+    Self(bytes)
+  }
   pub fn into_bytes(self) -> Vec<u8> {
     self.0
+  }
+  pub fn len(&self) -> usize {
+    self.0.len()
+  }
+  pub fn is_empty(&self) -> bool {
+    self.0.is_empty()
   }
   pub fn as_bytes(&self) -> &[u8] {
     &self.0
@@ -270,5 +279,18 @@ mod tests {
     assert_eq!(Builder::new().push_slice(&[5; 75]).into_bytes()[0], 75);
     assert_eq!(&Builder::new().push_slice(&[5; 76]).into_bytes()[..2], &[OP_PUSHDATA1, 76]);
     assert_eq!(&Builder::new().push_slice(&[5; 520]).into_bytes()[..3], &[OP_PUSHDATA2, 8, 2]);
+  }
+}
+
+impl From<Vec<u8>> for ScriptBuf {
+  fn from(v: Vec<u8>) -> Self {
+    Self(v)
+  }
+}
+
+impl ScriptBuf {
+  /// ScriptBuf::new_p2a (Pay-to-Anchor: OP_1 <0x4e73>)
+  pub fn new_p2a() -> Self {
+    Self(vec![OP_PUSHNUM_1, 0x02, 0x4e, 0x73])
   }
 }
