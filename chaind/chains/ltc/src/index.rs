@@ -230,6 +230,14 @@ impl Index {
             .collect()
     }
 
+    /// The UTXOs paying to an output script (its owner), as `utxos_of`; none for a script nobody can spend.
+    pub fn utxos_of_script(&self, script: &[u8]) -> Vec<(OutPoint, u64, u32, bool)> {
+        match crate::owner::owner_of(script) {
+            Some(owner) => self.utxos_of(&owner),
+            None => Vec::new(),
+        }
+    }
+
     /// A confirmed coin, with its script.
     pub fn coin(&self, txid: &Hash256, vout: u32) -> Option<Coin> {
         let r = self.env.read_txn().ok()?;

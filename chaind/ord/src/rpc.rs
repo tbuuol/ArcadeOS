@@ -20,6 +20,8 @@
 //! | ord_sat_inscriptions [sat, page?] | /r/sat/{sat}[/{page}] (Schritt 7) |
 //! | ord_sat_at [sat, index] | /r/sat/{sat}/at/{index} (Schritt 7) |
 //! | ord_rare [after?] | /rare.txt, seitenweise zu 1000 (Schritt 7, Nutzer: Abweichung, ord gibt alles in einem Stueck) |
+//! | ord_address ["adresse"] | /address/{address} (Schritt 8; Daten: addr-Tabelle von chaind, A1) |
+//! | ord_outputs_address ["adresse", typ?, after?] | /outputs/{address}?type=, seitenweise zu 1000 (Schritt 8, A2) |
 //!
 //! Abweichungen (Nutzer 2026-12-06): A Txs holt ord per txindex; hier aus dem Rohblock ueber den Ort `X`, den der Index
 //! fuer jede Tx mit neuen Inscriptions oder mit Ausgaengen, die Inscriptions tragen, fuehrt (auch nach dem Ausgeben).
@@ -84,6 +86,11 @@ pub trait OrdChain {
   fn in_index(&self, txid: &Txid, vout: u32) -> bool;
   /// Die Parameter der Kette (Adressen)
   fn params(&self) -> &'static ChainParams;
+  /// Fuehrt die Kette einen Adress-Index (Schritt 8, A1: die addr-Tabelle von chaind statt ord's
+  /// SCRIPT_PUBKEY_TO_OUTPOINT)?
+  fn address_index(&self) -> bool;
+  /// Die bestaetigten unverbrauchten Ausgaenge eines Skripts: (txid, vout, Betrag)
+  fn address_outputs(&self, script: &[u8]) -> Vec<(Txid, u32, u64)>;
   /// Wann chaind gestartet ist (ord: started)
   fn started(&self) -> SystemTime;
 }
@@ -105,6 +112,8 @@ pub const METHODS: &[&str] = &[
   "ord_sat_inscriptions",
   "ord_sat_at",
   "ord_rare",
+  "ord_address",
+  "ord_outputs_address",
 ];
 
 /// Eine ord_*-Methode beantworten; None = keine ord-Methode
@@ -202,6 +211,22 @@ fn dispatch(sink: &OrdSink, chain: &dyn OrdChain, method: &str, p: &[Value]) -> 
         Some(v) => Some(parse_sat(v)?),
       };
       q.rare(after)
+    }
+    "ord_address" => {
+      arity(p, 1, 1, "ord_address \"address\"")?;
+      q.address(get_str(&p[0])?)
+    }
+    "ord_outputs_address" => {
+      arity(p, 1, 3, "ord_outputs_address \"address\" ( \"type\" \"after\" )")?;
+      let ty = match p.get(1) {
+        Some(Value::Null) | None => None,
+        Some(v) => Some(get_str(v)?),
+      };
+      let after = match p.get(2) {
+        Some(Value::Null) | None => None,
+        Some(v) => Some(parse_outpoint(get_str(v)?)?),
+      };
+      q.outputs_address(get_str(&p[0])?, ty, after)
     }
     _ => Err((MISC_ERROR, format!("unknown method {method}"))),
   }
@@ -562,7 +587,7 @@ impl Q<'_> {
     let started = self.chain.started();
     let uptime = SystemTime::now().duration_since(started).unwrap_or_default();
     Ok(json!({
-      "address_index": false,
+      "address_index": self.chain.address_index(),
       "blessed_inscriptions": blessed,
       "chain": self.chain.chain(),
       "cursed_inscriptions": cursed,
@@ -981,6 +1006,172 @@ impl Q<'_> {
     let page_index = u32::try_from(page).map_err(|_| (MISC_ERROR, format!("page index {page} out of range")))?;
 
     Ok(json!({"ids": ids(&parents), "more": more, "page_index": page_index}))
+  }
+}
+
+// ------------------------------------------------------------------ Adress-Index (Schritt 8)
+
+/// ord_outputs_address: Ausgaenge je Aufruf (Nutzer A2; ord liefert alles in einem Stueck)
+const OUTPUTS_PAGE: usize = 1000;
+
+/// OutputType (serde lowercase)
+#[derive(Clone, Copy, PartialEq)]
+enum OutputType {
+  Any,
+  Cardinal,
+  Inscribed,
+  Runic,
+}
+
+/// Decimal (SerializeDisplay): ganze Zahl, Bruchteil ohne Nullen am Ende
+fn decimal_str(value: u128, scale: u8) -> String {
+  let magnitude = 10u128.pow(scale.into());
+  let integer = value / magnitude;
+  let mut fraction = value % magnitude;
+  let mut s = integer.to_string();
+  if fraction > 0 {
+    let mut width = usize::from(scale);
+    while fraction % 10 == 0 {
+      fraction /= 10;
+      width -= 1;
+    }
+    s.push_str(&format!(".{fraction:0>width$}"));
+  }
+  s
+}
+
+/// SCRIPT_PUBKEY_TO_OUTPOINT-Reihenfolge (Multimap nach OutPointValue: txid-Bytes, dann vout LE)
+fn multimap_order(o: &OutPoint) -> ([u8; 32], [u8; 4]) {
+  (o.txid, o.vout.to_le_bytes())
+}
+
+impl Q<'_> {
+  /// Address::require_network: eine Adresse dieses Netzes, sonst 400
+  fn address_script(&self, a: &str) -> Result<Vec<u8>, RpcErr> {
+    chaind_core::addr::script_of(self.chain.params(), a).ok_or_else(|| param(format!("invalid address {a}")))
+  }
+
+  /// Index::get_address_info
+  fn address_outpoints(&self, script: &[u8]) -> Vec<(OutPoint, u64)> {
+    self
+      .chain
+      .address_outputs(script)
+      .into_iter()
+      .map(|(txid, vout, value)| (OutPoint { txid, vout }, value))
+      .collect()
+  }
+
+  /// /address/{address} (api::AddressInfo)
+  fn address(&self, a: &str) -> Res {
+    let script = self.address_script(a)?;
+
+    if !self.chain.address_index() {
+      return Err((NOT_FOUND, "this server has no address index".to_string()));
+    }
+
+    let mut outputs = self.address_outpoints(&script);
+
+    // outputs.sort(): OutPoint::cmp (txid, vout)
+    outputs.sort_by_key(|(o, _)| (o.txid, o.vout));
+
+    // get_sat_balances_for_outputs: total_value je Ausgang
+    let sat_balance: u64 = outputs.iter().map(|(_, value)| value).sum();
+
+    // get_inscriptions_for_outputs
+    let mut inscriptions = Some(Vec::new());
+    for (outpoint, _) in &outputs {
+      match self.sink.get_inscriptions_for_output(*outpoint).map_err(internal)? {
+        Some(ids) => inscriptions.as_mut().unwrap().extend(ids),
+        None => {
+          inscriptions = None;
+          break;
+        }
+      }
+    }
+
+    // get_aggregated_rune_balances_for_outputs
+    let mut runes: Option<std::collections::BTreeMap<SpacedRune, (u128, u8, Option<char>)>> = Some(Default::default());
+    for (outpoint, _) in &outputs {
+      let Some(balances) = self.sink.get_rune_balances_for_output(*outpoint).map_err(internal)? else {
+        runes = None;
+        break;
+      };
+      for (spaced_rune, pile) in balances {
+        let entry = runes.as_mut().unwrap().entry(spaced_rune).or_insert((0, pile.divisibility, pile.symbol));
+        if entry.1 != pile.divisibility {
+          return Err(internal(format!("ord: Rune {spaced_rune}: Teilbarkeit {} != {}", entry.1, pile.divisibility)));
+        }
+        entry.0 += pile.amount;
+      }
+    }
+
+    Ok(json!({
+      "outputs": outputs.iter().map(|(o, _)| outpoint_str(o)).collect::<Vec<_>>(),
+      "inscriptions": inscriptions.map(|v| ids(&v)),
+      "sat_balance": sat_balance,
+      "runes_balances": runes.map(|m| m
+        .into_iter()
+        .map(|(spaced_rune, (value, scale, symbol))| json!([spaced_rune.to_string(), decimal_str(value, scale), symbol_json(symbol)]))
+        .collect::<Vec<_>>()),
+    }))
+  }
+
+  /// /outputs/{address}?type=..., seitenweise (A2): ab dem Ausgang nach `after`, hoechstens OUTPUTS_PAGE passende
+  fn outputs_address(&self, a: &str, ty: Option<&str>, after: Option<OutPoint>) -> Res {
+    if !self.chain.address_index() {
+      return Err((NOT_FOUND, "this server has no address index".to_string()));
+    }
+
+    let output_type = match ty {
+      None | Some("any") => OutputType::Any,
+      Some("cardinal") => OutputType::Cardinal,
+      Some("inscribed") => OutputType::Inscribed,
+      Some("runic") => OutputType::Runic,
+      Some(t) => return Err(param(format!("unknown output type {t}"))),
+    };
+
+    if output_type != OutputType::Any && !self.sink.has_rune_index() {
+      return Err(param("this server has no runes index"));
+    }
+
+    let script = self.address_script(a)?;
+
+    let mut outputs: Vec<OutPoint> = self.address_outpoints(&script).into_iter().map(|(o, _)| o).collect();
+    outputs.sort_by_key(multimap_order);
+    if let Some(after) = after {
+      let after = multimap_order(&after);
+      outputs.retain(|o| multimap_order(o) > after);
+    }
+
+    let mut response = Vec::new();
+    let mut more = false;
+    let mut last = None;
+    for output in outputs {
+      let include = match output_type {
+        OutputType::Any => true,
+        OutputType::Cardinal => {
+          self.sink.get_inscriptions_for_output(output).map_err(internal)?.unwrap_or_default().is_empty()
+            && self.sink.get_rune_balances_for_output(output).map_err(internal)?.unwrap_or_default().is_empty()
+        }
+        OutputType::Inscribed => !self.sink.get_inscriptions_for_output(output).map_err(internal)?.unwrap_or_default().is_empty(),
+        OutputType::Runic => !self.sink.get_rune_balances_for_output(output).map_err(internal)?.unwrap_or_default().is_empty(),
+      };
+
+      if include {
+        if response.len() == OUTPUTS_PAGE {
+          more = true;
+          break;
+        }
+        response.push(self.output(output)?);
+        last = Some(output);
+      }
+    }
+
+    Ok(json!({
+      "outputs": response,
+      "more": more,
+      "next": if more { last.map(|o| outpoint_str(&o)) } else { None },
+    }))
   }
 }
 

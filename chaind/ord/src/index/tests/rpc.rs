@@ -48,6 +48,17 @@ impl OrdChain for Context {
   fn params(&self) -> &'static ChainParams {
     test_params()
   }
+  fn address_index(&self) -> bool {
+    self.addresses
+  }
+  fn address_outputs(&self, script: &[u8]) -> Vec<(Txid, u32, u64)> {
+    self
+      .i
+      .utxos_of_script(script)
+      .into_iter()
+      .map(|(op, value, _, _)| (op[..32].try_into().unwrap(), u32::from_be_bytes(op[32..].try_into().unwrap()), value))
+      .collect()
+  }
   fn started(&self) -> SystemTime {
     SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_355_314_332)
   }
@@ -572,7 +583,7 @@ fn tx_location_is_undone_on_reorg() {
 fn not_an_ord_method() {
   let context = Context::builder().build();
   assert!(rpc::call(&context.ord, &context, "omni_getinfo", &[]).is_none());
-  assert_eq!(rpc::METHODS.len(), 15);
+  assert_eq!(rpc::METHODS.len(), 17);
 }
 
 // ------------------------------------------------------------------ Runen (Schritt 5c)

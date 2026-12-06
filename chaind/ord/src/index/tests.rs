@@ -12,6 +12,7 @@ mod meta;
 mod rpc;
 mod runes;
 mod sats;
+mod addresses;
 
 use super::entry::{unbound_outpoint, InscriptionEntry, OutPoint, SatPoint, Statistic};
 use super::{Heights, OrdSink, REGTEST};
@@ -87,6 +88,8 @@ pub struct ContextBuilder {
   runes: bool,
   /// --index-sats (Schritt 7)
   sats: bool,
+  /// --index-addresses (Schritt 8: die addr-Tabelle von chaind)
+  addresses: bool,
   /// ord-metaprotocols (Schritt 6) mit Profil standard dazu
   meta: bool,
 }
@@ -100,14 +103,16 @@ impl ContextBuilder {
     let mut context =
       Context::start_full(heights, self.runes.then(|| self.chain.network()), self.meta.then_some(self.chain), self.sats);
     context.chain = self.chain;
+    context.addresses = self.addresses;
     context
   }
 
-  /// ord-Argumente: --index-runes, --index-sats
+  /// ord-Argumente: --index-runes, --index-sats, --index-addresses
   pub fn arg(mut self, arg: &str) -> Self {
     match arg {
       "--index-runes" => self.runes = true,
       "--index-sats" => self.sats = true,
+      "--index-addresses" => self.addresses = true,
       _ => panic!("unbekanntes Argument {arg}"),
     }
     self
@@ -187,6 +192,8 @@ pub struct Context {
   progress: Arc<Progress>,
   run: Option<std::thread::JoinHandle<()>>,
   state: RefCell<State>,
+  /// --index-addresses: OrdChain meldet den Adress-Index (die Daten fuehrt chaind ohnehin)
+  addresses: bool,
   /// ord's Chain (fuer OrdChain::chain in den RPC-Tests)
   chain: Chain,
 }
@@ -207,7 +214,7 @@ impl Drop for Context {
 
 impl Context {
   pub fn builder() -> ContextBuilder {
-    ContextBuilder { chain: Chain::Regtest, runes: false, sats: false, meta: false }
+    ContextBuilder { chain: Chain::Regtest, runes: false, sats: false, addresses: false, meta: false }
   }
 
   /// ord: [ohne --index-sats, mit --index-sats]
@@ -262,6 +269,7 @@ impl Context {
       run,
       state: RefCell::new(State { blocks: vec![Vec::new()], mempool: Vec::new(), nonce: 0 }),
       chain: Chain::Regtest,
+      addresses: false,
     }
   }
 
