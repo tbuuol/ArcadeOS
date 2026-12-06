@@ -205,6 +205,16 @@ impl BlockSink for OrdSink {
     Ok(())
   }
 
+  /// Plan Schritt 10.2: gesetzte Bloecke ohne Rueckweg, fuer ord- und meta-Tabellen
+  fn set_settled(&self, height: u32) {
+    if let Ok((_, store)) = self.db() {
+      store.set_settled(height);
+    }
+    if let Some(Ok(store)) = self.meta.as_ref().map(|m| m.store()) {
+      store.set_settled(height);
+    }
+  }
+
   fn disconnect(&self, w: &mut RwTxn, height: u32) -> Result<(), String> {
     let (_, store) = self.db()?;
     store.undo_block(w, height)?;

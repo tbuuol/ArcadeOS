@@ -149,27 +149,30 @@ impl Reader<'_> {
   }
 }
 
-/// ord SatRange (start, end): 11 Bytes, 51 Bit Anfang + 33 Bit Laenge, LE
+/// ord SatRange (start, end): 11 Bytes LE. ord/ord-litecoin packen 51 Bit Anfang + Laenge darueber; auf Litecoin liegen
+/// Sat-Nummern ab Hoehe 450.360 ueber 2^51 (Supply 8,4e15), dann liefe der Anfang in die Laenge ueber (ord-litecoin ist
+/// dort falsch). Hier: 53 Bit Anfang (2^53 > Supply) + 35 Bit Laenge (eine Range ist hoechstens eine Subsidy, 5e9 < 2^35;
+/// Ranges werden nur geteilt, nie zusammengelegt). Abweichung vom Original, Plan Schritt 10.1.
 pub type SatRange = (u64, u64);
 
-pub fn sat_range_load([b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10]: [u8; 11]) -> SatRange {
-  let raw_base = u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, 0]);
+const BASE_BITS: u32 = 53;
+const DELTA_BITS: u32 = 88 - BASE_BITS;
 
-  // 51 bit base
-  let base = raw_base & ((1 << 51) - 1);
-
-  let raw_delta = u64::from_le_bytes([b6, b7, b8, b9, b10, 0, 0, 0]);
-
-  // 33 bit delta
-  let delta = raw_delta >> 3;
-
+pub fn sat_range_load(b: [u8; 11]) -> SatRange {
+  let mut x = [0u8; 16];
+  x[..11].copy_from_slice(&b);
+  let n = u128::from_le_bytes(x);
+  let base = (n & ((1u128 << BASE_BITS) - 1)) as u64;
+  let delta = (n >> BASE_BITS) as u64;
   (base, base + delta)
 }
 
 pub fn sat_range_store(range: SatRange) -> [u8; 11] {
   let base = range.0;
   let delta = range.1 - range.0;
-  let n = u128::from(base) | (u128::from(delta) << 51);
+  // nach Bau unmoeglich (Anfang < Supply, Laenge <= Subsidy); lieber anhalten als still falsch speichern
+  assert!(base >> BASE_BITS == 0 && delta >> DELTA_BITS == 0, "sat range {range:?} passt nicht in 11 Byte");
+  let n = u128::from(base) | (u128::from(delta) << BASE_BITS);
   n.to_le_bytes()[0..11].try_into().unwrap()
 }
 
@@ -323,5 +326,32 @@ mod tests {
     let mut v = [-5i32, 3, -1, 0, i32::MIN, i32::MAX].map(key::number).to_vec();
     v.sort();
     assert_eq!(v, [i32::MIN, -5, -1, 0, 3, i32::MAX].map(key::number).to_vec());
+  }
+
+  /// Plan Schritt 10.1: Sat-Nummern ueber 2^51 (LTC ab Hoehe 450.360) und bis ans Supply-Ende bleiben heil; ord-litecoins
+  /// 51-Bit-Packung machte aus der Range von Block 499.997 eine um 1 Sat laengere mit falschem Anfang
+  #[test]
+  fn sat_ranges_round_trip_over_the_whole_litecoin_supply() {
+    let supply = crate::sat::sat::Sat::SUPPLY;
+    let start_499997 = crate::Height(499_997).starting_sat().n();
+    assert!(start_499997 >= 1 << 51);
+    for range in [
+      (0, 1),
+      (0, 5_000_000_000),
+      ((1 << 51) - 1, (1 << 51) + 4_999_999_999),
+      (start_499997, start_499997 + 5_000_000_000),
+      ((1 << 52) + 3, (1 << 52) + 2_500_000_003),
+      (crate::Height(2_044_320).starting_sat().n(), crate::Height(2_044_320).starting_sat().n() + 1_250_000_000),
+      (supply - 1, supply),
+      (supply - 5_000_000_000, supply),
+    ] {
+      assert_eq!(sat_range_load(sat_range_store(range)), range, "{range:?}");
+    }
+  }
+
+  #[test]
+  #[should_panic(expected = "passt nicht in 11 Byte")]
+  fn a_range_longer_than_35_bits_is_refused() {
+    sat_range_store((0, 1 << 35));
   }
 }

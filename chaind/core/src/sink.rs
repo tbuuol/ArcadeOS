@@ -29,4 +29,8 @@ pub trait BlockSink: Send + Sync {
     fn pending_work(&self, _w: &mut heed::RwTxn, _blocks: &dyn BlockSource, _indexed: u32) -> Result<bool, String> {
         Ok(false)
     }
+    /// Bloecke bis einschliesslich `height` sind "gesetzt" (Kopf-Spitze − Rueckweg-Tiefe des Index): kein Reorg kommt
+    /// mehr dorthin, sie brauchen keinen Rueckweg (wie ord: Savepoints nur nahe der Spitze; arcade-v1: settled height).
+    /// Der Index sagt es vor jedem Stapel; ohne eigene Umsetzung schreibt der Sink seinen Rueckweg wie bisher.
+    fn set_settled(&self, _height: u32) {}
 }

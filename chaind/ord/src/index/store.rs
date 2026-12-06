@@ -5,10 +5,13 @@
 
 use heed::types::Bytes;
 use heed::{Database, Env, RoTxn, RwTxn};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 pub struct Store {
     kv: Database<Bytes, Bytes>,
     undo: Database<Bytes, Bytes>,
+    /// Bloecke bis hierhin sind gesetzt (BlockSink::set_settled): ihre Batches schreiben keinen Rueckweg
+    settled: AtomicU32,
 }
 
 fn e(x: heed::Error) -> String {
@@ -19,21 +22,21 @@ impl Store {
     pub fn open(env: &Env, w: &mut RwTxn) -> Result<Store, String> {
         let kv = env.create_database(w, Some("ord")).map_err(e)?;
         let undo = env.create_database(w, Some("ord_undo")).map_err(e)?;
-        Ok(Store { kv, undo })
+        Ok(Store { kv, undo, settled: AtomicU32::new(0) })
     }
 
     /// Eine weitere Tabelle mit eigenem Rueckweg in derselben Umgebung (ord-metaprotocols: `meta` / `meta_undo`)
     pub fn open_named(env: &Env, w: &mut RwTxn, kv: &str, undo: &str) -> Result<Store, String> {
         let kv = env.create_database(w, Some(kv)).map_err(e)?;
         let undo = env.create_database(w, Some(undo)).map_err(e)?;
-        Ok(Store { kv, undo })
+        Ok(Store { kv, undo, settled: AtomicU32::new(0) })
     }
 
     /// Nur lesend an bestehende Tabellen haengen (Vergleichswerkzeug): legt nichts an
     pub fn open_ro(env: &Env, r: &RoTxn) -> Result<Store, String> {
         let kv = env.open_database(r, Some("ord")).map_err(e)?.ok_or("ord: Tabelle fehlt")?;
         let undo = env.open_database(r, Some("ord_undo")).map_err(e)?.ok_or("ord_undo: Tabelle fehlt")?;
-        Ok(Store { kv, undo })
+        Ok(Store { kv, undo, settled: AtomicU32::new(0) })
     }
 
     pub fn get(&self, r: &RoTxn, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
@@ -137,7 +140,21 @@ impl Store {
     }
     /// Aenderungen fuer den Block an `height` (mit Rueckweg)
     pub fn batch<'a, 't>(&'a self, w: &'a mut RwTxn<'t>, height: u32) -> Batch<'a, 't> {
-        Batch { s: self, w, height, seq: 0 }
+        let log = height > self.settled.load(Ordering::Relaxed);
+        Batch { s: self, w, height, seq: 0, log }
+    }
+
+    /// Plan Schritt 10.2: Bloecke bis `height` brauchen keinen Rueckweg (kein Reorg kommt dorthin)
+    pub fn set_settled(&self, height: u32) {
+        self.settled.store(height, Ordering::Relaxed);
+    }
+
+    /// Ein gesetzter Block (ohne Rueckweg) bekommt diese Marke im Rueckweg, damit ein Zuruecknehmen laut scheitert statt
+    /// still nichts zu tun: Schluessel Hoehe + u32::MAX, leerer Wert. forget_block raeumt sie mit weg.
+    fn mark_settled(&self, w: &mut RwTxn, height: u32) -> Result<(), String> {
+        let mut k = height.to_be_bytes().to_vec();
+        k.extend_from_slice(&u32::MAX.to_be_bytes());
+        self.undo.put(w, &k, &[]).map_err(e)
     }
 
     /// Den Rueckweg eines alten Blocks vergessen (tiefer als der Index zuruecknehmen kann, braucht ihn keiner)
@@ -150,12 +167,26 @@ impl Store {
         Ok(())
     }
 
+    /// Alle Rueckweg-Zeilen (nur Tests: Plan Schritt 10.2)
+    #[cfg(test)]
+    pub fn kv_entries(&self, r: &RoTxn) -> Vec<(Vec<u8>, Vec<u8>)> {
+        self.kv.iter(r).unwrap().map(|x| x.map(|(k, v)| (k.to_vec(), v.to_vec())).unwrap()).collect()
+    }
+
+    #[cfg(test)]
+    pub fn undo_entries(&self, r: &RoTxn) -> Vec<(Vec<u8>, Vec<u8>)> {
+        self.undo.iter(r).unwrap().map(|x| x.map(|(k, v)| (k.to_vec(), v.to_vec())).unwrap()).collect()
+    }
+
     /// Den Block an `height` zuruecknehmen: die alten Werte rueckwaerts zurueckschreiben
     pub fn undo_block(&self, w: &mut RwTxn, height: u32) -> Result<(), String> {
         let pre = height.to_be_bytes();
         let mut log = Vec::new();
         for x in self.undo.prefix_iter(w, &pre).map_err(e)? {
             let (k, v) = x.map_err(e)?;
+            if k.len() == 8 && k[4..] == u32::MAX.to_be_bytes() {
+                return Err(format!("ord: Block {height} wurde ohne Rueckweg eingetragen (gesetzt); ein so tiefer Reorg braucht einen Neuaufbau"));
+            }
             log.push((k.to_vec(), v.to_vec()));
         }
         for (k, v) in log.iter().rev() {
@@ -201,6 +232,8 @@ pub struct Batch<'a, 't> {
     pub w: &'a mut RwTxn<'t>,
     height: u32,
     seq: u32,
+    /// false: der Block ist gesetzt, kein Rueckweg (nur die Marke beim ersten Schreiben)
+    log: bool,
 }
 
 impl Batch<'_, '_> {
@@ -223,6 +256,13 @@ impl Batch<'_, '_> {
     }
 
     fn log(&mut self, key: &[u8]) -> Result<(), String> {
+        if !self.log {
+            if self.seq == 0 && self.height > 0 {
+                self.s.mark_settled(self.w, self.height)?;
+                self.seq = 1;
+            }
+            return Ok(());
+        }
         let old = self.s.kv.get(self.w, key).map_err(e)?.map(|v| v.to_vec());
         let mut k = self.height.to_be_bytes().to_vec();
         k.extend_from_slice(&self.seq.to_be_bytes());

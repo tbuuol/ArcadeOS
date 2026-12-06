@@ -20,6 +20,9 @@ use chaind_ord::index::OrdSink;
 use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
+/// Blocks the index may be behind the headers and still answer (as the relay, core/src/relay.rs MAX_LAG)
+const MAX_LAG: u32 = 6;
+
 pub struct Ltc;
 
 impl ChainModule for Ltc {
@@ -135,6 +138,8 @@ fn shared_list(omni: bool, ord: bool) -> &'static [&'static str] {
         }
         if ord {
             l.extend(chaind_ord::rpc::METHODS.iter().copied());
+            // ord-metaprotocols (LTC-20, .ltc, .litemap; plan step 10.5): their names are built once, kept for the process
+            l.extend(chaind_ord::meta::rpc::methods().into_iter().map(|m| &*Box::leak(m.into_boxed_str())));
         }
         l
     }
@@ -151,6 +156,11 @@ impl ChainRpc for LtcRpc {
                 chaind_ord::rpc::call(ord, &OrdView(self), method, p)
             }
             _ => {
+                if let Some(ord) = self.ord.as_ref() {
+                    if let Some(r) = chaind_ord::meta::rpc::call(ord, &OrdView(self), method, p) {
+                        return Some(r);
+                    }
+                }
                 let omni = self.omni.as_ref()?;
                 chaind_omni::rpc::call(omni, &OmniView(self), method, p)
             }
@@ -171,11 +181,8 @@ struct OmniView<'a>(&'a LtcRpc);
 
 impl chaind_omni::rpc::OmniChain for OmniView<'_> {
     fn ready(&self) -> Result<(), RpcError> {
-        // as getaddresscoins: until the chain is Live the index (and the Omni state) is empty
-        if !self.0.view.is_live() {
-            return Err((-28, "the chain is still in its first sync (stage init): no index yet".into()));
-        }
-        Ok(())
+        // as getaddresscoins: only Live and caught up (plan step 10.4: no partial states during a rebuild)
+        self.0.ready()
     }
     fn tip(&self) -> u32 {
         self.0.idx.indexed()
@@ -206,11 +213,8 @@ struct OrdView<'a>(&'a LtcRpc);
 
 impl chaind_ord::rpc::OrdChain for OrdView<'_> {
     fn ready(&self) -> Result<(), RpcError> {
-        // as getaddresscoins: until the chain is Live the index (and the Ordinals state) is empty
-        if !self.0.view.is_live() {
-            return Err((-28, "the chain is still in its first sync (stage init): no index yet".into()));
-        }
-        Ok(())
+        // as getaddresscoins: only Live and caught up (plan step 10.4: no partial states during a rebuild)
+        self.0.ready()
     }
     fn tip(&self) -> u32 {
         self.0.idx.indexed()
@@ -272,6 +276,20 @@ impl chaind_ord::rpc::OrdChain for OrdView<'_> {
 }
 
 impl LtcRpc {
+    /// Whether the index may answer: the chain is Live and the index at most MAX_LAG blocks behind the headers (as the
+    /// relay's check, core/src/relay.rs). Before that it is empty or a partial state (a rebuild runs for days): an error,
+    /// never an answer that would read as "no money" or "no inscription" (plan step 10.4).
+    fn ready(&self) -> Result<(), RpcError> {
+        if !self.view.is_live() {
+            return Err((-28, "the chain is still in its first sync (stage init): no index yet".into()));
+        }
+        let (at, htip) = (self.idx.indexed(), self.view.htip());
+        if at + MAX_LAG < htip {
+            return Err((-28, format!("the index is at block {at}, the headers at {htip}: still catching up")));
+        }
+        Ok(())
+    }
+
     /// The coins of an address (or a list of them), from the index: as chaind's first generation answered it
     /// (`{"height", "coins": [{address, txid, vout, sats, height, confirmations, coinbase, scriptPubKey}]}`), so the
     /// arcade's services read it unchanged. `height` is the block the index is at. Until the chain is Live the index is
@@ -282,9 +300,7 @@ impl LtcRpc {
             Some(Value::Array(v)) => v.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
             _ => return Err((-8, "address or list of addresses".into())),
         };
-        if !self.view.is_live() {
-            return Err((-28, "the chain is still in its first sync (stage init): no index yet".into()));
-        }
+        self.ready()?;
         // with the mempool (unless the second parameter is false): a coin an unconfirmed transaction spends is left out,
         // one it pays is in with 0 confirmations, as chaind 0.1 answered
         let with_mempool = p.get(1).and_then(|v| v.as_bool()).unwrap_or(true);
@@ -488,7 +504,8 @@ mod tests {
         let idx = Arc::new(index::Index::open_with(&d, sinks).unwrap());
         let rpc = LtcRpc { view, idx, omni: Some(omni), ord: Some(ord), started: SystemTime::now() };
         let shared = rpc.shared();
-        assert_eq!(shared.len(), 1 + chaind_omni::rpc::METHODS.len() + chaind_ord::rpc::METHODS.len());
+        assert_eq!(shared.len(), 1 + chaind_omni::rpc::METHODS.len() + chaind_ord::rpc::METHODS.len() + chaind_ord::meta::rpc::methods().len());
+        assert!(shared.contains(&"ltc20_block_height") && shared.contains(&"ordmeta_status") && shared.contains(&"litemaps_state_hash"));
         assert!(shared.contains(&"getaddresscoins") && shared.contains(&"omni_getinfo") && shared.contains(&"ord_status") && shared.contains(&"ord_outputs_address"));
         // stage Init: both answer with an error, as getaddresscoins
         assert_eq!(rpc.call("ord_status", &[]).unwrap().unwrap_err().0, -28);
@@ -498,6 +515,16 @@ mod tests {
         assert_eq!((s["chain"].clone(), s["sat_index"].clone(), s["rune_index"].clone(), s["address_index"].clone()), (json!("mainnet"), json!(true), json!(true), json!(true)));
         assert!(rpc.call("omni_getinfo", &[]).unwrap().is_ok());
         assert!(rpc.call("ord_nosuchmethod", &[]).is_none() && rpc.call("getblockcount", &[]).is_none());
+        // the meta methods answer (read only)
+        assert!(rpc.call("ltc20_block_height", &[]).is_some());
+        // plan step 10.4: more than 6 blocks behind the headers (a rebuild): -28, no partial state; at 6 behind it answers
+        progress.htip.store(7, Ordering::SeqCst);
+        assert_eq!(rpc.call("ord_status", &[]).unwrap().unwrap_err().0, -28);
+        assert_eq!(rpc.call("omni_getinfo", &[]).unwrap().unwrap_err().0, -28);
+        assert_eq!(rpc.call("ltc20_block_height", &[]).unwrap().unwrap_err().0, -28);
+        assert_eq!(rpc.call("getaddresscoins", &[json!("LTceXoduS2cetpWJSe47M25i5oKjEccN1h")]).unwrap().unwrap_err().0, -28);
+        progress.htip.store(6, Ordering::SeqCst);
+        assert!(rpc.call("ord_status", &[]).unwrap().is_ok());
         // without Ordinals (tLTC): no ord_* methods
         let rpc = LtcRpc { ord: None, ..rpc };
         assert!(rpc.call("ord_status", &[]).is_none());

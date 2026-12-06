@@ -13,6 +13,8 @@ mod rpc;
 mod runes;
 mod sats;
 mod addresses;
+mod settled;
+mod mweb;
 
 use super::entry::{unbound_outpoint, InscriptionEntry, OutPoint, SatPoint, Statistic};
 use super::{Heights, OrdSink, REGTEST};
@@ -196,6 +198,8 @@ pub struct Context {
   addresses: bool,
   /// ord's Chain (fuer OrdChain::chain in den RPC-Tests)
   chain: Chain,
+  /// Plan Schritt 10.2: so viele Bloecke liegen die Koepfe vor dem Index (gesetzte Bloecke ohne Rueckweg)
+  ahead: std::cell::Cell<u32>,
 }
 
 impl Drop for Context {
@@ -272,6 +276,7 @@ impl Context {
       state: RefCell::new(State { blocks: vec![Vec::new()], mempool: Vec::new(), nonce: 0 }),
       chain: Chain::Regtest,
       addresses: false,
+      ahead: std::cell::Cell::new(0),
     }
   }
 
@@ -393,7 +398,7 @@ impl Context {
     let b = Block::parse_with(&raw, &test_params().format).unwrap();
     self.store.put_header(h, &b.id, &b.header).unwrap();
     self.store.put_block(h, &raw).unwrap();
-    self.progress.htip.store(h, Ordering::SeqCst);
+    self.progress.htip.store(h + self.ahead.get(), Ordering::SeqCst);
     self.progress.stored.store(h, Ordering::SeqCst);
     assert!(self.wait_index(h), "der Index kam nicht ueber Block {h}");
     self.state.borrow_mut().blocks.push(b.txs.clone());

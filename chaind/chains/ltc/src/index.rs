@@ -31,6 +31,9 @@ pub const UNDO_KEEP: u32 = 300;
 /// Blocks in one write transaction, and the longest one runs.
 const BATCH_BLOCKS: u32 = 2000;
 const BATCH_TIME: Duration = Duration::from_secs(5);
+/// Weit unter der gesetzten Hoehe (Aufholen, Neuaufbau): grosse Stapel, ein Absturz verliert hoechstens einen
+const BULK_BLOCKS: u32 = 50_000;
+const BULK_TIME: Duration = Duration::from_secs(60);
 /// What a batch holds from the pool while it works.
 const LEASE: u64 = 32 << 20;
 
@@ -171,7 +174,7 @@ impl Index {
         let path = dir.join("index.lmdb");
         std::fs::create_dir_all(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         // address space, not memory; WRITE_MAP: what is dirty is page cache the kernel can take back
-        let env = unsafe { EnvOpenOptions::new().map_size(64 << 30).max_dbs(32).flags(EnvFlags::WRITE_MAP).open(&path) }.map_err(|e| format!("lmdb: {e}"))?;
+        let env = unsafe { EnvOpenOptions::new().map_size(128 << 30).max_dbs(32).flags(EnvFlags::WRITE_MAP).open(&path) }.map_err(|e| format!("lmdb: {e}"))?;
         let mut w = env.write_txn().map_err(|e| e.to_string())?;
         let e = |x: heed::Error| x.to_string();
         let meta = env.create_database(&mut w, Some("meta")).map_err(e)?;
@@ -456,12 +459,21 @@ pub fn run(view: ChainView, idx: std::sync::Arc<Index>) {
         }
         let live_at = view.live_at();
         let t0 = Instant::now();
+        // Plan Schritt 10.2 (wie ord's Savepoints nur nahe der Spitze, arcade-v1's settled height): Bloecke bis
+        // Kopf-Spitze − UNDO_KEEP erreicht kein Reorg mehr; die Sinks schreiben fuer sie keinen Rueckweg. Weit darunter
+        // (Aufholen, Neuaufbau) wird in grossen Stapeln geschrieben: eine LMDB-Seite, die viele Bloecke aendern, geht
+        // dann einmal statt einmal je Stapel auf die Platte (arcade-v1 INDEXINIT 2.5: die Kosten sind Seiten je Commit).
+        let settled = view.htip().saturating_sub(UNDO_KEEP);
+        for s in &idx.sinks {
+            s.set_settled(settled);
+        }
+        let (batch_blocks, batch_time) = if indexed + BATCH_BLOCKS < settled { (BULK_BLOCKS, BULK_TIME) } else { (BATCH_BLOCKS, BATCH_TIME) };
         let mut confirmed: Vec<Block> = Vec::new();
         let result = (|| -> Result<u32, String> {
             let mut w = idx.env.write_txn().map_err(|e| e.to_string())?;
             let mut h = indexed;
             let mut n = 0;
-            while h < stored && n < BATCH_BLOCKS && t0.elapsed() < BATCH_TIME && !view.stopping() {
+            while h < stored && n < batch_blocks && t0.elapsed() < batch_time && !view.stopping() {
                 let next = h + 1;
                 let Some(raw) = view.block(next) else { break };
                 let b = Block::parse_with(&raw, &view.params.format).map_err(|e| format!("block {next} on disk does not parse: {e}"))?;
