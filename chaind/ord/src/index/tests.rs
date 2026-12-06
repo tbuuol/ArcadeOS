@@ -240,7 +240,9 @@ impl Context {
       Some(chain) => ord.with_meta(chain.meta_network(), crate::meta::config::ProtocolProfile::Standard).unwrap(),
       None => ord,
     });
-    let i = Arc::new(Index::open_with(&dir, vec![ord.clone() as Arc<dyn BlockSink>]).unwrap());
+    // wie ltcmain (Schritt 9): Omni (hier OmniLite-Regtest) laeuft im selben Durchlauf mit
+    let omni = Arc::new(chaind_omni::state::OmniSink::new(&chaind_omni::params::OMNILITE_LTCREGTEST));
+    let i = Arc::new(Index::open_with(&dir, vec![ord.clone() as Arc<dyn BlockSink>, omni as Arc<dyn BlockSink>]).unwrap());
     let store = Arc::new(ChainStore::open(&dir.join("blocks")).unwrap());
     let progress = Arc::new(Progress::default());
     progress.live.store(true, Ordering::SeqCst);

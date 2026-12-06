@@ -179,6 +179,19 @@ impl Index {
         let addr = env.database_options().types::<Bytes, Bytes>().name("addr").flags(DatabaseFlags::DUP_SORT).create(&mut w).map_err(e)?;
         let ids = env.create_database(&mut w, Some("ids")).map_err(e)?;
         let undo = env.create_database(&mut w, Some("undo")).map_err(e)?;
+        // A sink reads every block from its start on (Ord from genesis, Omni from its start). An index that already
+        // holds blocks without a sink's table would let it begin at the tip and give wrong answers: refuse, it needs a
+        // rebuild (the index directory moved aside). The table carries the sink's name ("ord", "omni").
+        let indexed = meta.get(&w, &b"indexed"[..]).map_err(e)?.and_then(|v| <[u8; 4]>::try_from(v).ok()).map(u32::from_be_bytes).unwrap_or(0);
+        for s in &sinks {
+            if indexed > 0 && env.open_database::<Bytes, Bytes>(&w, Some(s.name())).map_err(e)?.is_none() {
+                return Err(format!(
+                    "{}: the index already holds blocks up to {indexed} without this table; it needs a rebuild (move {} aside)",
+                    s.name(),
+                    path.display()
+                ));
+            }
+        }
         for s in &sinks {
             s.open(&env, &mut w).map_err(|x| format!("{}: {x}", s.name()))?;
         }

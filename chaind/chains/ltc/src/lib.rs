@@ -16,7 +16,9 @@ use chaind_core::module::{ChainRpc, ModuleRun, RpcError};
 use chaind_core::{ChainModule, ChainView};
 use serde_json::{json, Value};
 use chaind_omni::state::OmniSink;
+use chaind_ord::index::OrdSink;
 use std::sync::{Arc, OnceLock};
+use std::time::SystemTime;
 
 pub struct Ltc;
 
@@ -37,21 +39,38 @@ impl ChainModule for Ltc {
 
     fn start(&self, chain: &str, view: ChainView, _conf: &ChainConf) -> Result<ModuleRun, String> {
         // Omni (OmniLite 0.18.1 rules) runs in the index pass: on tLTC (plan step 8, live comparison with omnilited;
-        // user 2026-12-02: one full index rebuild) and on the local regtest. Not on ltcmain.
+        // user 2026-12-02: one full index rebuild), on the local regtest and, with Ordinals in the same pass, on ltcmain
+        // (ordinals plan step 9, 2026-12-06: one rebuild for both).
         let mut sinks: Vec<Arc<dyn chaind_core::sink::BlockSink>> = Vec::new();
         let omni = match chain {
+            "ltcmain" => Some(&chaind_omni::params::OMNILITE_LTC),
             "ltctest" => Some(&chaind_omni::params::OMNILITE_LTCTEST),
             "ltcregtest" => Some(&chaind_omni::params::OMNILITE_LTCREGTEST),
             _ => None,
         };
+        // Ordinals on ltcmain: everything ord does (inscriptions, runes, sat index; the address index is chaind's addr
+        // table) plus ord20-indexer's protocols with profile standard (LTC-20, .ltc, .litemap)
+        let mut ord = None;
+        if chain == "ltcmain" {
+            let s = Arc::new(ord_mainnet()?);
+            sinks.push(s.clone());
+            ord = Some(s);
+        }
         let mut sink = None;
         if let Some(net) = omni {
             let s = Arc::new(chaind_omni::state::OmniSink::new(net));
             sinks.push(s.clone());
             sink = Some(s);
         }
-        start_index_with(view, sinks, sink)
+        start_index_with(view, sinks, sink, ord)
     }
+}
+
+/// The Ordinals sink of ltcmain (ord-litecoin mainnet heights, ord --index-runes --index-sats, metaprotocols standard)
+fn ord_mainnet() -> Result<OrdSink, String> {
+    OrdSink::with_runes(chaind_ord::index::LTC_MAINNET, chaind_ord::runes::Network::Bitcoin)
+        .with_sats()
+        .with_meta(chaind_ord::meta::config::Network::Mainnet, chaind_ord::meta::config::ProtocolProfile::Standard)
 }
 
 /// chaind chain module: Bitcoin, for now `btctest` (testnet4, user 2026-12-01: "tBTC"). Bitcoin is what Litecoin was
@@ -79,15 +98,16 @@ impl ChainModule for Btc {
         if chain == "btcregtest" {
             sinks.push(Arc::new(chaind_omni::state::OmniSink::new(&chaind_omni::params::OMNI_BTCREGTEST)));
         }
-        start_index_with(view, sinks, None)
+        start_index_with(view, sinks, None, None)
     }
 }
 
-/// As `start_index`, with extra indexes in the same pass (Omni). `omni`: the Omni sink among them, for its RPC.
-fn start_index_with(view: ChainView, sinks: Vec<Arc<dyn chaind_core::sink::BlockSink>>, omni: Option<Arc<OmniSink>>) -> Result<ModuleRun, String> {
+/// As `start_index`, with extra indexes in the same pass (Omni, Ordinals). `omni`, `ord`: those sinks among them, for
+/// their RPC.
+fn start_index_with(view: ChainView, sinks: Vec<Arc<dyn chaind_core::sink::BlockSink>>, omni: Option<Arc<OmniSink>>, ord: Option<Arc<OrdSink>>) -> Result<ModuleRun, String> {
     let idx = Arc::new(index::Index::open_with(&view.dir, sinks)?);
     let name = format!("{}-idx", view.chain);
-    let rpc = Arc::new(LtcRpc { view: view.clone(), idx: idx.clone(), omni });
+    let rpc = Arc::new(LtcRpc { view: view.clone(), idx: idx.clone(), omni, ord, started: SystemTime::now() });
     let idx_for_coins = idx.clone();
     let h = std::thread::Builder::new().name(name).spawn(move || index::run(view, idx)).map_err(|e| e.to_string())?;
     Ok(ModuleRun { handles: vec![h], rpc: Some(rpc), coins: Some(Arc::new(index::Coins(idx_for_coins))) })
@@ -99,19 +119,37 @@ struct LtcRpc {
     idx: Arc<index::Index>,
     /// on a chain with Omni: the sink in the index pass, for the omni_* methods (chaind_omni::rpc)
     omni: Option<Arc<OmniSink>>,
+    /// on ltcmain: the Ordinals sink in the index pass, for the ord_* methods (chaind_ord::rpc)
+    ord: Option<Arc<OrdSink>>,
+    /// when the module started (ord_status: started)
+    started: SystemTime,
 }
 
-/// The share port's list on a chain with Omni: getaddresscoins and every omni_* method (all read only; the
-/// createpayload ones only build bytes, omni_dryrun throws its write away)
-fn shared_with_omni() -> &'static [&'static str] {
-    static L: OnceLock<Vec<&'static str>> = OnceLock::new();
-    L.get_or_init(|| std::iter::once("getaddresscoins").chain(chaind_omni::rpc::METHODS.iter().copied()).collect())
+/// The share port's list: getaddresscoins, on a chain with Omni every omni_* method (all read only; the createpayload
+/// ones only build bytes, omni_dryrun throws its write away), on a chain with Ordinals every ord_* method (read only)
+fn shared_list(omni: bool, ord: bool) -> &'static [&'static str] {
+    fn build(omni: bool, ord: bool) -> Vec<&'static str> {
+        let mut l = vec!["getaddresscoins"];
+        if omni {
+            l.extend(chaind_omni::rpc::METHODS.iter().copied());
+        }
+        if ord {
+            l.extend(chaind_ord::rpc::METHODS.iter().copied());
+        }
+        l
+    }
+    static L: [OnceLock<Vec<&'static str>>; 4] = [OnceLock::new(), OnceLock::new(), OnceLock::new(), OnceLock::new()];
+    L[usize::from(omni) + 2 * usize::from(ord)].get_or_init(|| build(omni, ord))
 }
 
 impl ChainRpc for LtcRpc {
     fn call(&self, method: &str, p: &[Value]) -> Option<Result<Value, RpcError>> {
         match method {
             "getaddresscoins" => Some(self.address_coins(p)),
+            m if m.starts_with("ord_") => {
+                let ord = self.ord.as_ref()?;
+                chaind_ord::rpc::call(ord, &OrdView(self), method, p)
+            }
             _ => {
                 let omni = self.omni.as_ref()?;
                 chaind_omni::rpc::call(omni, &OmniView(self), method, p)
@@ -119,15 +157,11 @@ impl ChainRpc for LtcRpc {
         }
     }
 
-    /// For the box's other services on the share port (no cookie, reads only): the coins of an address, and on a
-    /// chain with Omni the omni_* methods (the arcade page's token tab, 2026-12-06). The arcade page shows the balance on
-    /// this chain with getaddresscoins (2026-12-01).
+    /// For the box's other services on the share port (no cookie, reads only): the coins of an address, on a chain with
+    /// Omni the omni_* methods (the arcade page's token tab, 2026-12-06), on ltcmain the ord_* methods (ordinals plan
+    /// step 9). The arcade page shows the balance on this chain with getaddresscoins (2026-12-01).
     fn shared(&self) -> &'static [&'static str] {
-        if self.omni.is_some() {
-            shared_with_omni()
-        } else {
-            &["getaddresscoins"]
-        }
+        shared_list(self.omni.is_some(), self.ord.is_some())
     }
 }
 
@@ -163,6 +197,77 @@ impl chaind_omni::rpc::OmniChain for OmniView<'_> {
     }
     fn params(&self) -> &'static ChainParams {
         self.0.view.params
+    }
+}
+
+/// What the ord_* methods read from the chain: the index's height, the core's block ids and raw blocks, the coins
+/// (index, then mempool) and the addr table (ord's address index, step 8 A1)
+struct OrdView<'a>(&'a LtcRpc);
+
+impl chaind_ord::rpc::OrdChain for OrdView<'_> {
+    fn ready(&self) -> Result<(), RpcError> {
+        // as getaddresscoins: until the chain is Live the index (and the Ordinals state) is empty
+        if !self.0.view.is_live() {
+            return Err((-28, "the chain is still in its first sync (stage init): no index yet".into()));
+        }
+        Ok(())
+    }
+    fn tip(&self) -> u32 {
+        self.0.idx.indexed()
+    }
+    fn chain(&self) -> &'static str {
+        match self.0.view.chain.as_str() {
+            "ltcmain" => "mainnet",
+            "ltctest" => "testnet4",
+            _ => "regtest",
+        }
+    }
+    fn block_hash(&self, height: u32) -> Option<arcade_chain::Hash256> {
+        if height > self.tip() {
+            return None;
+        }
+        self.0.view.id_at(height)
+    }
+    fn height_of(&self, hash: &arcade_chain::Hash256) -> Option<u32> {
+        // on the active chain and indexed (as getblockheader's height_on_chain)
+        let h = self.0.view.store.height_of(hash)?;
+        (h <= self.tip() && self.0.view.id_at(h).as_ref() == Some(hash)).then_some(h)
+    }
+    fn block(&self, height: u32) -> Option<arcade_chain::Block> {
+        let v = &self.0.view;
+        arcade_chain::Block::parse_with(&v.block(height)?, &v.params.format).ok()
+    }
+    fn unspent(&self, txid: &chaind_ord::inscriptions::inscription_id::Txid, vout: u32) -> Option<(u64, Vec<u8>, u32)> {
+        let id = arcade_chain::Hash256(*txid);
+        let k = chaind_core::mempool::outkey(&id, vout);
+        let mp = self.0.view.mempool.lock().unwrap();
+        if mp.spends(&k).is_some() {
+            return None;
+        }
+        if let Some(c) = self.0.idx.coin(&id, vout) {
+            return Some((c.value, c.script, self.tip().saturating_sub(c.height) + 1));
+        }
+        mp.coin(&k).map(|c| (c.value, c.script, 0))
+    }
+    fn in_index(&self, txid: &chaind_ord::inscriptions::inscription_id::Txid, vout: u32) -> bool {
+        self.0.idx.coin(&arcade_chain::Hash256(*txid), vout).is_some()
+    }
+    fn params(&self) -> &'static ChainParams {
+        self.0.view.params
+    }
+    fn address_index(&self) -> bool {
+        true
+    }
+    fn address_outputs(&self, script: &[u8]) -> Vec<(chaind_ord::inscriptions::inscription_id::Txid, u32, u64)> {
+        self.0
+            .idx
+            .utxos_of_script(script)
+            .into_iter()
+            .map(|(op, value, _, _)| (op[..32].try_into().unwrap(), u32::from_be_bytes(op[32..].try_into().unwrap()), value))
+            .collect()
+    }
+    fn started(&self) -> SystemTime {
+        self.0.started
     }
 }
 
@@ -252,7 +357,7 @@ mod tests {
         let mempool = Arc::new(std::sync::Mutex::new(chaind_core::mempool::Mempool::new("ltctest", pool.clone(), 1000)));
         let view = ChainView { chain: "ltctest".into(), params: p, dir: d.clone(), store: Arc::new(ChainStore::open(&d).unwrap()), progress: progress.clone(), mem: pool, mempool, blocks_out: Default::default() };
         let idx = Arc::new(index::Index::open(&d).unwrap());
-        let rpc = LtcRpc { view: view.clone(), idx: idx.clone(), omni: None };
+        let rpc = LtcRpc { view: view.clone(), idx: idx.clone(), omni: None, ord: None, started: SystemTime::now() };
         let mut script = vec![0x76, 0xa9, 20];
         script.extend([4u8; 20]);
         script.extend([0x88, 0xac]);
@@ -291,7 +396,7 @@ mod tests {
         let mempool = Arc::new(std::sync::Mutex::new(chaind_core::mempool::Mempool::new("ltctest", pool.clone(), 1000)));
         let view = ChainView { chain: "ltctest".into(), params: p, dir: d.clone(), store: Arc::new(ChainStore::open(&d).unwrap()), progress, mem: pool, mempool: mempool.clone(), blocks_out: Default::default() };
         let idx = Arc::new(index::Index::open(&d).unwrap());
-        let rpc = LtcRpc { view, idx: idx.clone(), omni: None };
+        let rpc = LtcRpc { view, idx: idx.clone(), omni: None, ord: None, started: SystemTime::now() };
         // P2SH of the redeem script OP_TRUE: spendable without a key, and the script check still runs for real
         let mut p2sh = vec![0xa9, 20];
         p2sh.extend(arcade_chain::hash::hash160(&[0x51]));
@@ -344,7 +449,7 @@ mod tests {
         let view = ChainView { chain: "ltctest".into(), params: p, dir: d.clone(), store: Arc::new(ChainStore::open(&d).unwrap()), progress: progress.clone(), mem: pool, mempool, blocks_out: Default::default() };
         let sink = Arc::new(OmniSink::new(&chaind_omni::params::OMNILITE_LTCTEST));
         let idx = Arc::new(index::Index::open_with(&d, vec![sink.clone() as Arc<dyn chaind_core::sink::BlockSink>]).unwrap());
-        let rpc = LtcRpc { view, idx, omni: Some(sink) };
+        let rpc = LtcRpc { view, idx, omni: Some(sink), ord: None, started: SystemTime::now() };
         let shared = rpc.shared();
         assert!(shared.contains(&"getaddresscoins") && shared.contains(&"omni_getinfo") && shared.contains(&"omni_dryrun") && shared.contains(&"omni_createpayload_anydata"));
         assert_eq!(shared.len(), 1 + chaind_omni::rpc::METHODS.len());
@@ -356,10 +461,80 @@ mod tests {
         assert_eq!(rpc.call("omni_createpayload_simplesend", &[json!(1), json!("1")]).unwrap().unwrap(), json!("00000000000000010000000005f5e100"));
         assert_eq!(rpc.call("omni_listpendingtransactions", &[]).unwrap().unwrap(), json!([]));
         assert!(rpc.call("omni_nosuchmethod", &[]).is_none() && rpc.call("getblockcount", &[]).is_none());
-        // without Omni (Bitcoin, Litecoin main): only getaddresscoins
+        // without Omni (Bitcoin): only getaddresscoins
         let rpc = LtcRpc { omni: None, ..rpc };
         assert_eq!(rpc.shared(), &["getaddresscoins"]);
         assert!(rpc.call("omni_getinfo", &[]).is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn mainnet_view(d: &std::path::Path, progress: Arc<Progress>) -> ChainView {
+        let pool = Arc::new(Pool::new(1 << 20));
+        let mempool = Arc::new(std::sync::Mutex::new(chaind_core::mempool::Mempool::new("ltcmain", pool.clone(), 1000)));
+        ChainView { chain: "ltcmain".into(), params: &LITECOIN_MAIN, dir: d.to_path_buf(), store: Arc::new(ChainStore::open(d).unwrap()), progress, mem: pool, mempool, blocks_out: Default::default() }
+    }
+
+    /// ltcmain (ordinals plan step 9): Ordinals and Omni in one index pass, ord_* and omni_* on the share port
+    #[test]
+    fn ltcmain_runs_ordinals_and_omni_in_one_pass_and_shares_both() {
+        let d = std::env::temp_dir().join(format!("chaind-ltc-main-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let progress = Arc::new(Progress::default());
+        let view = mainnet_view(&d, progress.clone());
+        let ord = Arc::new(ord_mainnet().unwrap());
+        assert!(ord.has_rune_index() && ord.has_sat_index() && ord.meta().is_some());
+        let omni = Arc::new(OmniSink::new(&chaind_omni::params::OMNILITE_LTC));
+        let sinks: Vec<Arc<dyn chaind_core::sink::BlockSink>> = vec![ord.clone(), omni.clone()];
+        let idx = Arc::new(index::Index::open_with(&d, sinks).unwrap());
+        let rpc = LtcRpc { view, idx, omni: Some(omni), ord: Some(ord), started: SystemTime::now() };
+        let shared = rpc.shared();
+        assert_eq!(shared.len(), 1 + chaind_omni::rpc::METHODS.len() + chaind_ord::rpc::METHODS.len());
+        assert!(shared.contains(&"getaddresscoins") && shared.contains(&"omni_getinfo") && shared.contains(&"ord_status") && shared.contains(&"ord_outputs_address"));
+        // stage Init: both answer with an error, as getaddresscoins
+        assert_eq!(rpc.call("ord_status", &[]).unwrap().unwrap_err().0, -28);
+        assert_eq!(rpc.call("omni_getinfo", &[]).unwrap().unwrap_err().0, -28);
+        progress.live.store(true, Ordering::SeqCst);
+        let s = rpc.call("ord_status", &[]).unwrap().unwrap();
+        assert_eq!((s["chain"].clone(), s["sat_index"].clone(), s["rune_index"].clone(), s["address_index"].clone()), (json!("mainnet"), json!(true), json!(true), json!(true)));
+        assert!(rpc.call("omni_getinfo", &[]).unwrap().is_ok());
+        assert!(rpc.call("ord_nosuchmethod", &[]).is_none() && rpc.call("getblockcount", &[]).is_none());
+        // without Ordinals (tLTC): no ord_* methods
+        let rpc = LtcRpc { ord: None, ..rpc };
+        assert!(rpc.call("ord_status", &[]).is_none());
+        assert!(!rpc.shared().contains(&"ord_status"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// An index that already holds blocks gets no new sink: it would begin at the tip (step 4 is a rebuild)
+    #[test]
+    fn a_sink_is_refused_on_an_index_that_holds_blocks_without_its_table() {
+        let d = std::env::temp_dir().join(format!("chaind-ltc-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        {
+            let idx = index::Index::open(&d).unwrap();
+            let mut w = idx.env.write_txn().unwrap();
+            idx.set_indexed(&mut w, 2_900_000).unwrap();
+            w.commit().unwrap();
+        }
+        let ord: Arc<dyn chaind_core::sink::BlockSink> = Arc::new(ord_mainnet().unwrap());
+        let omni: Arc<dyn chaind_core::sink::BlockSink> = Arc::new(OmniSink::new(&chaind_omni::params::OMNILITE_LTC));
+        for s in [ord.clone(), omni.clone()] {
+            let err = index::Index::open_with(&d, vec![s.clone()]).err().unwrap();
+            assert!(err.starts_with(&format!("{}: the index already holds blocks up to 2900000", s.name())) && err.contains("rebuild"), "{err}");
+        }
+        // a fresh index takes them, and after that (tables there) it opens again with blocks in it
+        let _ = std::fs::remove_dir_all(&d);
+        let d = std::env::temp_dir().join(format!("chaind-ltc-guard2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        {
+            let idx = index::Index::open_with(&d, vec![ord.clone(), omni.clone()]).unwrap();
+            let mut w = idx.env.write_txn().unwrap();
+            idx.set_indexed(&mut w, 5).unwrap();
+            w.commit().unwrap();
+        }
+        let ord2: Arc<dyn chaind_core::sink::BlockSink> = Arc::new(ord_mainnet().unwrap());
+        let omni2: Arc<dyn chaind_core::sink::BlockSink> = Arc::new(OmniSink::new(&chaind_omni::params::OMNILITE_LTC));
+        assert!(index::Index::open_with(&d, vec![ord2, omni2]).is_ok());
         let _ = std::fs::remove_dir_all(&d);
     }
 }

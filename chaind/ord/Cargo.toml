@@ -29,3 +29,5 @@ sha2 = "0.10"
 
 [dev-dependencies]
 chaind-ltc = { path = "../chains/ltc" }
+# Omni im selben Index-Durchlauf (Schritt 9: ltcmain fuehrt beide; jeder Ord-Test laeuft mit OmniLite-Regtest daneben)
+chaind-omni = { path = "../omni" }

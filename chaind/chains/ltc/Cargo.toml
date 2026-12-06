@@ -10,5 +10,6 @@ publish = false
 chaind-core = { path = "../../core" }
 arcade-chain = { path = "../../vendor/arcade-chain" }
 chaind-omni = { path = "../../omni" }
+chaind-ord = { path = "../../ord" }
 heed = "0.20"
 serde_json = "1"

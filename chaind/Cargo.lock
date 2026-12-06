@@ -167,6 +167,7 @@ dependencies = [
  "arcade-chain",
  "chaind-core",
  "chaind-omni",
+ "chaind-ord",
  "heed",
  "serde_json",
 ]
@@ -193,6 +194,7 @@ dependencies = [
  "brotli-decompressor",
  "chaind-core",
  "chaind-ltc",
+ "chaind-omni",
  "ciborium",
  "heed",
  "hex",
