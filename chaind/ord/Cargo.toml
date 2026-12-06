@@ -1,0 +1,22 @@
+[package]
+name = "chaind-ord"
+version = "0.1.0"
+edition = "2021"
+description = "Ordinals (ord-litecoin 0.29.1: sats, inscriptions, runes; ord20-indexer: LTC-20, .ltc, .litemap) inside the chaind index, ported line by line"
+license = "MIT"
+publish = false
+
+[dependencies]
+chaind-core = { path = "../core" }
+arcade-chain = { path = "../vendor/arcade-chain" }
+heed = "0.20"
+# Entpacker wie in ord-litecoin 0.29.1 (Cargo.lock): Brotli (brotli::Decompressor = brotli-decompressor), CBOR, Regex
+brotli-decompressor = "=6.0.1"
+ciborium = "=0.2.2"
+regex = "=1.13.1"
+# Properties (Galerie, Attribute) dekodiert ord mit minicbor-Derive: gleiche Versionen fuer gleiche Dekodierung
+minicbor = { version = "=2.3.1", features = ["alloc", "derive", "half"] }
+minicbor-derive = "=0.19.5"
+
+[dev-dependencies]
+chaind-ltc = { path = "../chains/ltc" }

@@ -1,0 +1,231 @@
+//! Lese-Seite des Index (ord src/index.rs: get_inscription_entry, get_inscription_satpoint_by_id, inscription_exists,
+//! get_inscription_by_id, get_inscriptions_for_output, get_inscriptions_paginated, get_parents_by_inscription_id,
+//! statistic). Grundlage fuer die JSON-Methoden (Schritt 3) und fuer die portierten Tests.
+
+use super::entry::{key, InscriptionEntry, OutPoint, SatPoint, Statistic};
+use super::updater::parse_inscriptions;
+use super::OrdSink;
+use crate::inscriptions::{Inscription, InscriptionId, ParsedEnvelope};
+use chaind_core::sink::BlockSource;
+use heed::RoTxn;
+
+type R<T> = Result<T, String>;
+
+fn e(x: heed::Error) -> String {
+  x.to_string()
+}
+
+fn be_u32(v: &[u8]) -> R<u32> {
+  v.try_into().map(u32::from_be_bytes).map_err(|_| "ord: Zahl unlesbar".to_string())
+}
+
+impl OrdSink {
+  /// Lesend auf den Tabellen arbeiten
+  pub fn read<T>(&self, f: impl FnOnce(&RoTxn, &super::store::Store) -> R<T>) -> R<T> {
+    let (env, store) = self.db()?;
+    let r = env.read_txn().map_err(e)?;
+    f(&r, store)
+  }
+
+  pub fn sequence_number(&self, inscription_id: InscriptionId) -> R<Option<u32>> {
+    self.read(|r, s| s.get(r, &key::id(&inscription_id))?.map(|v| be_u32(&v)).transpose())
+  }
+
+  fn entry_by_sequence_number(r: &RoTxn, s: &super::store::Store, sequence_number: u32) -> R<InscriptionEntry> {
+    let v = s.get(r, &key::entry(sequence_number))?.ok_or_else(|| format!("ord: Inscription {sequence_number} fehlt"))?;
+    InscriptionEntry::load(&v).ok_or_else(|| format!("ord: Inscription {sequence_number} unlesbar"))
+  }
+
+  pub fn get_inscription_entry(&self, inscription_id: InscriptionId) -> R<Option<InscriptionEntry>> {
+    self.read(|r, s| {
+      let Some(sequence_number) = s.get(r, &key::id(&inscription_id))?.map(|v| be_u32(&v)).transpose()? else {
+        return Ok(None);
+      };
+      s.get(r, &key::entry(sequence_number))?
+        .map(|v| InscriptionEntry::load(&v).ok_or_else(|| "ord: Eintrag unlesbar".to_string()))
+        .transpose()
+    })
+  }
+
+  pub fn get_inscription_satpoint_by_id(&self, inscription_id: InscriptionId) -> R<Option<SatPoint>> {
+    self.read(|r, s| {
+      let Some(sequence_number) = s.get(r, &key::id(&inscription_id))?.map(|v| be_u32(&v)).transpose()? else {
+        return Ok(None);
+      };
+      s.get(r, &key::satpoint(sequence_number))?
+        .map(|v| SatPoint::load(&v).ok_or_else(|| "ord: SatPoint unlesbar".to_string()))
+        .transpose()
+    })
+  }
+
+  pub fn inscription_exists(&self, inscription_id: InscriptionId) -> R<bool> {
+    Ok(self.sequence_number(inscription_id)?.is_some())
+  }
+
+  /// Wo die Tx mit neuen Inscriptions liegt (Hoehe, Position im Block)
+  pub fn transaction_location(&self, txid: &[u8; 32]) -> R<Option<(u32, u32)>> {
+    self.read(|r, s| {
+      Ok(s.get(r, &key::tx(txid))?.and_then(|v| Some((be_u32(v.get(..4)?).ok()?, be_u32(v.get(4..8)?).ok()?))))
+    })
+  }
+
+  /// get_inscription_by_id: die Tx aus dem Rohblock (statt get_transaction per RPC/txindex)
+  pub fn get_inscription_by_id(&self, inscription_id: InscriptionId, blocks: &dyn BlockSource) -> R<Option<Inscription>> {
+    if !self.inscription_exists(inscription_id)? {
+      return Ok(None);
+    }
+
+    let Some((height, position)) = self.transaction_location(&inscription_id.txid)? else {
+      return Ok(None);
+    };
+    let Some(block) = blocks.block(height) else {
+      return Ok(None);
+    };
+    let Some(tx) = block.txs.get(position as usize) else {
+      return Ok(None);
+    };
+    if tx.txid.0 != inscription_id.txid {
+      return Err(format!("ord: Tx {height}/{position} ist nicht die erwartete"));
+    }
+    let witnesses: Vec<&[Vec<u8>]> = tx.inputs.iter().map(|i| i.witness.as_slice()).collect();
+    Ok(ParsedEnvelope::from_witnesses(&witnesses).into_iter().nth(inscription_id.index as usize).map(|envelope| envelope.payload))
+  }
+
+  /// inscriptions_on_output (mit index_inscriptions): nach Sequenznummer sortiert
+  pub fn get_inscriptions_on_output_with_satpoints(&self, outpoint: OutPoint) -> R<Option<Vec<(SatPoint, InscriptionId)>>> {
+    self.read(|r, s| {
+      let Some(utxo_entry) = s.get(r, &key::utxo(&outpoint))? else {
+        return Ok(Some(Vec::new()));
+      };
+
+      let mut inscriptions = parse_inscriptions(&utxo_entry)?;
+
+      inscriptions.sort_by_key(|(sequence_number, _)| *sequence_number);
+
+      inscriptions
+        .into_iter()
+        .map(|(sequence_number, offset)| {
+          let entry = Self::entry_by_sequence_number(r, s, sequence_number)?;
+          let satpoint = SatPoint { outpoint, offset };
+          Ok((satpoint, entry.id))
+        })
+        .collect::<R<_>>()
+        .map(Some)
+    })
+  }
+
+  pub fn get_inscriptions_for_output(&self, outpoint: OutPoint) -> R<Option<Vec<InscriptionId>>> {
+    let Some(inscriptions) = self.get_inscriptions_on_output_with_satpoints(outpoint)? else {
+      return Ok(None);
+    };
+
+    Ok(Some(inscriptions.iter().map(|(_satpoint, inscription_id)| *inscription_id).collect()))
+  }
+
+  pub fn get_inscriptions_paginated(&self, page_size: u32, page_index: u32) -> R<(Vec<InscriptionId>, bool)> {
+    self.read(|r, s| {
+      let last = match s.prefix_rev(r, b"S", 1)?.into_iter().next() {
+        Some((k, _)) => be_u32(&k[1..])?,
+        None => 0,
+      };
+
+      let start = last.saturating_sub(page_size.saturating_mul(page_index));
+
+      let end = start.saturating_sub(page_size);
+
+      let mut inscriptions = Vec::new();
+      for n in (end..=start).rev() {
+        if let Some(v) = s.get(r, &key::entry(n))? {
+          inscriptions.push(InscriptionEntry::load(&v).ok_or("ord: Eintrag unlesbar")?.id);
+        }
+      }
+
+      let more = u32::try_from(inscriptions.len()).unwrap_or(u32::MAX) > page_size;
+
+      if more {
+        inscriptions.pop();
+      }
+
+      Ok((inscriptions, more))
+    })
+  }
+
+  pub fn get_parents_by_inscription_id(&self, inscription_id: InscriptionId) -> R<Vec<InscriptionId>> {
+    self.read(|r, s| {
+      let sequence_number = be_u32(&s.get(r, &key::id(&inscription_id))?.ok_or("ord: Inscription unbekannt")?)?;
+      let parent_sequences = Self::entry_by_sequence_number(r, s, sequence_number)?.parents;
+      parent_sequences
+        .into_iter()
+        .map(|parent_sequence_number| Ok(Self::entry_by_sequence_number(r, s, parent_sequence_number)?.id))
+        .collect()
+    })
+  }
+
+  pub fn get_inscription_id_by_inscription_number(&self, inscription_number: i32) -> R<Option<InscriptionId>> {
+    self.read(|r, s| {
+      let Some(sequence_number) = s.get(r, &key::number(inscription_number))?.map(|v| be_u32(&v)).transpose()? else {
+        return Ok(None);
+      };
+      s.get(r, &key::entry(sequence_number))?
+        .map(|v| InscriptionEntry::load(&v).map(|e| e.id).ok_or_else(|| "ord: Eintrag unlesbar".to_string()))
+        .transpose()
+    })
+  }
+
+  pub fn get_children_by_inscription_id(&self, inscription_id: InscriptionId) -> R<Vec<InscriptionId>> {
+    let Some(sequence_number) = self.sequence_number(inscription_id)? else {
+      return Ok(Vec::new());
+    };
+
+    self.get_children_by_sequence_number_paginated(sequence_number, usize::MAX, 0).map(|(children, _more)| children)
+  }
+
+  /// SEQUENCE_NUMBER_TO_CHILDREN (Multimap: Kinder nach Sequenznummer sortiert)
+  pub fn get_children_by_sequence_number_paginated(
+    &self,
+    sequence_number: u32,
+    page_size: usize,
+    page_index: usize,
+  ) -> R<(Vec<InscriptionId>, bool)> {
+    self.read(|r, s| {
+      let mut children = s
+        .prefix(r, &key::child(sequence_number, 0)[..5])?
+        .into_iter()
+        .skip(page_index.saturating_mul(page_size))
+        .take(page_size.saturating_add(1))
+        .map(|(k, _)| Ok(Self::entry_by_sequence_number(r, s, be_u32(&k[5..9])?)?.id))
+        .collect::<R<Vec<InscriptionId>>>()?;
+
+      let more = children.len() > page_size;
+
+      if more {
+        children.pop();
+      }
+
+      Ok((children, more))
+    })
+  }
+
+  pub fn statistic(&self, statistic: Statistic) -> R<u64> {
+    self.read(|r, s| {
+      Ok(
+        s.get(r, &key::statistic(statistic))?
+          .and_then(|v| v.as_slice().try_into().ok().map(u64::from_be_bytes))
+          .unwrap_or_default(),
+      )
+    })
+  }
+
+  /// Die Inscriptions-Liste eines Ausgangs (seq, offset) wie gespeichert
+  pub fn utxo_inscriptions(&self, outpoint: OutPoint) -> R<Vec<(u32, u64)>> {
+    self.read(|r, s| parse_inscriptions(&s.get(r, &key::utxo(&outpoint))?.unwrap_or_default()))
+  }
+
+  pub fn sequence_number_satpoint(&self, sequence_number: u32) -> R<Option<SatPoint>> {
+    self.read(|r, s| {
+      s.get(r, &key::satpoint(sequence_number))?
+        .map(|v| SatPoint::load(&v).ok_or_else(|| "ord: SatPoint unlesbar".to_string()))
+        .transpose()
+    })
+  }
+}
