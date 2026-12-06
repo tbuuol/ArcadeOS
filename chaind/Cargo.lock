@@ -197,6 +197,7 @@ dependencies = [
  "minicbor",
  "minicbor-derive",
  "regex",
+ "serde_json",
 ]
 
 [[package]]

@@ -633,6 +633,14 @@ pub fn index_block(store: &Store, w: &mut heed::RwTxn, heights: Heights, block: 
       None,
     )?;
 
+    // Nutzer 2026-12-06 (Schritt 3, A): der Ort JEDER Tx, die einen Ausgang mit Inscriptions schafft, auch nach dem
+    // Ausgeben (ord_output, inscription_info: ord holt diese Txs per txindex); nur fuer Inscriptions, kein voller txindex
+    if output_utxo_entries.iter().any(|e| !e.is_empty()) {
+      let mut at = height.to_be_bytes().to_vec();
+      at.extend(u32::try_from(tx_offset).unwrap().to_be_bytes());
+      inscription_updater.b.put(&key::tx(&txid), &at)?;
+    }
+
     for (vout, output_utxo_entry) in output_utxo_entries.into_iter().enumerate() {
       let vout = u32::try_from(vout).unwrap();
       write_output(inscription_updater.b, OutPoint { txid, vout }, &output_utxo_entry)?;

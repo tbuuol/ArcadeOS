@@ -238,7 +238,8 @@ pub mod key {
   pub fn height_last(height: u32) -> Vec<u8> {
     k(b'B', &[&height.to_be_bytes()])
   }
-  /// statt TRANSACTION_ID_TO_TRANSACTION: wo die Tx mit neuen Inscriptions liegt (Hoehe u32 + Position u32, BE)
+  /// statt TRANSACTION_ID_TO_TRANSACTION / txindex: wo eine Tx liegt, die neue Inscriptions enthaelt oder einen Ausgang
+  /// mit Inscriptions schafft (Hoehe u32 + Position u32, BE); bleibt nach dem Ausgeben (Nutzer 2026-12-06)
   pub fn tx(txid: &Txid) -> Vec<u8> {
     k(b'X', &[txid])
   }

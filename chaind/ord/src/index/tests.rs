@@ -8,6 +8,8 @@
 //! height_limit, --no-index-inscriptions, Event-Kanaele), Adressen und Runes (eigene Schritte).
 //! `Context::configurations()` ist vorerst nur ord's erste Konfiguration (ohne --index-sats).
 
+mod rpc;
+
 use super::entry::{unbound_outpoint, InscriptionEntry, OutPoint, SatPoint, Statistic};
 use super::{Heights, OrdSink, REGTEST};
 use crate::inscriptions::test_support::{envelope, inscription};

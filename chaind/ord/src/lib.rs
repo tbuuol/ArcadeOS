@@ -4,6 +4,7 @@
 //! Schritt 0: die Sat-Rechnung (`crates/ordinals`: Sat, Epoch, Height, Rarity, Degree, DecimalSat, Charm).
 //! Schritt 1: Skript/Witness wie rust-bitcoin 0.32.102 (`script`), Umschlaege und Felder (`inscriptions`).
 //! Schritt 2: der Inscriptions-Index als BlockSink (`index`: updater = inscription_updater.rs + updater.rs).
+//! Schritt 3: die JSON-Methoden ord_* (`rpc`: server.rs/api.rs mit Accept: application/json).
 
 pub mod sat;
 
@@ -13,3 +14,4 @@ pub mod properties;
 pub mod script;
 pub mod varint;
 pub mod index;
+pub mod rpc;
