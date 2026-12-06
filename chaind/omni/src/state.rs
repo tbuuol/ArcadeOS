@@ -40,6 +40,15 @@
 //!                                         Weg 2 liest sie; ohne Rueckweg, bleiben beim Neu-Einlesen)
 //!   !r                                 -> eine Reorg ueber 71/72/185/186: Neu-Einlesen steht an (ohne Rueckweg)
 //!   !p                                 -> Neu-Einlesen laeuft: der naechste Block, u32 BE (ohne Rueckweg)
+//!   w + Adresse + 0 + Hoehe u32 BE + idx u32 BE -> txid: der Verlauf je Adresse (omni_listtransactions, rpc.rs), mit
+//!                                         Rueckweg wie `t`, nicht im Konsens-Hash. Zugeordnet wird, was OmniLites
+//!                                         Wallet-Sicht zeigt (walletfetchtxs.cpp: jede Omni-Transaktion, die die Wallet
+//!                                         belastet oder bezahlt, plus die STO-Empfaenge aus dem STO-Verzeichnis): die
+//!                                         Adressen aller Eingaenge und aller Ausgaenge (decode::destination: P2PKH, P2SH
+//!                                         in Omni-Form, P2PK als P2PKH) und die STO-Empfaenger (rec.sto.receivers)
+//!   !v                                 -> Schema der Zusatz-Schluessel (SCHEMA, u32 BE, ohne Rueckweg): ein Stand ohne den
+//!                                         aktuellen Wert wird beim Oeffnen einmal neu eingelesen (Weg 2), damit `w`
+//!                                         vom Omni-Start an da ist
 use crate::crowd;
 use crate::decode::{self, Kind, Parsed};
 use crate::params::OmniNet;
@@ -945,6 +954,21 @@ fn overlay(p: &mut Value, unique: bool, d: Option<Value>) {
 }
 
 
+/// getSP im gelesenen Stand (OmniSink::property, rpc.rs): 1 und 2 fest eingebaut, sonst der Eintrag mit UE-/DE-
+pub(crate) fn property_in(net: &OmniNet, s: &Store, r: &RoTxn, id: u32) -> R<Option<Value>> {
+    if id == OMNI || id == TOMNI {
+        return Ok(Some(json!({
+            "id": id, "issuer": net.exodus, "txid": "0".repeat(64), "ecosystem": id, "prop_type": 2,
+            "category": "N/A", "subcategory": "N/A", "name": "Reserved", "url": "N/A", "data": "Reserved",
+            "unique": false, "num_tokens": 0, "fixed": false, "manual": false,
+        })));
+    }
+    let Some(mut p) = s.get(r, &k_id(b'p', &id.to_be_bytes()))?.and_then(|v| serde_json::from_slice::<Value>(&v).ok()) else { return Ok(None) };
+    let d = s.get(r, &crate::freeze::k_delegate(id))?.and_then(|v| serde_json::from_slice(&v).ok());
+    overlay(&mut p, s.get(r, &k_prop(b'U', id, &[]))?.is_some(), d);
+    Ok(Some(p))
+}
+
 /// Die Typen, deren Eintrag (gueltig oder nicht) eine Reorg zum vollen Neu-Einlesen macht (CheckForFreezeTxs)
 const FREEZE_TYPES: [u64; 4] = [71, 72, 185, 186];
 
@@ -970,7 +994,7 @@ fn encode_inputs(coins: &[(Vec<u8>, u64)]) -> Vec<u8> {
     v
 }
 
-fn decode_inputs(v: &[u8]) -> Option<Vec<(Vec<u8>, u64)>> {
+pub(crate) fn decode_inputs(v: &[u8]) -> Option<Vec<(Vec<u8>, u64)>> {
     let n = u32::from_be_bytes(v.get(..4)?.try_into().ok()?) as usize;
     let mut p = 4;
     let mut out = Vec::with_capacity(n);
@@ -981,6 +1005,61 @@ fn decode_inputs(v: &[u8]) -> Option<Vec<(Vec<u8>, u64)>> {
         p += 12 + len;
     }
     (p == v.len()).then_some(out)
+}
+
+/// Das Schema der Zusatz-Schluessel (`!v`): 1 = mit dem Verlauf `w`
+pub const SCHEMA: u32 = 1;
+
+/// Der Verlauf-Schluessel `w` + Adresse + 0 + Hoehe u32 BE + idx u32 BE
+pub fn k_history(addr: &str, height: u32, idx: u32) -> Vec<u8> {
+    let mut k = k_history_pre(addr);
+    k.extend_from_slice(&height.to_be_bytes());
+    k.extend_from_slice(&idx.to_be_bytes());
+    k
+}
+
+pub fn k_history_pre(addr: &str) -> Vec<u8> {
+    let mut k = Vec::with_capacity(addr.len() + 10);
+    k.push(b'w');
+    k.extend_from_slice(addr.as_bytes());
+    k.push(0);
+    k
+}
+
+/// Die Adressen, denen eine Omni-Transaktion im Verlauf zugeordnet wird (Wallet-Sicht von OmniLite, siehe `w` oben):
+/// die Eingaenge, die Ausgaenge, die STO-Empfaenger; jede einmal, in dieser Reihenfolge
+pub fn history_addresses(net: &OmniNet, tx: &Tx, coins: &[(Vec<u8>, u64)], rec: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |a: String| {
+        if !out.contains(&a) {
+            out.push(a);
+        }
+    };
+    for (script, _) in coins {
+        if let Some(a) = decode::destination(net, script) {
+            add(a);
+        }
+    }
+    for o in &tx.outputs {
+        if let Some(a) = decode::destination(net, &o.script_pubkey) {
+            add(a);
+        }
+    }
+    for r in rec["sto"]["receivers"].as_array().into_iter().flatten() {
+        if let Some(a) = r[0].as_str() {
+            add(a.to_string());
+        }
+    }
+    out
+}
+
+/// Den Verlauf einer Omni-Transaktion schreiben (neben ihrem `t`, mit Rueckweg)
+#[allow(clippy::too_many_arguments)]
+fn put_history(b: &mut Batch, net: &OmniNet, tx: &Tx, coins: &[(Vec<u8>, u64)], rec: &Value, height: u32, idx: usize, txid: &str) -> R<()> {
+    for a in history_addresses(net, tx, coins, rec) {
+        b.put(&k_history(&a, height, idx as u32), txid.as_bytes())?;
+    }
+    Ok(())
 }
 
 // ------------------------------------------------------------------ Der Zusatz-Index
@@ -1063,6 +1142,7 @@ impl OmniSink {
                         if !purchases.is_empty() {
                             let rec = json!({"txid": txid, "block": height, "idx": idx, "type": "dex_payment", "sender": sender, "purchases": purchases});
                             c.b.put(&k_id(b't', txid.as_bytes()), rec.to_string().as_bytes())?;
+                            put_history(c.b, self.net, tx, &coins, &rec, height, idx, &txid)?;
                             found.push(txid);
                         }
                         continue;
@@ -1274,6 +1354,7 @@ impl OmniSink {
                     None => return Err(format!("omni: kein Urteil fuer {txid} (Typ {})", pk.tx_type)),
                 }
                 c.b.put(&k_id(b't', txid.as_bytes()), rec.to_string().as_bytes())?;
+                put_history(c.b, self.net, tx, &coins, &rec, height, idx, &txid)?;
                 found.push(txid);
             }
         }
@@ -1317,6 +1398,32 @@ impl OmniSink {
         self.read(|s, r| Ok(s.get(r, b"!r")?.is_some() || s.get(r, b"!p")?.is_some()))
     }
 
+    /// omni_dryrun (rpc.rs) und der Vergleich in den Szenarien: der Block auf dem aktuellen Stand in einer
+    /// Schreib-Transaktion, die danach verworfen wird; nichts bleibt (auch nicht `I`, `w` oder der Rueckweg). `height`
+    /// ist der Block nach dem, den der Index haelt. Gibt die `t`-Eintraege der Omni-Transaktionen des Blocks (wie `h`),
+    /// je txid.
+    pub fn dry_run(&self, block: &Block, height: u32, spent: &[Vec<Coin>]) -> R<Vec<(String, Value)>> {
+        let (env, store) = self.db()?;
+        let mut w = env.write_txn().map_err(|e| e.to_string())?;
+        if store.get(&w, b"!r")?.is_some() || store.get(&w, b"!p")?.is_some() {
+            return Err("omni: der Omni-Stand wird gerade neu eingelesen".into());
+        }
+        self.apply(&mut w, block, height, Inputs::Live(spent))?;
+        let txids: Vec<String> = store.get(&w, &k_id(b'h', &height.to_be_bytes()))?.and_then(|v| serde_json::from_slice(&v).ok()).unwrap_or_default();
+        let mut out = Vec::new();
+        for txid in txids {
+            let rec = store.get(&w, &k_id(b't', txid.as_bytes()))?.and_then(|v| serde_json::from_slice(&v).ok()).unwrap_or(Value::Null);
+            out.push((txid, rec));
+        }
+        w.abort();
+        Ok(out)
+    }
+
+    /// Die gemerkten Eingaenge (`I`) einer Transaktion mit Omni-Klasse: (Skript, Betrag) je Eingang
+    pub fn stored_inputs(&self, txid: &str) -> R<Option<Vec<(Vec<u8>, u64)>>> {
+        self.read(|s, r| Ok(s.get(r, &k_id(b'I', txid.as_bytes()))?.and_then(|v| decode_inputs(&v))))
+    }
+
     pub fn balance(&self, addr: &str, prop: u32) -> R<i64> {
         self.tally(addr, prop).map(|t| t[BALANCE])
     }
@@ -1338,19 +1445,8 @@ impl OmniSink {
     /// Lese-API (getSP): 1 und 2 sind fest eingebaut wie implied_omni/implied_tomni (dbspinfo.cpp 94-113, getSP 262-269),
     /// nie gespeichert. Nur hier, nicht in Ctx::property: die Konsenspfade behandeln 1 und 2 schon eigens.
     pub fn property(&self, id: u32) -> R<Option<Value>> {
-        if id == OMNI || id == TOMNI {
-            return Ok(Some(json!({
-                "id": id, "issuer": self.net.exodus, "txid": "0".repeat(64), "ecosystem": id, "prop_type": 2,
-                "category": "N/A", "subcategory": "N/A", "name": "Reserved", "url": "N/A", "data": "Reserved",
-                "unique": false, "num_tokens": 0, "fixed": false, "manual": false,
-            })));
-        }
-        self.read(|s, r| {
-            let Some(mut p) = s.get(r, &k_id(b'p', &id.to_be_bytes()))?.and_then(|v| serde_json::from_slice::<Value>(&v).ok()) else { return Ok(None) };
-            let d = s.get(r, &crate::freeze::k_delegate(id))?.and_then(|v| serde_json::from_slice(&v).ok());
-            overlay(&mut p, s.get(r, &k_prop(b'U', id, &[]))?.is_some(), d);
-            Ok(Some(p))
-        })
+        let net = self.net;
+        self.read(|s, r| property_in(net, s, r, id))
     }
 
     /// Der Aktivierungs-Stand: {"params": {Feature: Block}, "pending", "completed", "alerts"}
@@ -1555,6 +1651,15 @@ impl chaind_core::sink::BlockSink for OmniSink {
 
     fn open(&self, env: &Env, w: &mut RwTxn) -> R<()> {
         let s = Store::open(env, w)?;
+        // ein Stand aus der Zeit vor dem aktuellen Schema (ohne `w`): einmal neu einlesen (Weg 2, pending_work); die
+        // UTXO- und Block-Seite bleibt, wie sie ist. Ohne Omni-Bloecke (neuer Index) gibt es nichts nachzuholen.
+        let want = SCHEMA.to_be_bytes();
+        if s.get(w, b"!v")?.as_deref() != Some(&want[..]) {
+            if s.any(w, b"h")? {
+                s.put_raw(w, b"!r", &[])?;
+            }
+            s.put_raw(w, b"!v", &want)?;
+        }
         let _ = self.db.set((env.clone(), s));
         Ok(())
     }
@@ -1564,12 +1669,12 @@ impl chaind_core::sink::BlockSink for OmniSink {
     }
 
     /// Weg 2 (RewindDBsAndState nach einer Reorg ueber 71/72/185/186): clear_all_state (stehen bleiben die Schwellen T,
-    /// die Omni Core nicht loescht, und die gemerkten Eingaenge I), dann msc_initial_scan ab dem Omni-Start bis zum Block,
+    /// die Omni Core nicht loescht, die gemerkten Eingaenge I und das Schema !v), dann msc_initial_scan ab dem Omni-Start bis zum Block,
     /// den der Index haelt; in Stuecken
     fn pending_work(&self, w: &mut RwTxn, blocks: &dyn BlockSource, indexed: u32) -> R<bool> {
         let (_, store) = self.db()?;
         if store.get(w, b"!r")?.is_some() {
-            store.clear_except(w, &[&b"T"[..], b"I"])?;
+            store.clear_except(w, &[&b"T"[..], b"I", b"!v"])?;
             store.put_raw(w, b"!p", &self.net.start.max(1).to_be_bytes())?;
         }
         let Some(next) = store.get(w, b"!p")? else { return Ok(false) };

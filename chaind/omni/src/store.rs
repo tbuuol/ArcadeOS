@@ -189,3 +189,35 @@ impl Store {
         self.undo.clear(w).map_err(e)
     }
 }
+
+impl Store {
+    /// Gibt es einen Eintrag mit dieser Vorsilbe? (ohne alle zu lesen)
+    pub fn any(&self, r: &RoTxn, pre: &[u8]) -> Result<bool, String> {
+        Ok(self.kv.prefix_iter(r, pre).map_err(e)?.next().is_some())
+    }
+
+    /// Die Eintraege mit dieser Vorsilbe von hinten (die letzten zuerst), hoechstens `max`
+    pub fn prefix_rev(&self, r: &RoTxn, pre: &[u8], max: usize) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+        let mut out = Vec::new();
+        for x in self.kv.rev_prefix_iter(r, pre).map_err(e)? {
+            if out.len() >= max {
+                break;
+            }
+            let (k, v) = x.map_err(e)?;
+            out.push((k.to_vec(), v.to_vec()));
+        }
+        Ok(out)
+    }
+}
+
+impl Store {
+    /// Wie viele Eintraege mit dieser Vorsilbe
+    pub fn count(&self, r: &RoTxn, pre: &[u8]) -> Result<u64, String> {
+        let mut n = 0;
+        for x in self.kv.prefix_iter(r, pre).map_err(e)? {
+            x.map_err(e)?;
+            n += 1;
+        }
+        Ok(n)
+    }
+}

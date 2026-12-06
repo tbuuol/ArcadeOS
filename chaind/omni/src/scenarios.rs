@@ -8,7 +8,7 @@ use crate::params::OMNI_BTCREGTEST;
 use crate::state::{OmniSink, OMNI, TOMNI};
 use arcade_chain::params::ChainParams;
 use arcade_chain::{Block, Hash256, Tx};
-use chaind_core::mempool::Mempool;
+use chaind_core::mempool::{Coin, Mempool};
 use chaind_core::module::Progress;
 use chaind_core::ram::Pool;
 use chaind_core::sink::{BlockSink, BlockSource};
@@ -239,6 +239,8 @@ impl Chain {
             raw.extend(&t.raw);
         }
         let b = Block::parse_with(&raw, &self.params.format).unwrap();
+        // omni_dryrun: derselbe Block auf Wegwerf-Stand, bevor der Index ihn hat; nachher muss er genau das Verbuchte sein
+        let dry = self.dry_recs(&b, h);
         self.store.put_header(h, &b.id, &b.header).unwrap();
         self.store.put_block(h, &raw).unwrap();
         self.progress.htip.store(h, Ordering::SeqCst);
@@ -247,9 +249,40 @@ impl Chain {
             // der Index steht: den Fehler im Trockenlauf holen (ohne Commit)
             return Err(self.dry_run(h, &b));
         }
+        if let Some(dry) = dry {
+            let real: Vec<(String, serde_json::Value)> = self.omni.block_txs(h).unwrap().into_iter().map(|t| (t.clone(), self.omni.transaction(&t).unwrap().unwrap())).collect();
+            assert_eq!(dry, real, "Trockenlauf und Block {h}");
+        }
         self.height = h;
         self.time += 600;
         Ok(h)
+    }
+
+
+    /// Der Trockenlauf des Blocks `h` (OmniSink::dry_run) mit den Muenzen aus dem Index bzw. aus frueheren Transaktionen
+    /// desselben Blocks; None, wenn ein Neu-Einlesen aussteht oder der Index den Block nicht nimmt
+    fn dry_recs(&self, b: &Block, h: u32) -> Option<Vec<(String, serde_json::Value)>> {
+        if self.i.indexed() != h - 1 {
+            return None;
+        }
+        let mut spent = Vec::new();
+        for (n, t) in b.txs.iter().enumerate() {
+            if t.is_coinbase() {
+                spent.push(Vec::new());
+                continue;
+            }
+            let mut coins = Vec::new();
+            for i in &t.inputs {
+                let (txid, vout) = (i.prevout.txid, i.prevout.vout);
+                let c = self.i.coin(&txid, vout).or_else(|| {
+                    let o = b.txs[..n].iter().find(|e| e.txid == txid)?.outputs.get(vout as usize)?;
+                    Some(Coin { value: o.value, height: h, coinbase: false, pegout: false, script: o.script_pubkey.clone() })
+                })?;
+                coins.push(c);
+            }
+            spent.push(coins);
+        }
+        self.omni.dry_run(b, h, &spent).ok()
     }
 
     /// Bis der Index an `h` steht und kein Neu-Einlesen mehr laeuft; false nach 5 s ohne das
@@ -1221,3 +1254,6 @@ mod s3d;
 
 #[path = "scenarios_lite.rs"]
 mod slite;
+
+#[path = "scenarios_rpc.rs"]
+mod srpc;
