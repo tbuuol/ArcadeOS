@@ -218,3 +218,18 @@ fn lt7_tltc_parameters() {
     assert_eq!(c.one(B, &p_send_all(0, 2), Some(C)).1, Some(-83055));
     assert_eq!(c.bal(B, NFT), 5);
 }
+
+#[test]
+fn lt_reserved_1_and_2_come_built_in_like_getsp() {
+    let c = Chain::lite("ltres", REG);
+    for id in [OMNI, TOMNI] {
+        let p = c.omni.property(id).unwrap().unwrap();
+        assert_eq!(p["issuer"].as_str(), Some(REG.exodus));
+        assert_eq!((p["name"].as_str(), p["data"].as_str()), (Some("Reserved"), Some("Reserved")));
+        assert_eq!((p["category"].as_str(), p["subcategory"].as_str(), p["url"].as_str()), (Some("N/A"), Some("N/A"), Some("N/A")));
+        assert_eq!(p["txid"].as_str(), Some("0".repeat(64).as_str()));
+        assert_eq!((p["fixed"].as_bool(), p["manual"].as_bool(), p["unique"].as_bool()), (Some(false), Some(false), Some(false)));
+        assert_eq!(p["prop_type"].as_u64(), Some(2));
+    }
+    assert!(c.omni.property(3).unwrap().is_none());
+}

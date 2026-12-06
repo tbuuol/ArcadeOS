@@ -1335,7 +1335,16 @@ impl OmniSink {
         self.read(|s, r| Ok(s.get(r, &k_id(b't', txid.as_bytes()))?.and_then(|v| serde_json::from_slice(&v).ok())))
     }
 
+    /// Lese-API (getSP): 1 und 2 sind fest eingebaut wie implied_omni/implied_tomni (dbspinfo.cpp 94-113, getSP 262-269),
+    /// nie gespeichert. Nur hier, nicht in Ctx::property: die Konsenspfade behandeln 1 und 2 schon eigens.
     pub fn property(&self, id: u32) -> R<Option<Value>> {
+        if id == OMNI || id == TOMNI {
+            return Ok(Some(json!({
+                "id": id, "issuer": self.net.exodus, "txid": "0".repeat(64), "ecosystem": id, "prop_type": 2,
+                "category": "N/A", "subcategory": "N/A", "name": "Reserved", "url": "N/A", "data": "Reserved",
+                "unique": false, "num_tokens": 0, "fixed": false, "manual": false,
+            })));
+        }
         self.read(|s, r| {
             let Some(mut p) = s.get(r, &k_id(b'p', &id.to_be_bytes()))?.and_then(|v| serde_json::from_slice::<Value>(&v).ok()) else { return Ok(None) };
             let d = s.get(r, &crate::freeze::k_delegate(id))?.and_then(|v| serde_json::from_slice(&v).ok());
