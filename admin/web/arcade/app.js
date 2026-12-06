@@ -8,7 +8,7 @@
 // leere Zustaende fuehren weiter; Nachrichten wie ein Messenger; Handy: Panel-Reiter unten.
 import * as C from './crypto.js?v=12';
 import * as W from './wallet.js?v=8';
-import * as O from './omni.js?v=2';
+import * as O from './omni.js?v=5';
 import { qrSvg } from './qr.js?v=1';
 
 const $ = (s) => document.querySelector(s);
@@ -424,13 +424,21 @@ let omniReady = false;
 function coinTabs() {
   if (!omniReady) {
     omniReady = true;
-    O.setup({ api, esc, msg, toast, confirmCard, unlock, txLink, cw, cp, curType, acct: () => acct, setBusy: (on) => { busyNow = on; } });
+    O.setup({ api, esc, msg, toast, confirmCard, unlock, txLink, cw, cp, curType, setType, panel: showPanel, acct: () => acct, setBusy: (on) => { busyNow = on; } });
   }
+  // Die Box rechts folgt dem Reiter: "Send" (Muenzen) bzw. "Token actions" (omni.js, Umbau 2026-12-06)
   const show = () => {
+    const tok = coinTab === 'tokens';
     $('#ct').querySelectorAll('button').forEach((b) => b.classList.toggle('on', b.dataset.t === coinTab));
-    $('#coinspane').classList.toggle('hidden', coinTab !== 'coins');
-    $('#tokens').classList.toggle('hidden', coinTab !== 'tokens');
-    if (coinTab === 'tokens') O.tokensPane($('#tokens'));
+    $('#coinspane').classList.toggle('hidden', tok);
+    $('#tokens').classList.toggle('hidden', !tok);
+    $('#sendh').textContent = tok ? 'Token actions' : 'Send';
+    $('#sendform').classList.toggle('hidden', tok);
+    $('#tokact').classList.toggle('hidden', !tok);
+    $('#sendbox').querySelector(':scope > .msg')?.remove();
+    const pt = (k, t) => { const b = $('#ptabs').querySelector(`[data-p="${k}"]`); if (b) b.textContent = t; };
+    pt('M', tok ? 'Tokens' : 'Coins'); pt('R', tok ? 'Actions' : 'Send');
+    if (tok) { O.tokensPane($('#tokens')); O.actionsPane($('#tokact')); }
   };
   $('#ct').querySelectorAll('button').forEach((b) => { b.onclick = () => { coinTab = b.dataset.t; store.set('arcade-ltctest-tab', coinTab); show(); }; });
   show();
@@ -453,7 +461,7 @@ function walletArea() {
       <div id="coinspane"><h2 id="coinsh">Coins on this address</h2><div id="coins"><p class="muted">Loading …</p></div>
       <p class="muted small">The unspent coins of the selected address. History and collection exist only for the account address on Pepecoin testnet so far.</p></div>
       ${hasTokens() ? '<div id="tokens" class="hidden"></div>' : ''}</div>`;
-  P.R.innerHTML = `<div class="box" id="sendbox"><h2>Send</h2><div id="sendform"></div></div>
+  P.R.innerHTML = `<div class="box" id="sendbox"><h2 id="sendh">Send</h2><div id="sendform"></div>${hasTokens() ? '<div id="tokact" class="hidden"></div>' : ''}</div>
     <div class="box"><h2>Receive</h2><div id="recv"></div></div>`;
   drawChainSelect();
   drawTypes();
@@ -541,8 +549,10 @@ function drawTypes() {
   const types = c ? W.typesOf(c) : ['legacy'];
   el.classList.toggle('hidden', types.length < 2);
   el.innerHTML = types.map((t) => `<button type="button" data-t="${t}" class="${t === curType() ? 'on' : ''}">${esc(W.TYPE_NAMES[t])}</button>`).join('');
-  el.querySelectorAll('button').forEach((b) => { b.onclick = () => { store.set(typeKey(curChain), b.dataset.t); walletArea(); }; });
+  el.querySelectorAll('button').forEach((b) => { b.onclick = () => setType(b.dataset.t); });
 }
+// Adresstyp des Kontos umschalten (Chips oben, auch "Switch to Nested SegWit" im Reiter Tokens): alles neu zeichnen
+function setType(t) { store.set(typeKey(curChain), t); walletArea(); }
 
 // Konto: Guthaben der gewaehlten Adresse, dazu das Total der Kette (all address types)
 function drawKonto() {
