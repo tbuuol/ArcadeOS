@@ -7,7 +7,8 @@
 // das Wichtigste in die Mitte; eigene Bestaetigungs-Karte, Meldungen oben rechts, Werteleiste ueberall, Statuslaempchen,
 // leere Zustaende fuehren weiter; Nachrichten wie ein Messenger; Handy: Panel-Reiter unten.
 import * as C from './crypto.js?v=12';
-import * as W from './wallet.js?v=7';
+import * as W from './wallet.js?v=8';
+import * as O from './omni.js?v=2';
 import { qrSvg } from './qr.js?v=1';
 
 const $ = (s) => document.querySelector(s);
@@ -416,6 +417,25 @@ const curUnit = () => cw()?.unit || cp()?.unit || (curChain === 'test' ? 'tPEP' 
 // tPEP Legacy ist die Konto-Adresse: dort Verlauf, Sammlung und Senden an @name wie bisher
 const isAccount = () => curChain === 'test' && curType() === 'legacy';
 
+// Token (OmniLite) nur auf Litecoin-Testnet: zweiter Reiter der Muenzliste "Coins | Tokens" (omni.js, Plan v3 2026-12-06)
+const hasTokens = () => curChain === 'ltctest';
+let coinTab = store.get('arcade-ltctest-tab', 'coins');
+let omniReady = false;
+function coinTabs() {
+  if (!omniReady) {
+    omniReady = true;
+    O.setup({ api, esc, msg, toast, confirmCard, unlock, txLink, cw, cp, curType, acct: () => acct, setBusy: (on) => { busyNow = on; } });
+  }
+  const show = () => {
+    $('#ct').querySelectorAll('button').forEach((b) => b.classList.toggle('on', b.dataset.t === coinTab));
+    $('#coinspane').classList.toggle('hidden', coinTab !== 'coins');
+    $('#tokens').classList.toggle('hidden', coinTab !== 'tokens');
+    if (coinTab === 'tokens') O.tokensPane($('#tokens'));
+  };
+  $('#ct').querySelectorAll('button').forEach((b) => { b.onclick = () => { coinTab = b.dataset.t; store.set('arcade-ltctest-tab', coinTab); show(); }; });
+  show();
+}
+
 function walletArea() {
   if (curChain !== 'test' && wallets && !cw()) curChain = 'test';
   const acc = isAccount();
@@ -429,8 +449,10 @@ function walletArea() {
     ? `<div class="box"><div class="tabs" id="wt"><button type="button" data-t="hist">History</button><button type="button" data-t="coll">Collection</button></div>
       <div id="histpane"><div class="chips" id="hf"><button type="button" data-f="all">All</button><button type="button" data-f="in">In</button><button type="button" data-f="out">Out</button></div><div id="hist"><p class="muted">Loading …</p></div></div>
       <div id="collpane"><div id="insc"><p class="muted">Loading …</p></div></div></div>`
-    : `<div class="box"><h2 id="coinsh">Coins on this address</h2><div id="coins"><p class="muted">Loading …</p></div>
-      <p class="muted small">The unspent coins of the selected address. History and collection exist only for the account address on Pepecoin testnet so far.</p></div>`;
+    : `<div class="box">${hasTokens() ? `<div class="tabs" id="ct"><button type="button" data-t="coins">Coins</button><button type="button" data-t="tokens">Tokens</button></div>` : ''}
+      <div id="coinspane"><h2 id="coinsh">Coins on this address</h2><div id="coins"><p class="muted">Loading …</p></div>
+      <p class="muted small">The unspent coins of the selected address. History and collection exist only for the account address on Pepecoin testnet so far.</p></div>
+      ${hasTokens() ? '<div id="tokens" class="hidden"></div>' : ''}</div>`;
   P.R.innerHTML = `<div class="box" id="sendbox"><h2>Send</h2><div id="sendform"></div></div>
     <div class="box"><h2>Receive</h2><div id="recv"></div></div>`;
   drawChainSelect();
@@ -455,6 +477,7 @@ function walletArea() {
   } else {
     sendFormChain();
     loadCoins();
+    if (hasTokens()) coinTabs();
   }
   firstSteps();
   loadWallets();
@@ -475,6 +498,7 @@ function walletRefresh() {
   }
   firstSteps();
   loadWallets();
+  if (hasTokens() && coinTab === 'tokens' && $('#tokens')) O.tokensRefresh($('#tokens'));
 }
 
 // Dropdown: alle Ketten mit ihrem Total
@@ -660,6 +684,7 @@ async function loadWallets() {
       if ($('#kbody')) $('#kbody').dataset.sig = sig;
       if (!$('#cto')?.value && !$('#cam')?.value) sendFormChain();
       if (a?.ready || a?.sendable) loadCoins();
+      if (hasTokens() && coinTab === 'tokens' && $('#tokens')) O.tokensRefresh($('#tokens'));
     }
   }
   const pending = (wallets.wallets || []).some((c) => (c.addresses || []).some((a) => (!a.ready && !a.error) || a.busy));

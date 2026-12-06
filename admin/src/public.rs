@@ -818,6 +818,18 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                 let (ticket, exp) = crate::viewer::mint(app, &pk, &addr, &card, &page);
                 return ok(json!({"ok": true, "ticket": ticket, "page": page, "expires": exp}));
             }
+            // OmniLite auf Litecoin-Testnet (omni.rs): Lesen, Token der Wallet, Angebote fuer alle Sende-Funktionen;
+            // gesendet wird ueber /api/chainsend (dieselbe Pruefung: genau das Angebot)
+            if let Some(op) = path.strip_prefix("/api/omni/") {
+                if !p.limit(&format!("omni:{pk}"), 1200, 3600) {
+                    return bad(429, "too many requests");
+                }
+                let addr = p.accounts.lock().unwrap()[pk.as_str()]["address"].as_str().unwrap_or("").to_string();
+                return match crate::omni::api(app, &addr, r.method, op, r.body) {
+                    Ok(v) => ok(v),
+                    Err((c, e)) => bad(c, e),
+                };
+            }
             match (r.method, path) {
                 ("GET", "/api/me") => me(app, p, &pk),
                 // alle Ketten: Parameter zum Ableiten (Browser), Guthaben je Adresse, Muenzen, Senden (User 2026-12-01)

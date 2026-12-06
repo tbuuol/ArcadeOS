@@ -209,7 +209,7 @@ pub fn chain_params() -> Value {
 
 // ------------------------------------------------------------------ eigene Knoten (chaind-ng, Lese-Port)
 
-fn share_rpc(port: &str, method: &str, params: Value) -> Result<Value, String> {
+pub(crate) fn share_rpc(port: &str, method: &str, params: Value) -> Result<Value, String> {
     let body = json!({"jsonrpc": "1.0", "id": "wallets", "method": method, "params": params}).to_string();
     let mut s = TcpStream::connect_timeout(&port.parse().map_err(|_| "Port")?, Duration::from_secs(3)).map_err(|_| "node off".to_string())?;
     s.set_read_timeout(Some(Duration::from_secs(20))).ok();
@@ -674,6 +674,24 @@ pub fn coins_on(app: &App, net: &str, address: &str) -> Result<Vec<Value>, Strin
             Ok(e.list.iter().map(|c| json!({"txid": c.0, "vout": c.1, "sats": c.2, "height": c.3, "confirmations": Value::Null, "coinbase": false})).collect())
         }
     }
+}
+
+/// Der Lese-Port von chaind-ng fuer eine Kette mit eigenem Knoten (omni.rs: ltctest)
+pub(crate) fn own_port(net: &str) -> Option<&'static str> {
+    OWN.iter().find(|o| o.0 == net).map(|o| o.3)
+}
+
+/// Ein Angebot merken wie pay_offer (omni.rs): /api/chainsend nimmt dann nur genau diese Transaktion
+pub(crate) fn store_offer(app: &App, net: &str, tx: &Value, account: &str) -> String {
+    let mut id = [0u8; 8];
+    getrandom::getrandom(&mut id).ok();
+    let id = hex::encode(id);
+    let mut offers = app.offers.lock().unwrap();
+    if offers.len() > 200 {
+        offers.clear();
+    }
+    offers.insert(id.clone(), (format!("#{net}"), tx.clone(), account.to_string()));
+    id
 }
 
 /// Angebot: `amount` (kleinste Einheit) von der Adresse `from` an `to` auf `net`, nur mit den Coins von `from`, mit genau

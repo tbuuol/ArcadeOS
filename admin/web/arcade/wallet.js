@@ -179,3 +179,41 @@ export function signMeasured(tx, key, type) {
   const base = total - 2 - witness;
   return { hex, vsize: Math.ceil((base * 3 + total) / 4) };
 }
+
+/** Eine Transaktion signieren, deren Eingaenge verschiedenen eigenen Adressen gehoeren koennen (Omni, omni.js: Absender und
+ *  bei omni_funded_send die Gebuehren-Adresse). Jeder Eingang der Box nennt `address` und `kind`; keys: {Adresse: {key,
+ *  type}}. Legacy: Signatur-Hash wie Core (SIGHASH_ALL, scriptCode = das ausgegebene Skript); Nested/Native: BIP143.
+ *  Mit einem SegWit-Eingang wird mit Witness serialisiert (Legacy-Eingaenge haben dann eine leere Witness).
+ *  -> {hex, vsize} (vsize wie BIP141). */
+export function signInputs(tx, keys) {
+  const who = tx.inputs.map((inp) => {
+    const k = keys[inp.address];
+    if (!k || k.type !== inp.kind) throw new Error('An input does not belong to this wallet – nothing signed.');
+    return k;
+  });
+  const segwit = who.some((k) => k.type !== 'legacy');
+  const outs = C.concatBytes(varint(tx.outputs.length), outputsBytes(tx));
+  const scripts = [], witnesses = [];
+  tx.inputs.forEach((inp, i) => {
+    const { key, type } = who[i];
+    if (type === 'legacy') {
+      const want = C.bytesToHex(C.concatBytes(Uint8Array.of(0x76, 0xa9, 0x14), key.h160, Uint8Array.of(0x88, 0xac)));
+      if (inp.script !== want) throw new Error('An input does not belong to this key – nothing signed.');
+      const pre = C.concatBytes(u32(tx.version), varint(tx.inputs.length),
+        ...tx.inputs.map((x, j) => C.concatBytes(outpoint(x), j === i ? push(C.hexToBytes(x.script)) : Uint8Array.of(0), seqOf(x))),
+        outs, u32(tx.locktime || 0), u32(1));
+      const sig = C.secp256k1.sign(dsha(pre), key.priv, { prehash: false, format: 'der' });
+      scripts.push(C.concatBytes(push(C.concatBytes(sig, Uint8Array.of(1))), push(key.pubBytes)));
+      witnesses.push(Uint8Array.of(0));
+    } else {
+      const sig = C.secp256k1.sign(bip143(tx, i, key.h160, inp.amount), key.priv, { prehash: false, format: 'der' });
+      scripts.push(type === 'nested' ? Uint8Array.of(0x16, 0x00, 0x14, ...key.h160) : new Uint8Array(0));
+      witnesses.push(C.concatBytes(varint(2), push(C.concatBytes(sig, Uint8Array.of(1))), push(key.pubBytes)));
+    }
+  });
+  const ins = C.concatBytes(varint(tx.inputs.length), ...tx.inputs.map((inp, i) => C.concatBytes(outpoint(inp), push(scripts[i]), seqOf(inp))));
+  const base = C.concatBytes(u32(tx.version), ins, outs, u32(tx.locktime || 0));
+  if (!segwit) return { hex: C.bytesToHex(base), vsize: base.length };
+  const full = C.concatBytes(u32(tx.version), Uint8Array.of(0x00, 0x01), ins, outs, ...witnesses, u32(tx.locktime || 0));
+  return { hex: C.bytesToHex(full), vsize: Math.ceil((base.length * 3 + full.length) / 4) };
+}

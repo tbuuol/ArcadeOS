@@ -38,6 +38,7 @@ mod sendreq;
 mod trade;
 mod chain;
 mod wallets;
+mod omni;
 mod arc;
 use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
 use ripemd::Ripemd160;

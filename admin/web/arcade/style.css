@@ -540,3 +540,13 @@ select option { background:var(--bg1); color:var(--text); }
 /* Betrag/Gebuehr mit Knopf daneben (2026-12-01) */
 .inrow { display:flex; gap:8px; align-items:center; } .inrow input { flex:1; min-width:0; } .inrow button { flex:none; }
 .inrow button.on { color:var(--bg0); background:var(--acc); box-shadow:0 0 10px var(--acc); }
+/* Token (OmniLite, tLTC): Reiter "Tokens" der Muenzliste (omni.js, 2026-12-06) */
+.olink { cursor:pointer; } .olink:hover { background:rgba(var(--pri-rgb), .05); }
+.oh { margin:4px 0 8px; font:var(--head-weight) 1.05rem var(--head); letter-spacing:.06em; }
+h4.oh { font-size:.85rem; margin-top:14px; color:var(--muted); text-transform:uppercase; letter-spacing:.12em; }
+.obox { margin-top:12px; }
+.ocheck { display:flex; align-items:center; gap:8px; text-transform:none; letter-spacing:0; font:inherit; color:var(--text); }
+.ocheck input { width:auto; flex:none; }
+.opre { white-space:pre-wrap; word-break:break-all; max-height:28em; overflow:auto; font:.78rem/1.45 var(--mono); background:var(--field);
+  border:1px solid var(--edge-soft); padding:8px 10px; margin:10px 0 0; }
+.opre:empty { display:none; }
