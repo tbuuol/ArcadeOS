@@ -22,6 +22,13 @@ impl Store {
         Ok(Store { kv, undo })
     }
 
+    /// Eine weitere Tabelle mit eigenem Rueckweg in derselben Umgebung (ord-metaprotocols: `meta` / `meta_undo`)
+    pub fn open_named(env: &Env, w: &mut RwTxn, kv: &str, undo: &str) -> Result<Store, String> {
+        let kv = env.create_database(w, Some(kv)).map_err(e)?;
+        let undo = env.create_database(w, Some(undo)).map_err(e)?;
+        Ok(Store { kv, undo })
+    }
+
     /// Nur lesend an bestehende Tabellen haengen (Vergleichswerkzeug): legt nichts an
     pub fn open_ro(env: &Env, r: &RoTxn) -> Result<Store, String> {
         let kv = env.open_database(r, Some("ord")).map_err(e)?.ok_or("ord: Tabelle fehlt")?;
@@ -54,6 +61,80 @@ impl Store {
         Ok(out)
     }
 
+
+    /// Eintraege mit start <= Schluessel < end, in Schluessel-Reihenfolge
+    pub fn range(&self, r: &RoTxn, start: &[u8], end: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+        use std::ops::Bound;
+        let mut out = Vec::new();
+        if start >= end {
+            return Ok(out);
+        }
+        let bounds = (Bound::Included(start), Bound::Excluded(end));
+        for x in self.kv.range(r, &bounds).map_err(e)? {
+            let (k, v) = x.map_err(e)?;
+            out.push((k.to_vec(), v.to_vec()));
+        }
+        Ok(out)
+    }
+
+    /// Eintraege von `lower` (einschliesslich) bis `upper`, vorwaerts oder rueckwaerts; der Besucher beendet mit false
+    pub fn visit(
+        &self,
+        r: &RoTxn,
+        lower: &[u8],
+        upper: std::ops::Bound<&[u8]>,
+        rev: bool,
+        f: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool, String>,
+    ) -> Result<(), String> {
+        let bounds = (std::ops::Bound::Included(lower), upper);
+        if rev {
+            for x in self.kv.rev_range(r, &bounds).map_err(e)? {
+                let (k, v) = x.map_err(e)?;
+                if !f(k, v)? {
+                    break;
+                }
+            }
+        } else {
+            for x in self.kv.range(r, &bounds).map_err(e)? {
+                let (k, v) = x.map_err(e)?;
+                if !f(k, v)? {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Anzahl der Eintraege (LMDB-Statistik, ohne Lesen)
+    pub fn len(&self, r: &RoTxn) -> Result<u64, String> {
+        self.kv.len(r).map_err(e)
+    }
+
+    /// Der Rueckweg: (Bloecke, Bytes, niedrigste Hoehe)
+    pub fn undo_stats(&self, r: &RoTxn) -> Result<(u64, u64, Option<u32>), String> {
+        let (mut blocks, mut bytes, mut first, mut last) = (0u64, 0u64, None, None);
+        for x in self.undo.iter(r).map_err(e)? {
+            let (k, v) = x.map_err(e)?;
+            let height = u32::from_be_bytes(k.get(..4).ok_or("ord: kaputter Rueckweg")?.try_into().unwrap());
+            first.get_or_insert(height);
+            if last != Some(height) {
+                blocks += 1;
+                last = Some(height);
+            }
+            bytes += v.len() as u64;
+        }
+        Ok((blocks, bytes, first))
+    }
+
+    /// Alle Eintraege, in Schluessel-Reihenfolge
+    pub fn iter_all(&self, r: &RoTxn) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+        let mut out = Vec::new();
+        for x in self.kv.iter(r).map_err(e)? {
+            let (k, v) = x.map_err(e)?;
+            out.push((k.to_vec(), v.to_vec()));
+        }
+        Ok(out)
+    }
     /// Aenderungen fuer den Block an `height` (mit Rueckweg)
     pub fn batch<'a, 't>(&'a self, w: &'a mut RwTxn<'t>, height: u32) -> Batch<'a, 't> {
         Batch { s: self, w, height, seq: 0 }
@@ -129,6 +210,16 @@ impl Batch<'_, '_> {
 
     pub fn prefix(&self, pre: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
         self.s.prefix(self.w, pre)
+    }
+
+    pub fn visit(
+        &self,
+        lower: &[u8],
+        upper: std::ops::Bound<&[u8]>,
+        rev: bool,
+        f: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool, String>,
+    ) -> Result<(), String> {
+        self.s.visit(self.w, lower, upper, rev, f)
     }
 
     fn log(&mut self, key: &[u8]) -> Result<(), String> {

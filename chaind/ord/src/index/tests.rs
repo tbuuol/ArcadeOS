@@ -8,6 +8,7 @@
 //! height_limit, --no-index-inscriptions, Event-Kanaele), Adressen und Runes (eigene Schritte).
 //! `Context::configurations()` ist vorerst nur ord's erste Konfiguration (ohne --index-sats).
 
+mod meta;
 mod rpc;
 mod runes;
 
@@ -83,6 +84,8 @@ pub enum Chain {
 pub struct ContextBuilder {
   chain: Chain,
   runes: bool,
+  /// ord-metaprotocols (Schritt 6) mit Profil standard dazu
+  meta: bool,
 }
 
 impl ContextBuilder {
@@ -91,7 +94,7 @@ impl ContextBuilder {
       Chain::Regtest => REGTEST,
       Chain::Mainnet => super::LTC_MAINNET,
     };
-    let mut context = Context::start(heights, self.runes.then(|| self.chain.network()));
+    let mut context = Context::start_with(heights, self.runes.then(|| self.chain.network()), self.meta.then_some(self.chain));
     context.chain = self.chain;
     context
   }
@@ -102,6 +105,12 @@ impl ContextBuilder {
       "--index-runes" => self.runes = true,
       _ => panic!("unbekanntes Argument {arg}"),
     }
+    self
+  }
+
+  /// ord-metaprotocols (LTC-20, .ltc, .litemap; Profil standard) dazu
+  pub fn meta(mut self) -> Self {
+    self.meta = true;
     self
   }
 
@@ -193,7 +202,7 @@ impl Drop for Context {
 
 impl Context {
   pub fn builder() -> ContextBuilder {
-    ContextBuilder { chain: Chain::Regtest, runes: false }
+    ContextBuilder { chain: Chain::Regtest, runes: false, meta: false }
   }
 
   /// ord: [ohne --index-sats, mit --index-sats]; der Sat-Index kommt spaeter
@@ -202,13 +211,22 @@ impl Context {
   }
 
   fn start(heights: Heights, runes: Option<Network>) -> Context {
+    Context::start_with(heights, runes, None)
+  }
+
+  /// `meta`: ord-metaprotocols (Profil standard) fuer das Netz dieser Kette dazu
+  fn start_with(heights: Heights, runes: Option<Network>, meta: Option<Chain>) -> Context {
     static N: AtomicU32 = AtomicU32::new(0);
     let tag = format!("ord{}", N.fetch_add(1, Ordering::SeqCst));
     let dir = std::env::temp_dir().join(format!("chaind-ord-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let ord = Arc::new(match runes {
+    let ord = match runes {
       Some(network) => OrdSink::with_runes(heights, network),
       None => OrdSink::new(heights),
+    };
+    let ord = Arc::new(match meta {
+      Some(chain) => ord.with_meta(chain.meta_network(), crate::meta::config::ProtocolProfile::Standard).unwrap(),
+      None => ord,
     });
     let i = Arc::new(Index::open_with(&dir, vec![ord.clone() as Arc<dyn BlockSink>]).unwrap());
     let store = Arc::new(ChainStore::open(&dir.join("blocks")).unwrap());
@@ -307,6 +325,18 @@ impl Context {
     txid
   }
 
+
+  /// Eine Tx mit selbst gewaehlten Ausgaengen (Betrag, Skript) in den Mempool (fuer Tests, die einem Besitzer folgen)
+  pub fn broadcast_to(&self, inputs: &[(usize, usize, usize, Witness)], outputs: &[(u64, Vec<u8>)]) -> Txid {
+    let input: Vec<_> = inputs
+      .iter()
+      .map(|(height, tx, vout, witness)| (self.tx(*height, *tx).txid.0, *vout as u32, Vec::new(), witness.clone()))
+      .collect();
+    let tx = raw_tx(&input, outputs);
+    let txid = tx.txid.0;
+    self.state.borrow_mut().mempool.push(tx);
+    txid
+  }
   pub fn mine_blocks(&self, n: u64) -> Vec<Block> {
     self.mine_blocks_with_subsidy(n, 50 * COIN_VALUE)
   }
@@ -331,7 +361,8 @@ impl Context {
     let mut txs = vec![coinbase];
     txs.extend(mempool);
 
-    let prev = if h == 1 { Hash256::ZERO } else { self.store.id_at(h - 1).unwrap() };
+    // Block 1 haengt am Regtest-Genesis (ord-metaprotocols prueft die Verkettung ab Genesis)
+    let prev = if h == 1 { test_params().genesis_hash() } else { self.store.id_at(h - 1).unwrap() };
     let mut header = arcade_chain::Header::parse(&[0u8; 80]);
     header.version = 4;
     header.prev = prev;
@@ -3744,6 +3775,14 @@ impl Chain {
     match self {
       Chain::Regtest => Network::Regtest,
       Chain::Mainnet => Network::Bitcoin,
+    }
+  }
+
+  /// das Netz fuer ord-metaprotocols
+  pub fn meta_network(self) -> crate::meta::config::Network {
+    match self {
+      Chain::Regtest => crate::meta::config::Network::Regtest,
+      Chain::Mainnet => crate::meta::config::Network::Mainnet,
     }
   }
 }

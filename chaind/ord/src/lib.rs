@@ -20,3 +20,4 @@ pub mod varint;
 pub mod index;
 pub mod rpc;
 pub mod runes;
+pub mod meta;
