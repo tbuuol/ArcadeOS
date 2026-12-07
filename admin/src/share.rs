@@ -326,7 +326,7 @@ pub fn run(app: Arc<App>) {
         let path = std::env::var("ADMIN_MESHD_EXT").unwrap_or_else(|_| "/run/meshd/ext.sock".into());
         match UnixStream::connect(&path) {
             Ok(mut s) => {
-                let _ = s.write_all(&encode(&json!({"op": "hello", "kinds": ["cr"]}), b""));
+                let _ = s.write_all(&encode(&json!({"op": "hello", "kinds": ["cr", "ac"]}), b""));
                 *writer().lock().unwrap() = s.try_clone().ok();
                 st().lock().unwrap().linked = true;
                 log("teilen: mit meshd verbunden");
@@ -372,6 +372,7 @@ fn session(s: &mut UnixStream) -> std::io::Result<()> {
                     }
                     drop(g);
                     crate::borrow::on_down(peer);
+                    crate::arcblob::on_down(peer);
                 }
             }
             Some("links") => {
@@ -385,6 +386,11 @@ fn session(s: &mut UnixStream) -> std::io::Result<()> {
             }
             Some("frame") => {
                 let (Some(peer), f) = (h["peer"].as_str(), &h["h"]) else { continue };
+                // ARCADE-Chain (arcblob.rs): Antworten auf eigene Blob-Fragen; der Rest nur, wer die Kette spricht
+                if f["t"] == "ac" {
+                    crate::arcblob::on_frame(peer, f, blob);
+                    continue;
+                }
                 match f["op"].as_str() {
                     Some("q") => on_request(peer, f, blob),
                     // Leihen (borrow.rs): Angebote merken, Antworten auf eigene Fragen zuordnen
@@ -667,4 +673,9 @@ mod tests {
         std::env::remove_var("ADMIN_CHAIND_LIST");
         let _ = std::fs::remove_file(&path);
     }
+}
+
+/// Die Arcades, mit denen meshd gerade verbunden ist (fuer arcblob.rs)
+pub fn peers() -> Vec<String> {
+    st().lock().unwrap().peers.keys().cloned().collect()
 }

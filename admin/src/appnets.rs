@@ -161,13 +161,52 @@ fn blocks(n: &Net, from: u32, to: u32) -> Result<Vec<Block>, String> {
     for (id, r) in ids.iter().zip(raws) {
         let raw = r.as_str().and_then(|s| hex::decode(s).ok()).ok_or("getblock: no hex")?;
         // ARCADE: borrow.rs hat den Block schon gegen die gefolgten Koepfe geprueft (arc::check_block)
-        let b = if n.src == Src::Arc { crate::arc::stored(&raw)? } else { Block::parse_with(&raw, &n.params.format).map_err(|e| format!("block {id}: {e}"))? };
+        let b = if n.src == Src::Arc {
+            // dazu die Blobs (Arcade Git: Manifeste und Git-Packs liegen dort), jeder als Datei
+            let (b, blobs) = crate::arc::stored_with_blobs(&raw)?;
+            for x in blobs {
+                save_blob(&x)?;
+            }
+            b
+        } else {
+            Block::parse_with(&raw, &n.params.format).map_err(|e| format!("block {id}: {e}"))?
+        };
         if n.src != Src::Arc && b.id.to_hex() != *id {
             return Err(format!("block {id}: another block came"));
         }
         out.push(b);
     }
     Ok(out)
+}
+
+fn blob_dir() -> PathBuf {
+    state_dir().get().cloned().unwrap_or_default().join("arcblobs")
+}
+
+/// Ein Blob der ARCADE-Chain als Datei <state>/arcblobs/<id>, daneben <id>.json mit Typ, Kodierung, Klasse, Laenge.
+/// Die Kennung ist die aus den Bytes (arc::stored_with_blobs): eine Datei ist immer derselbe Inhalt.
+pub(crate) fn save_blob(x: &crate::arc::BlobOut) -> Result<(), String> {
+    let dir = blob_dir();
+    let id = hex::encode(x.id);
+    let path = dir.join(&id);
+    if path.exists() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| format!("blobs: {e}"))?;
+    let meta = json!({"type": x.kind, "encoding": x.encoding, "class": x.class, "len": x.bytes.len()}).to_string();
+    std::fs::write(dir.join(format!("{id}.json")), meta).map_err(|e| format!("blobs: {e}"))?;
+    let tmp = dir.join(format!("{id}.new"));
+    std::fs::write(&tmp, &x.bytes).and_then(|_| std::fs::rename(&tmp, &path)).map_err(|e| format!("blobs: {e}"))
+}
+
+/// Ein Blob der ARCADE-Chain fuer /r/git/blob/<id>: (Typ, Kodierung, Bytes wie gespeichert)
+pub fn blob(id: &str) -> Option<(String, u8, Vec<u8>)> {
+    if id.len() != 64 || !id.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()) {
+        return None;
+    }
+    let bytes = std::fs::read(blob_dir().join(id)).ok()?;
+    let meta: Value = std::fs::read_to_string(blob_dir().join(format!("{id}.json"))).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
+    Some((meta["type"].as_str().unwrap_or("").to_string(), meta["encoding"].as_u64().unwrap_or(0) as u8, bytes))
 }
 
 /// Ein Block in der Form, die appindex.rs liest (Inputs: Vorgaenger + scriptSig; Ausgaben: Betrag + Skript)

@@ -42,6 +42,7 @@ mod wallets;
 mod omni;
 mod arc;
 mod appnets;
+mod arcblob;
 use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
 use ripemd::Ripemd160;
 use serde_json::{json, Value};

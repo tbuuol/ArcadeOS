@@ -367,6 +367,51 @@ pub fn stored(raw: &[u8]) -> Result<arcade_chain::Block, String> {
     Block::decode(raw).map(|b| arcade_arc::store::stored_block(&b)).map_err(|e| e.to_string())
 }
 
+/// Ein Blob, den ein Block mitbringt (arcade_arc::blob): Kennung, Bytes wie gespeichert, und was sein Eintrag in der
+/// Transaktion sagt (Typ, Kodierung 0 roh / 1 gzip, Klasse 0 dauerhaft / 1 Release / 2 befristet / 3 Boost)
+pub struct BlobOut {
+    pub id: [u8; 32],
+    pub bytes: Vec<u8>,
+    pub kind: String,
+    pub encoding: u8,
+    pub class: u8,
+}
+
+/// Wie `stored`, dazu die Blobs des Blocks, deren Bytes er mitbringt (Kennung aus den Bytes, wie die Kette sie bildet)
+pub fn stored_with_blobs(raw: &[u8]) -> Result<(arcade_chain::Block, Vec<BlobOut>), String> {
+    let b = Block::decode(raw).map_err(|e| e.to_string())?.with_blob_ids(&def().net);
+    let mut records = std::collections::HashMap::new();
+    for t in &b.txs {
+        for o in &t.outputs {
+            if let Some(r) = arcade_arc::blob::Record::parse(&o.script_pubkey) {
+                records.insert(r.id(&def().net), r);
+            }
+        }
+    }
+    let blobs = b.blob_ids.iter().zip(&b.blobs).filter(|(_, bytes)| !bytes.is_empty()).map(|(id, bytes)| {
+        let r = records.get(id);
+        BlobOut { id: *id, bytes: bytes.clone(), kind: r.map(|r| r.kind.clone()).unwrap_or_default(),
+            encoding: r.map(|r| r.encoding as u8).unwrap_or(0), class: r.map(|r| r.class as u8).unwrap_or(0) }
+    }).collect();
+    Ok((arcade_arc::store::stored_block(&b), blobs))
+}
+
+/// Die Kennung eines Blobs aus seinen Bytes (so wie gespeichert, gzip oder nicht), wie die Kette sie bildet
+pub fn blob_id(bytes: &[u8]) -> Hash {
+    arcade_arc::blob::id_of_bytes(&def().net, bytes)
+}
+
+/// Kopf einer "ac"-Frage an andere Arcades (wie arcade-v1 keeper_frame fuer eine nur geliehene Kette):
+/// Block 0, Protokoll, Regelversionen dieser Kette
+pub fn ac_head(op: &str, mut head: Value) -> Value {
+    head["t"] = json!("ac");
+    head["op"] = json!(op);
+    head["g"] = json!(def().zero.to_hex());
+    head["pv"] = json!(arcade_arc::params::PROTOCOL);
+    head["rules"] = json!(def().net.rules.iter().map(|(v, h)| [*v as u64, *h]).collect::<Vec<_>>());
+    head
+}
+
 /// Fuer die Admin-Oberflaeche und /api/wallets
 pub fn status() -> Value {
     let g = st().lock().unwrap();
