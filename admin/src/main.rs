@@ -29,6 +29,7 @@ mod borrow;
 mod fees;
 mod apps;
 mod appindex;
+mod explorer;
 mod content;
 mod r;
 mod pagestore;

@@ -219,7 +219,7 @@ async function appsPreview() {
   if (!el.isConnected) return;
   ticker();
   if (!apps.length) { el.innerHTML = '<p class="muted">No app is switched on right now.</p>'; return; }
-  el.innerHTML = `<div class="list prev">${apps.slice(0, 8).map((a) => `<a class="li prevapp" href="${openUrl(a)}" data-r="${esc(appKey(a))}"><span class="mini">${a.icon || a.cover ? `<img src="${esc(a.icon || a.cover)}" alt="">` : esc(initials(a))}</span><span><b>${esc(a.name)}</b><span class="muted small brk">${esc(String(a.about || (a.card ? '' : 'runs on the box')).slice(0, 70))}</span></span></a>`).join('')}</div>
+  el.innerHTML = `<div class="list prev">${apps.slice(0, 8).map((a) => `<a class="li prevapp" href="${openUrl(a)}" target="_blank" rel="noopener" data-r="${esc(appKey(a))}"><span class="mini">${a.icon || a.cover ? `<img src="${esc(a.icon || a.cover)}" alt="">` : esc(initials(a))}</span><span><b>${esc(a.name)}</b><span class="muted small brk">${esc(String(a.about || (a.card ? '' : 'runs on the box')).slice(0, 70))}</span></span></a>`).join('')}</div>
     <p class="muted small">You can also play without an account – as a guest.</p><div class="row"><button type="button" class="alt" id="asguest">See all apps</button></div>`;
   el.querySelectorAll('.prevapp').forEach((x) => { x.onclick = () => recent(x.dataset.r); });
   $('#asguest').onclick = () => { location.hash = 'apps'; };
@@ -962,7 +962,7 @@ async function appsArea() {
     $('#applist').querySelectorAll('.appcard').forEach((c) => {
       const a = apps.find((x) => appKey(x) === c.dataset.k);
       c.onclick = () => { info(a); if (matchMedia('(max-width:700px)').matches) showPanel('R'); };
-      c.ondblclick = () => { recent(appKey(a)); location.href = a.url || `/app/?id=${a.card}`; };
+      c.ondblclick = () => { recent(appKey(a)); window.open(a.url || `/app/?id=${a.card}`, "_blank", "noopener"); };
       c.onkeydown = (e) => { if (e.key === 'Enter' && e.shiftKey) { e.preventDefault(); c.ondblclick(); } };
     });
   };
@@ -981,7 +981,7 @@ async function appsArea() {
       <div class="appart">${a.cover || a.icon ? `<img src="${esc(a.cover || a.icon)}" alt="">` : `<span>${esc(initials(a))}</span>`}</div>
       ${a.by ? `<p class="muted small">by @${esc(a.by)}</p>` : !a.card ? '<p class="muted small">runs here on the box</p>' : ''}
       <p class="about">${esc(String(a.about || '').slice(0, 600)) || '<span class="muted">No description.</span>'}</p>
-      <div class="row"><a class="btn wide" id="openapp" href="${openUrl(a)}">Open</a></div>
+      <div class="row"><a class="btn wide" id="openapp" href="${openUrl(a)}" target="_blank" rel="noopener">Open</a></div>
       ${me && a.card ? `<div class="kv access"><b>Wallet</b><span>${k ? `This app sees your wallet <span class="tag ok">yes</span> <button type="button" class="link" id="revoke">revoke</button>` : `This app sees your wallet <span class="tag">no</span>${a.wallet ? '<br><span class="muted small">It asks for it when you open it.</span>' : ''}`}</span></div>`
         : a.wallet ? '<p class="muted small">May ask for your wallet – only with your consent.</p>' : ''}`;
     $('#openapp').onclick = () => recent(appKey(a));

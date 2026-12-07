@@ -105,6 +105,10 @@ fn wallet(app: &App, query: &str, referer: &str) -> (u16, Value) {
 
 /// (HTTP-Status, Antwort) fuer GET /r/...; None: keine dieser Schnittstellen
 pub fn handle(app: &App, path: &str, query: &str, referer: &str) -> Option<(u16, Value)> {
+    // Explorer fuer Apps (explorer.rs: /r/explorer/<name>?args=<json>)
+    if let Some(r) = crate::explorer::page_read(app, path, query) {
+        return Some(r);
+    }
     let p = path.strip_prefix("/r/")?;
     let parts: Vec<&str> = p.split('/').collect();
     Some(match parts.as_slice() {
