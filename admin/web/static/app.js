@@ -213,7 +213,7 @@ function fundAndName() {
 // Besitz-Nachweis (dogecoin-arcade owner.py): "arcade-owner\n<netz>\n<knoten>\n<adresse>\n<ablauf>", signiert wie signmessage
 async function publishOwner(name) {
   const expires = Math.floor(Date.now() / 1000) + 400 * 86400 - 3600;
-  const words = `arcade-owner\ntest\n${S.node_id}\n${acct.address}\n${expires}`;
+  const words = `arcade-owner\n${(S.home && S.home.net) || 'test'}\n${S.node_id}\n${acct.address}\n${expires}`;
   await api('/owner', { expires, sig: C.signMessage(acct.priv, words), name });
 }
 

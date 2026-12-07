@@ -165,7 +165,8 @@ fn verify_message(sig_b64: &str, message: &str, address: &str) -> bool {
     m.extend_from_slice(message.as_bytes());
     let Ok(key) = VerifyingKey::recover_from_prehash(&dsha(&m), &sig, recid) else { return false };
     let pt = key.to_encoded_point(compressed);
-    b58check(pkh(), &hash160(pt.as_bytes())) == address
+    // dieselbe Schluessel-Kennung, gleich in welcher Chain-Schreibweise die Adresse kommt (ein Schluessel, eine Person)
+    home::key_hash(address) == Some(hash160(pt.as_bytes()))
 }
 
 // ------------------------------------------------------------------ @name-Regeln (tags.py)
@@ -606,7 +607,55 @@ fn clean_name(s: &str) -> String {
 }
 
 fn utxos(app: &App, addr: &str) -> Result<Vec<Value>, String> {
-    utxo::coins(app, addr)
+    match home::home().port {
+        Some(_) => home_coins(app, addr),
+        None => utxo::coins(app, addr),
+    }
+}
+
+/// Die Coins einer Adresse auf der Heimat mit eigenem Knoten (chaind getaddresscoins, mit Mempool): {txid, vout, sats,
+/// confirmations, scriptPubKey}. Unreife Belohnungen (coinbase/coinstake unter der Reife der Chain) fehlen.
+fn home_coins(app: &App, addr: &str) -> Result<Vec<Value>, String> {
+    let h = home::home();
+    let r = rpc(&app.cfg, "getaddresscoins", json!([home::norm(addr)]))?;
+    let ripe = h.params.map(|p| p.coinbase_maturity as u64).unwrap_or(0);
+    Ok(r["coins"].as_array().cloned().unwrap_or_default().into_iter()
+        .filter(|c| !(c["coinbase"] == true && c["confirmations"].as_u64().unwrap_or(0) <= ripe))
+        .map(|c| json!({"txid": c["txid"], "vout": c["vout"], "sats": c["sats"], "confirmations": c["confirmations"], "scriptPubKey": c["scriptPubKey"]}))
+        .collect())
+}
+
+/// Eingaben und Ausgaben einer vom Browser signierten Rohtransaktion: ([(txid, vout)], [(Wert, Skript hex)], Zeitfeld).
+/// Auf der Heimat mit eigenem Knoten selbst gelesen (der Lese-Port kennt kein decoderawtransaction), sonst ueber den Knoten.
+pub(crate) fn read_raw(cfg: &Cfg, hexs: &str) -> Result<(Vec<(String, u32)>, Vec<(u64, String)>, Option<u32>), String> {
+    if let Some(p) = home::home().params {
+        let raw = hex::decode(hexs.trim()).map_err(|_| "not hex".to_string())?;
+        let t = arcade_chain::Tx::parse_with(&raw, &p.format).map_err(|_| "transaction unreadable".to_string())?;
+        if t.raw.len() != raw.len() {
+            return Err("transaction unreadable (trailing bytes)".into());
+        }
+        let ins = t.inputs.iter().map(|i| (i.prevout.txid.to_hex(), i.prevout.vout)).collect();
+        let outs = t.outputs.iter().map(|o| (o.value, hex::encode(&o.script_pubkey))).collect();
+        return Ok((ins, outs, t.time));
+    }
+    let dec = rpc(cfg, "decoderawtransaction", json!([hexs]))?;
+    let ins = dec["vin"].as_array().into_iter().flatten()
+        .map(|a| (a["txid"].as_str().unwrap_or("").to_string(), a["vout"].as_u64().unwrap_or(u64::MAX) as u32)).collect();
+    let outs = dec["vout"].as_array().into_iter().flatten()
+        .map(|a| (sats(&a["value"]), a["scriptPubKey"]["hex"].as_str().unwrap_or("").to_string())).collect();
+    Ok((ins, outs, None))
+}
+
+/// Ist die signierte Transaktion genau das Angebot (dieselben Eingaben, Ausgaben und, wo es eines gibt, Zeitfeld)?
+pub(crate) fn is_offered(tx: &Value, got: &(Vec<(String, u32)>, Vec<(u64, String)>, Option<u32>)) -> bool {
+    let (ins, outs, time) = got;
+    let want_in = tx["inputs"].as_array().cloned().unwrap_or_default();
+    let want_out = tx["outputs"].as_array().cloned().unwrap_or_default();
+    ins.len() == want_in.len()
+        && ins.iter().zip(&want_in).all(|((t, v), w)| w["txid"].as_str() == Some(t.as_str()) && w["vout"].as_u64() == Some(*v as u64))
+        && outs.len() == want_out.len()
+        && outs.iter().zip(&want_out).all(|((v, s), w)| w["value"].as_u64() == Some(*v) && w["script"].as_str() == Some(s.as_str()))
+        && tx["time"].as_u64().map(|t| t as u32) == *time
 }
 
 fn sats(v: &Value) -> u64 {
@@ -683,9 +732,7 @@ fn build_claim(app: &App, addr: &str, want: &str) -> Result<Value, (u16, String)
 fn fund(app: &App, addr: &str, outs: Vec<(u64, String)>, label: &str) -> Result<Value, (u16, String)> {
     let mut coins = utxos(app, addr).map_err(|e| (502, e))?;
     coins.sort_by_key(|c| std::cmp::Reverse(c["sats"].as_u64().unwrap_or(0)));
-    let k = utxo::key_of(addr).filter(|k| k[0] == 0).ok_or((400, "P2PKH addresses only".to_string()))?;
-    let mut h = [0u8; 20];
-    h.copy_from_slice(&k[1..]);
+    let h = home::key_hash(addr).ok_or((400, "P2PKH addresses only".to_string()))?;
     let mine = p2pkh_script(&h);
     let need: u64 = outs.iter().map(|o| o.0).sum();
     let out_size: u64 = outs.iter().map(|o| 8 + varint(o.1.len() / 2).len() as u64 + o.1.len() as u64 / 2).sum();
@@ -705,7 +752,8 @@ fn fund(app: &App, addr: &str, outs: Vec<(u64, String)>, label: &str) -> Result<
         }
     }
     if inputs.is_empty() || total < need + fee {
-        return Err((400, format!("Not enough testnet PEP on {addr}: {} PEP needed.", fmt_pep((need + fee).max(min_fee_per_kb())))));
+        let u = home::home().unit;
+        return Err((400, format!("Not enough {u} on {addr}: {} {u} needed.", fmt_pep((need + fee).max(min_fee_per_kb())))));
     }
     let change = total - need - fee;
     let mut outputs: Vec<Value> = outs.iter().map(|(v, s)| json!({"value": v, "script": s})).collect();
@@ -713,6 +761,11 @@ fn fund(app: &App, addr: &str, outs: Vec<(u64, String)>, label: &str) -> Result<
         outputs.push(json!({"value": change, "script": mine}));
     }
     let tx = json!({"version": 1, "locktime": 0, "inputs": inputs, "outputs": outputs, "fee": total - outputs.iter().map(|o| o["value"].as_u64().unwrap_or(0)).sum::<u64>()});
+    let mut tx = tx;
+    // Kotia (PPCoin-Art): jede Transaktion traegt ihre Zeit; der Browser signiert sie mit (crypto.js signTx)
+    if home::home().params.is_some_and(|p| p.format.tx_time) {
+        tx["time"] = json!(now());
+    }
     let mut id = [0u8; 8];
     getrandom::getrandom(&mut id).ok();
     let id = hex::encode(id);
@@ -748,21 +801,11 @@ fn send_offer(app: &App, addr: &str, b: &Value) -> Result<(String, String), (u16
     if owner != addr {
         return Err((403, "This offer belongs to another account.".into()));
     }
-    let dec = rpc(&app.cfg, "decoderawtransaction", json!([hexs])).map_err(|e| (400, format!("transaction unreadable: {e}")))?;
-    let vin = dec["vin"].as_array().cloned().unwrap_or_default();
-    let vout = dec["vout"].as_array().cloned().unwrap_or_default();
-    let want_in = tx["inputs"].as_array().unwrap();
-    let want_out = tx["outputs"].as_array().unwrap();
-    let same_in = vin.len() == want_in.len()
-        && vin.iter().zip(want_in).all(|(a, w)| a["txid"] == w["txid"] && a["vout"] == w["vout"]);
-    let same_out = vout.len() == want_out.len()
-        && vout.iter().zip(want_out).all(|(a, w)| {
-            sats(&a["value"]) == w["value"].as_u64().unwrap_or(u64::MAX) && a["scriptPubKey"]["hex"] == w["script"]
-        });
-    if !same_in || !same_out {
+    let got = read_raw(&app.cfg, hexs).map_err(|e| (400, format!("transaction unreadable: {e}")))?;
+    if !is_offered(&tx, &got) {
         return Err((400, "That is not the offered transaction - nothing sent.".into()));
     }
-    let txid = rpc(&app.cfg, "sendrawtransaction", json!([hexs])).map_err(|e| (502, format!("pepecoind refused it: {e}")))?;
+    let txid = rpc(&app.cfg, "sendrawtransaction", json!([hexs])).map_err(|e| (502, format!("the {} node refused it: {e}", home::home().name)))?;
     app.offers.lock().unwrap().remove(id);
     let txid = txid.as_str().unwrap_or("").to_string();
     log(&format!("{} gesendet: {txid}", if tag.starts_with('#') { tag.clone() } else { format!("Claim @{tag}") }));
@@ -776,7 +819,8 @@ fn owner(app: &App, b: &Value) -> Resp {
     if expires <= now() || expires > now() + OWNER_MOST_DAYS * 86400 {
         return err(400, format!("Ablauf muss in der Zukunft liegen, hoechstens {OWNER_MOST_DAYS} Tage"));
     }
-    let words = format!("arcade-owner\ntest\n{node}\n{addr}\n{expires}");
+    // Netz-Wort der Heimat ("kot" auf Kotia, "test" auf Pepecoin Testnet), signiert mit ihrem Praefix
+    let words = format!("arcade-owner\n{}\n{node}\n{addr}\n{expires}", home::home().net);
     if !verify_message(sig, &words, &addr) {
         return err(400, "Signatur passt nicht zum Betreiber");
     }
@@ -1023,4 +1067,58 @@ fn selftest() {
     ix.apply(KIND_TRANSFER, "bobby", "A", Some("C"), "t4", 4);
     assert_eq!(ix.by_addr.get("C").map(String::as_str), Some("bobby"));
     println!("selftest ok");
+}
+
+/// Eine eingeschriebene Inschrift auf der Heimat (Kotia: appnets.rs, Pepecoin Testnet: appindex.rs)
+pub(crate) fn home_inscription(txid: &str) -> Option<appindex::Insc> {
+    if home::is_kot() {
+        appnets::inscription(txid).filter(|(net, _)| *net == "kot").map(|(_, i)| i)
+    } else {
+        appindex::inscription(txid)
+    }
+}
+
+/// P2PKH-Skript (hex) des Schluessels hinter einer Adresse (gleich auf welcher bekannten Chain)
+pub(crate) fn key_script(addr: &str) -> Option<String> {
+    home::key_hash(addr).map(|h| p2pkh_script(&h))
+}
+
+#[cfg(test)]
+mod offer_tests {
+    use super::*;
+
+    /// Eine Kotia-Transaktion (mit Zeitfeld) ist nur dann das Angebot, wenn Eingaben, Ausgaben UND Zeit stimmen
+    #[test]
+    fn a_signed_kotia_tx_must_be_exactly_the_offer() {
+        let p = &arcade_chain::params::KOTIA_MAIN;
+        // version 1, time, 1 Eingabe (leere Signatur), 1 Ausgabe, locktime
+        let mut raw = Vec::new();
+        raw.extend(1u32.to_le_bytes());
+        raw.extend(1_765_000_000u32.to_le_bytes());
+        raw.push(1);
+        raw.extend([0x11u8; 32]);
+        raw.extend(2u32.to_le_bytes());
+        raw.push(0);
+        raw.extend(0xffff_ffffu32.to_le_bytes());
+        raw.push(1);
+        raw.extend(5_000_000u64.to_le_bytes());
+        raw.push(3);
+        raw.extend([0x6a, 0x01, 0x00]);
+        raw.extend(0u32.to_le_bytes());
+        let t = arcade_chain::Tx::parse_with(&raw, &p.format).unwrap();
+        assert_eq!(t.time, Some(1_765_000_000));
+        let got = (t.inputs.iter().map(|i| (i.prevout.txid.to_hex(), i.prevout.vout)).collect::<Vec<_>>(),
+            t.outputs.iter().map(|o| (o.value, hex::encode(&o.script_pubkey))).collect::<Vec<_>>(), t.time);
+        let offer = json!({"inputs": [{"txid": "11".repeat(32), "vout": 2}], "outputs": [{"value": 5_000_000u64, "script": "6a0100"}], "time": 1_765_000_000u64});
+        assert!(is_offered(&offer, &got));
+        let mut later = offer.clone();
+        later["time"] = json!(1_765_000_001u64);
+        assert!(!is_offered(&later, &got));
+        let mut more = offer.clone();
+        more["outputs"][0]["value"] = json!(5_000_001u64);
+        assert!(!is_offered(&more, &got));
+        let mut no_time = offer;
+        no_time.as_object_mut().unwrap().remove("time");
+        assert!(!is_offered(&no_time, &got));
+    }
 }

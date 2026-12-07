@@ -376,10 +376,13 @@ fn me(app: &App, p: &Pub, pk: &str) -> Out {
     };
     ok(json!({"pubkey": pk, "tag": a["tag"], "held": held, "address": addr, "confirmed": conf, "unconfirmed": unconf,
         "faucet": a["faucet"], "pending": a["pending"], "source": a["source"],
-        "faucet_amount": p.faucet_amount, "msgkey": app.msgs.lock().unwrap().keys.get(&addr).map(|k| json!({"pubkey": k.0, "height": k.1})), "names_ready": crate::names::ready(app)}))
+        "faucet_amount": if crate::home::home().port.is_some() { 0.0 } else { p.faucet_amount }, "msgkey": app.msgs.lock().unwrap().keys.get(&addr).map(|k| json!({"pubkey": k.0, "height": k.1})), "names_ready": crate::names::ready(app)}))
 }
 
 fn faucet(app: &App, p: &Pub, r: &Req, pk: &str) -> Out {
+    if crate::home::home().port.is_some() {
+        return bad(409, "This arcade gives no starter coins.");
+    }
     let addr = {
         let a = p.accounts.lock().unwrap();
         if !a[pk]["faucet"].is_null() {
@@ -418,7 +421,7 @@ fn send_public(app: &App, p: &Pub, pk: &str, b: &Value) -> Out {
     let offered = b["offer"].as_str().and_then(|id| app.offers.lock().unwrap().get(id).cloned());
     let res = send_offer(app, &addr, b);
     if let (Ok((txid, label)), Some((_, tx, _))) = (&res, &offered) {
-        let own = utxo::key_of(&addr).map(|k| utxo::script_of(&k)).unwrap_or_default();
+        let own = crate::key_script(&addr).unwrap_or_default();
         let outs = tx["outputs"].as_array().cloned().unwrap_or_default();
         let paid: u64 = outs.iter().filter(|o| o["script"] != own.as_str()).map(|o| o["value"].as_u64().unwrap_or(0)).sum();
         let to = outs.iter().find(|o| o["script"] != own.as_str() && !o["script"].as_str().unwrap_or("").starts_with("6a"))
@@ -454,7 +457,7 @@ fn pay(app: &App, p: &Pub, pk: &str, b: &Value) -> Out {
     let addr = p.accounts.lock().unwrap()[pk]["address"].as_str().unwrap_or("").to_string();
     let to = match crate::sendreq::resolve_to(app, b["to"].as_str().unwrap_or("")) {
         Ok(a) => a,
-        Err(_) => return bad(400, "Unknown recipient: enter an @name or a Pepecoin testnet address (no mainnet)."),
+        Err(_) => return bad(400, format!("Unknown recipient: enter an @name or a {} address.", crate::home::home().name)),
     };
     if to == addr {
         return bad(400, "That is your own address.");
@@ -466,7 +469,7 @@ fn pay(app: &App, p: &Pub, pk: &str, b: &Value) -> Out {
             _ => return bad(400, format!("Amount missing or smaller than {} {}.", fmt_pep(dust()), crate::home::home().unit)),
         }
     } else {
-        if crate::appindex::inscription(&insc).is_none_or(|i| i.owner != addr) {
+        if crate::home_inscription(&insc).is_none_or(|i| !crate::home::same_key(&i.owner, &addr)) {
             return bad(409, "This inscription is not yours (any more).");
         }
         ("inscription", 0, "#Inscription sent")
@@ -519,7 +522,11 @@ fn history(app: &App, p: &Pub, pk: &str) -> Out {
             None => inc.push((t, s, conf)),
         }
     }
-    let tip = app.utxo.lock().unwrap().progress().0 as u64;
+    // Spitze: auf der Heimat mit eigenem Knoten dessen Blockzahl, sonst der UTXO-Index
+    let tip = match crate::home::home().port {
+        Some(_) => rpc(&app.cfg, "getblockcount", json!([])).ok().and_then(|v| v.as_u64()).unwrap_or(0),
+        None => app.utxo.lock().unwrap().progress().0 as u64,
+    };
     let fauc = faucet["txid"].as_str().unwrap_or("");
     let mut rows: Vec<Value> = inc.into_iter().map(|(t, s, conf)| {
         let kind = if t == fauc { "Starter coins" } else { "Received" };
@@ -527,7 +534,11 @@ fn history(app: &App, p: &Pub, pk: &str) -> Out {
     }).collect();
     let n = sent.len();
     for (i, x) in sent.into_iter().enumerate() {
-        let conf = if i + 30 >= n {
+        // Bestaetigungen: Wechselgeld dieser Sendung unter den eigenen Coins; sonst (ohne eigenen Knoten) der Knoten
+        let change = coins.iter().find(|c| c["txid"] == x["txid"]).and_then(|c| c["confirmations"].as_u64());
+        let conf = if change.is_some() || crate::home::home().port.is_some() {
+            change
+        } else if i + 30 >= n {
             rpc(&app.cfg, "getrawtransaction", json!([x["txid"], 1])).ok().map(|v| v["confirmations"].as_u64().unwrap_or(0))
         } else {
             None
