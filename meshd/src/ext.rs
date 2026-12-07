@@ -5,7 +5,7 @@
 //!
 //! Zugang: Unix-Socket (Standard /run/meshd/ext.sock, Rechte 0660, Gruppe von meshd), dazu prueft meshd die
 //! Nutzer-ID der Gegenseite (SO_PEERCRED) gegen MESHD_EXT_UIDS (Standard "0,1001"). Welche Arten es ueberhaupt
-//! gibt, legt MESHD_EXT_KINDS fest (Standard "cr"). Ohne verbundenen Dienst sendet meshd nie einen dieser
+//! gibt, legt MESHD_EXT_KINDS fest (Standard "cr,rooms,ac"; ac = Blob-Stuecke der ARCADE-Chain). Ohne verbundenen Dienst sendet meshd nie einen dieser
 //! Rahmen: ob und was geteilt wird, entscheidet allein der Dienst (Admin-Oberflaeche, Standard: nichts).
 //!
 //! Auf dem Socket: Rahmen = u32 BE Laenge | u16 BE Kopflaenge | Kopf (JSON-Objekt) | Anhang (Bytes).
@@ -50,7 +50,7 @@ impl ExtConfig {
         };
         ExtConfig {
             socket: std::env::var("MESHD_EXT").map(PathBuf::from).unwrap_or_else(|_| "/run/meshd/ext.sock".into()),
-            kinds: list("MESHD_EXT_KINDS", "cr,rooms").into_iter().collect(),
+            kinds: list("MESHD_EXT_KINDS", "cr,rooms,ac").into_iter().collect(),
             uids: list("MESHD_EXT_UIDS", "0,1001").iter().filter_map(|s| s.parse().ok()).collect(),
         }
     }
