@@ -15,6 +15,7 @@ mod sats;
 mod addresses;
 mod lag;
 mod mweb;
+mod moves;
 
 use super::entry::{unbound_outpoint, InscriptionEntry, OutPoint, SatPoint, Statistic};
 use super::{Heights, OrdSink, REGTEST};

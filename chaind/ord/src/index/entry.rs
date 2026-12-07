@@ -64,6 +64,64 @@ impl SatPoint {
   }
 }
 
+/// Eine Bewegung einer Inscription im Bewegungs-Protokoll (Nutzer 2026-12-07 "alle Bewegungen"): daraus leiten
+/// LTC-20, Names und Maps alles ab (Genesis-Empfaenger, erste Bewegung, Verlauf), ohne die Eingangs-Muenzen.
+/// `pos`: die Tx, in der es geschah (Position im Block; eine Landung in der Coinbase: 0); `vout`/`offset`: wo sie
+/// landete. Besondere Ausgaenge: `VOUT_NULL` (an den Miner verloren), `VOUT_UNBOUND`; bei `MoveKind::Fee` ist sie
+/// noch nirgends gelandet (die Landung folgt mit der Coinbase desselben Blocks).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Move {
+  pub seq: u32,
+  pub pos: u32,
+  pub kind: MoveKind,
+  pub vout: u32,
+  pub offset: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveKind {
+  /// Die Inscription entsteht und landet hier
+  Created = 0,
+  /// Eine bestehende Inscription wandert hierher
+  Moved = 1,
+  /// Die Tx gibt sie als Gebuehr aus
+  Fee = 2,
+}
+
+pub const VOUT_NULL: u32 = u32::MAX;
+pub const VOUT_UNBOUND: u32 = u32::MAX - 1;
+
+impl Move {
+  pub fn store(&self) -> [u8; 21] {
+    let mut v = [0; 21];
+    v[..4].copy_from_slice(&self.seq.to_be_bytes());
+    v[4..8].copy_from_slice(&self.pos.to_be_bytes());
+    v[8] = self.kind as u8;
+    v[9..13].copy_from_slice(&self.vout.to_be_bytes());
+    v[13..].copy_from_slice(&self.offset.to_be_bytes());
+    v
+  }
+
+  pub fn load(v: &[u8]) -> Option<Move> {
+    if v.len() != 21 {
+      return None;
+    }
+    let kind = match v[8] {
+      0 => MoveKind::Created,
+      1 => MoveKind::Moved,
+      2 => MoveKind::Fee,
+      _ => return None,
+    };
+    Some(Move {
+      seq: u32::from_be_bytes(v[..4].try_into().ok()?),
+      pos: u32::from_be_bytes(v[4..8].try_into().ok()?),
+      kind,
+      vout: u32::from_be_bytes(v[9..13].try_into().ok()?),
+      offset: u64::from_be_bytes(v[13..].try_into().ok()?),
+    })
+  }
+}
+
 /// Wo ein Sat liegt, als Verweis (Nutzer 2026-12-07, "pointers only"): Hoehe u32, Tx-Position u32, Ausgang u32,
 /// Versatz u64 (20 Byte, BE) statt txid + Ausgang + Versatz (44 Byte); die txid steht im Rohblock. Der null- und der
 /// unbound-Ausgang (keine Tx): Hoehe u32::MAX, Position 0 (null) bzw. 1 (unbound).
@@ -328,6 +386,11 @@ pub mod key {
   /// HOME_INSCRIPTIONS (Wert: Inscription-Id)
   pub fn home(seq: u32) -> Vec<u8> {
     k(b'M', &[&seq.to_be_bytes()])
+  }
+  /// Bewegungs-Protokoll (Nutzer 2026-12-07 "alle Bewegungen"): Block, laufende Nummer im Block (ord-Reihenfolge,
+  /// Coinbase zuletzt); Wert `Move::store`
+  pub fn moved(height: u32, n: u32) -> Vec<u8> {
+    k(b'V', &[&height.to_be_bytes(), &n.to_be_bytes()])
   }
   /// HEIGHT_TO_LAST_SEQUENCE_NUMBER
   pub fn height_last(height: u32) -> Vec<u8> {

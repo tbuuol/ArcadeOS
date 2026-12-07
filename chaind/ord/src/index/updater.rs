@@ -7,11 +7,13 @@
 //!   nur die zwei besonderen Ausgaenge (null, unbound) sammelt der Block wie ord und haengt sie am Ende an;
 //! - SEQUENCE_NUMBER_TO_SATPOINT schreibt ord beim Commit fuer jeden Ausgang im Cache: hier beim Schreiben des
 //!   Ausgangs (ein spaeter im Stapel ausgegebener Ausgang wird ueberschrieben, wie er in ord nie geschrieben wird);
-//! - statt TRANSACTION_ID_TO_TRANSACTION (--index-transactions) die Lage der Tx mit neuen Inscriptions (`X`).
+//! - dazu das Bewegungs-Protokoll `V` (Nutzer 2026-12-07 "alle Bewegungen"): jede Entstehung und Bewegung einer
+//!   Inscription als Verweis, die Quelle fuer LTC-20, Names und Maps.
 //! Ein `.unwrap()` von ord (Index haelt an) ist hier ein Fehler (der chaind-Index haelt an).
 
 use super::entry::{is_unknown_sat, unknown_sat_ranges, 
-  is_special_outpoint, key, sat_range_load, sat_range_store, unbound_outpoint, InscriptionEntry, Loc, OutPoint, SatPoint, Statistic,
+  is_special_outpoint, key, sat_range_load, sat_range_store, unbound_outpoint, InscriptionEntry, Loc, Move, MoveKind, OutPoint, SatPoint, Statistic,
+  VOUT_NULL, VOUT_UNBOUND,
 };
 use super::store::{Batch, Store};
 use crate::inscriptions::inscription_id::Txid;
@@ -162,6 +164,9 @@ pub struct InscriptionUpdater<'a, 'b, 't> {
   pub unbound_inscriptions: u64,
   /// utxo_cache, soweit er die besonderen Ausgaenge (null, unbound) betrifft
   pub special: BTreeMap<OutPoint, Vec<u8>>,
+  /// Die Tx, die gerade laeuft (Position im Block), und die Bewegungen dieses Blocks bisher (Bewegungs-Protokoll)
+  pub tx_pos: u32,
+  pub moves: u32,
 }
 
 impl InscriptionUpdater<'_, '_, '_> {
@@ -175,6 +180,7 @@ impl InscriptionUpdater<'_, '_, '_> {
     output_utxo_entries: &mut [Vec<u8>],
     input_sat_ranges: Option<&Vec<&[u8]>>,
   ) -> R<()> {
+    self.tx_pos = tx_position;
     let mut floating_inscriptions = Vec::new();
     let mut id_counter = 0;
     let mut inscribed_offsets = BTreeMap::new();
@@ -377,8 +383,16 @@ impl InscriptionUpdater<'_, '_, '_> {
       self.lost_sats += self.reward - output_value;
       Ok(())
     } else {
+      // als Gebuehr ausgegeben: eine bestehende Inscription bekommt hier ihren Eintrag (eine neue erst, wenn sie in der
+      // Coinbase entsteht); wo sie landet, folgt mit der Coinbase
+      let inscriptions: Vec<Flotsam> = inscriptions.collect();
+      for flotsam in &inscriptions {
+        if let Origin::Old { sequence_number, .. } = flotsam.origin {
+          self.log_move(Move { seq: sequence_number, pos: self.tx_pos, kind: MoveKind::Fee, vout: VOUT_NULL, offset: 0 })?;
+        }
+      }
       self.flotsam.extend(
-        inscriptions.map(|flotsam| Flotsam { offset: self.reward + flotsam.offset - output_value, ..flotsam }),
+        inscriptions.into_iter().map(|flotsam| Flotsam { offset: self.reward + flotsam.offset - output_value, ..flotsam }),
       );
       self.reward += total_input_value - output_value;
       Ok(())
@@ -405,6 +419,13 @@ impl InscriptionUpdater<'_, '_, '_> {
     Err("ord: calculate_sat: Offset hinter den Sat-Ranges (unreachable in ord)".into())
   }
 
+  /// Eine Bewegung ins Bewegungs-Protokoll (Schluessel: Block + laufende Nummer, also in ord-Reihenfolge)
+  fn log_move(&mut self, m: Move) -> R<()> {
+    self.b.put(&key::moved(self.height, self.moves), &m.store())?;
+    self.moves += 1;
+    Ok(())
+  }
+
   fn update_inscription_location(
     &mut self,
     input_sat_ranges: Option<&Vec<&[u8]>>,
@@ -413,6 +434,7 @@ impl InscriptionUpdater<'_, '_, '_> {
     op_return: bool,
     mut normal_output_utxo_entry: Option<&mut Vec<u8>>,
   ) -> R<()> {
+    let created = matches!(flotsam.origin, Origin::New { .. });
     let (unbound, sequence_number) = match flotsam.origin {
       Origin::Old { sequence_number, old_satpoint: _ } => {
         if op_return {
@@ -553,6 +575,16 @@ impl InscriptionUpdater<'_, '_, '_> {
     } else {
       new_satpoint
     };
+
+    let vout = if satpoint.outpoint == OutPoint::null() {
+      VOUT_NULL
+    } else if satpoint.outpoint == unbound_outpoint() {
+      VOUT_UNBOUND
+    } else {
+      satpoint.outpoint.vout
+    };
+    let kind = if created { MoveKind::Created } else { MoveKind::Moved };
+    self.log_move(Move { seq: sequence_number, pos: self.tx_pos, kind, vout, offset: satpoint.offset })?;
 
     // The special outpoints, i.e., the null outpoint and the unbound outpoint,
     // don't follow the normal rules. Unlike real outputs they get written to
@@ -730,6 +762,8 @@ fn index_utxo_entries(
     timestamp: block.header.time,
     unbound_inscriptions,
     special: BTreeMap::new(),
+    tx_pos: 0,
+    moves: 0,
   };
 
   // Updater::sat_ranges_since_flush (Statistik SatRanges)
