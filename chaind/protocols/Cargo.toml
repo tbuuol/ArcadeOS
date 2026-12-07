@@ -1,0 +1,20 @@
+[package]
+name = "chaind-protocols"
+version = "0.1.0"
+edition = "2021"
+description = "LTC-20, .ltc names and .litemap on Litecoin inside the chaind index, derived from the Ordinals movement log (clean-room implementation of the functional specification of 2026-12-07)"
+license = "MIT"
+publish = false
+
+[dependencies]
+chaind-core = { path = "../core" }
+chaind-ord = { path = "../ord" }
+arcade-chain = { path = "../vendor/arcade-chain" }
+heed = "0.20"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+json5 = "=0.4.1"
+sha2 = "0.10"
+
+[dev-dependencies]
+chaind-ltc = { path = "../chains/ltc" }

@@ -187,7 +187,7 @@ impl Index {
         // rebuild (the index directory moved aside). The table carries the sink's name ("ord", "omni").
         let indexed = meta.get(&w, &b"indexed"[..]).map_err(e)?.and_then(|v| <[u8; 4]>::try_from(v).ok()).map(u32::from_be_bytes).unwrap_or(0);
         for s in &sinks {
-            if indexed > 0 && env.open_database::<Bytes, Bytes>(&w, Some(s.name())).map_err(e)?.is_none() {
+            if indexed > 0 && !s.catches_up() && env.open_database::<Bytes, Bytes>(&w, Some(s.name())).map_err(e)?.is_none() {
                 return Err(format!(
                     "{}: the index already holds blocks up to {indexed} without this table; it needs a rebuild (move {} aside)",
                     s.name(),

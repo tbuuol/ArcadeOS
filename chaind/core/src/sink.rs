@@ -43,4 +43,9 @@ pub trait BlockSink: Send + Sync {
     fn done(&self, _r: &heed::RoTxn) -> Result<u32, String> {
         Ok(0)
     }
+    /// Kann der Sink eine neue (leere) Tabelle selbst nachziehen (pending_work aus dem, was andere Sinks schon
+    /// eintrugen)? Dann darf er an einen Index gehaengt werden, der schon Bloecke haelt.
+    fn catches_up(&self) -> bool {
+        false
+    }
 }
