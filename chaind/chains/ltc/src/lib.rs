@@ -1,5 +1,5 @@
 //! chaind chain modules: Litecoin (`ltcmain`, `ltctest` = Litecoin testnet4) and, on the same index, Bitcoin (`btctest`
-//! = Bitcoin testnet4, since 2026-12-01).
+//! = Bitcoin testnet4, since 2026-12-01; `btcmain` since 2026-12-07).
 //!
 //! What is Litecoin's own and not the core's: its parameters (here: the data in `arcade-chain`'s `LITECOIN_*`), its
 //! index run (the UTXO set, grouped by address, in a database of its own: `index.rs`) and the RPC methods that read
@@ -10,7 +10,7 @@ mod index;
 pub use index::{run, Index};
 mod owner;
 
-use arcade_chain::params::{ChainParams, BITCOIN_TEST4, LITECOIN_MAIN, LITECOIN_TEST};
+use arcade_chain::params::{ChainParams, BITCOIN_MAIN, BITCOIN_TEST4, LITECOIN_MAIN, LITECOIN_TEST};
 use chaind_core::config::ChainConf;
 use chaind_core::module::{ChainRpc, ModuleRun, RpcError};
 use chaind_core::{ChainModule, ChainView};
@@ -88,9 +88,9 @@ fn ord_mainnet() -> Result<OrdSink, String> {
         .with_meta(chaind_ord::meta::config::Network::Mainnet, chaind_ord::meta::config::ProtocolProfile::Standard)
 }
 
-/// chaind chain module: Bitcoin, for now `btctest` (testnet4, user 2026-12-01: "tBTC"). Bitcoin is what Litecoin was
-/// forked from: the same transactions, scripts and addresses, without MWEB. So the same index (UTXO set grouped by
-/// address) and the same RPC serve it; only the parameters are its own.
+/// chaind chain module: Bitcoin, `btcmain` (since 2026-12-07) and `btctest` (testnet4, user 2026-12-01: "tBTC").
+/// Bitcoin is what Litecoin was forked from: the same transactions, scripts and addresses, without MWEB. So the same
+/// index (UTXO set grouped by address) and the same RPC serve it; only the parameters are its own.
 pub struct Btc;
 
 impl ChainModule for Btc {
@@ -100,6 +100,8 @@ impl ChainModule for Btc {
 
     fn params(&self, chain: &str) -> Option<&'static ChainParams> {
         match chain {
+            // mainnet (user 2026-12-07: "Leg die Bitcoin-Chain auf /media/bitcoin an"): the plain index, no Omni or Ordinals
+            "btcmain" => Some(&BITCOIN_MAIN),
             "btctest" => Some(&BITCOIN_TEST4),
             // local test bed of Omni (plan 2026-12-01, stage 3 step 2): not in ALL_CHAINS, never offered
             "btcregtest" => Some(&arcade_chain::params::BITCOIN_REGTEST),
@@ -637,6 +639,16 @@ mod tests {
         let omni2: Arc<dyn chaind_core::sink::BlockSink> = Arc::new(OmniSink::new(&chaind_omni::params::OMNILITE_LTC));
         assert!(index::Index::open_with(&d, vec![ord2, omni2]).is_ok());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_bitcoin_module_knows_mainnet_and_testnet4_and_litecoin_stays_its_own() {
+        let genesis = |m: &dyn ChainModule, c: &str| m.params(c).map(|p| p.genesis);
+        assert_eq!(genesis(&Btc, "btcmain"), Some("000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f"));
+        assert_eq!(genesis(&Btc, "btctest"), Some(BITCOIN_TEST4.genesis));
+        assert_eq!(Btc.params("btcmain").unwrap().p2p_port, 8333);
+        assert!(Btc.params("ltcmain").is_none());
+        assert!(Ltc.params("btcmain").is_none());
     }
 }
 
