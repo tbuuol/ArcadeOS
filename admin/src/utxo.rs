@@ -530,3 +530,28 @@ pub fn parse_tx(b: &[u8]) -> Result<Tx<'_>, String> {
     let mut r = Rd { b, p: 0 };
     read_tx(&mut r)
 }
+
+/// Eine Transaktion der Heimat-Chain lesen: auf Kotia (PPCoin-Art) steht nach der Version ein Zeitfeld, das zur txid
+/// gehoert. Antwort: die Transaktion und das Zeitfeld (None auf Chains ohne).
+pub fn parse_home_tx(b: &[u8]) -> Result<(Tx<'_>, Option<u32>), String> {
+    if !crate::home::home().params.is_some_and(|p| p.format.tx_time) {
+        return Ok((parse_tx(b)?, None));
+    }
+    let mut r = Rd { b, p: 4 };
+    let time = r.u32()?;
+    let mut ins = Vec::new();
+    for _ in 0..r.var()? {
+        let prev: Txid = r.take(32)?.try_into().unwrap();
+        let n = r.u32()?;
+        let sig = r.bytes()?;
+        r.take(4)?;
+        ins.push(TxIn { prev: (prev, n), sig });
+    }
+    let mut outs = Vec::new();
+    for _ in 0..r.var()? {
+        let v = r.u64()?;
+        outs.push((v, r.bytes()?));
+    }
+    r.take(4)?;
+    Ok((Tx { txid: dsha(&r.b[..r.p]), ins, outs }, Some(time)))
+}

@@ -1122,3 +1122,30 @@ mod offer_tests {
         assert!(!is_offered(&no_time, &got));
     }
 }
+
+/// Eine Inschrift der Heimat nach ihrer laufenden Nummer: (txid, Inschrift)
+pub(crate) fn home_inscription_by_number(n: u64) -> Option<(String, appindex::Insc)> {
+    if home::is_kot() {
+        appnets::by_number("kot", n)
+    } else {
+        appindex::by_number(n)
+    }
+}
+
+/// Alle Inschriften der Heimat, neueste zuerst
+pub(crate) fn home_inscriptions() -> Vec<(String, appindex::Insc)> {
+    if home::is_kot() {
+        appnets::all_newest_first("kot")
+    } else {
+        appindex::all_newest_first()
+    }
+}
+
+/// Bis wohin der Inschriften-Index der Heimat gelesen hat
+pub(crate) fn home_index_height() -> u32 {
+    if home::is_kot() {
+        appnets::height("kot")
+    } else {
+        appindex::progress().0
+    }
+}

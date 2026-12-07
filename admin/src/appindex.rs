@@ -1015,8 +1015,9 @@ mod swap_tests {
 /// Was der Index mit dieser Transaktion taete: Inschriften mit ihren jetzigen Besitzern (`owners`), `prev` = Adresse
 /// und Betrag jedes Inputs in Reihenfolge, `h` = Blockhoehe. Antwort: Besitzer danach (gleiche Reihenfolge)
 pub fn simulate(owners: &[(String, String)], raw: &[u8], prev: &[(Option<String>, u64)], h: u32) -> Option<Vec<(String, String)>> {
-    let tx = crate::utxo::parse_tx(raw).ok()?;
-    let mut ix = Idx::default();
+    // auf der Heimat-Chain gelesen (Kotia: mit Zeitfeld, Adressen K…)
+    let (tx, _) = crate::utxo::parse_home_tx(raw).ok()?;
+    let mut ix = Idx { ver: crate::msgs::home_ver(), ..Idx::default() };
     for (t, o) in owners {
         ix.insc.insert(t.clone(), Insc { ctype: String::new(), total: 0, sha: [0; 32], creator: o.clone(), h: 0, pieces: vec![], number: 0, owner: o.clone(), json: String::new(), pos: 0 });
     }

@@ -7,7 +7,7 @@
 
 use serde_json::{json, Value};
 
-use crate::appindex::{self, Insc};
+use crate::appindex::Insc;
 use crate::{rpc, App};
 
 fn q<'a>(query: &'a str, k: &str) -> Option<&'a str> {
@@ -36,9 +36,9 @@ fn find(key: &str) -> Option<(String, Insc)> {
     let k = key.trim().to_ascii_lowercase();
     let k = k.strip_prefix("/content/").unwrap_or(&k).to_string();
     if !k.is_empty() && k.bytes().all(|c| c.is_ascii_digit()) {
-        return appindex::by_number(k.parse().ok()?);
+        return crate::home_inscription_by_number(k.parse().ok()?);
     }
-    appindex::inscription(&k).map(|i| (k, i))
+    crate::home_inscription(&k).map(|i| (k, i))
 }
 
 fn list(app: &App, query: &str, owner: Option<&str>, default_limit: i64) -> Value {
@@ -47,7 +47,9 @@ fn list(app: &App, query: &str, owner: Option<&str>, default_limit: i64) -> Valu
     let after = num(query, "after", -1);
     let creator = q(query, "creator").filter(|s| !s.is_empty());
     let owner = owner.or(q(query, "owner").filter(|s| !s.is_empty()));
-    let rows: Vec<Value> = appindex::all_newest_first()
+    let (creator, owner) = (creator.map(crate::home::norm), owner.map(crate::home::norm));
+    let (creator, owner) = (creator.as_deref(), owner.as_deref());
+    let rows: Vec<Value> = crate::home_inscriptions()
         .into_iter()
         .filter(|(_, i)| creator.is_none_or(|c| i.creator == c) && owner.is_none_or(|o| i.owner == o) && i.number as i64 > after)
         .skip(offset)
@@ -108,15 +110,16 @@ fn wallet(app: &App, query: &str, pass: &str, origin: Option<&str>) -> (u16, Val
         Ok(t) => t,
         Err(e) => return e,
     };
-    // Coins aus dem UTXO-Index (bestaetigt und unbestaetigt), in PEP; null solange der Index aufbaut
-    let spendable = crate::utxo::coins(app, &t.address)
+    // Coins der Heimat (bestaetigt und unbestaetigt), in ganzen Coins; null solange die Quelle sie nicht kennt
+    let spendable = crate::utxos(app, &t.address)
         .ok()
         .map(|c| c.iter().map(|x| x["sats"].as_u64().unwrap_or(0)).sum::<u64>() as f64 / crate::COIN as f64);
-    let owned = appindex::all_newest_first().iter().filter(|(_, i)| i.owner == t.address).count();
+    let owned = crate::home_inscriptions().iter().filter(|(_, i)| crate::home::same_key(&i.owner, &t.address)).count();
+    let h = crate::home::home();
     let tag = crate::names::tag_of(app, &t.address);
     (200, json!({
-        "network": "test", "mainnet": false, "addresses": [t.address], "tag": tag,
-        "coin": {"spendable": spendable, "ticker": "tPEP"}, "spendable": spendable,
+        "network": h.net, "mainnet": h.mainnet, "addresses": [t.address], "tag": tag,
+        "coin": {"spendable": spendable, "ticker": h.unit}, "spendable": spendable,
         "tokens": [], "inscriptions": owned, "wallet": "account",
     }))
 }
@@ -138,7 +141,8 @@ pub fn handle(app: &App, path: &str, query: &str, pass: &str, origin: Option<&st
         ["inscriptions", "count"] => {
             let creator = q(query, "creator").filter(|s| !s.is_empty());
             let owner = q(query, "owner").filter(|s| !s.is_empty());
-            let n = appindex::all_newest_first().iter().filter(|(_, i)| creator.is_none_or(|c| i.creator == c) && owner.is_none_or(|o| i.owner == o)).count();
+            let (creator, owner) = (creator.map(crate::home::norm), owner.map(crate::home::norm));
+            let n = crate::home_inscriptions().iter().filter(|(_, i)| creator.as_deref().is_none_or(|c| i.creator == c) && owner.as_deref().is_none_or(|o| i.owner == o)).count();
             (200, json!({"count": n}))
         }
         ["inscriptions", address] => (200, list(app, query, Some(address), 200)),
@@ -178,6 +182,12 @@ pub fn handle(app: &App, path: &str, query: &str, pass: &str, origin: Option<&st
             crate::arcwrite::status(app, page.as_deref(), id)
         }
         // Ist eine Transaktion im Block? (fuer Tausche: settled erst nach dem Block)
+        // Heimat mit eigenem Knoten: der Lese-Port kennt kein getrawtransaction, nur den Mempool (unbestaetigt bekannt)
+        ["tx", txid] if txid.len() == 64 && txid.bytes().all(|c| c.is_ascii_hexdigit()) && crate::home::home().port.is_some() => {
+            let t = txid.to_ascii_lowercase();
+            let waiting = rpc(&app.cfg, "getrawmempool", json!([])).ok().is_some_and(|m| m.as_array().is_some_and(|a| a.iter().any(|x| x.as_str() == Some(t.as_str()))));
+            (200, json!({"txid": t, "known": waiting, "confirmed": false, "confirmations": 0, "conflicted": false, "mempool_only": true}))
+        }
         ["tx", txid] if txid.len() == 64 && txid.bytes().all(|c| c.is_ascii_hexdigit()) => {
             match rpc(&app.cfg, "getrawtransaction", json!([txid.to_ascii_lowercase(), 1])) {
                 Ok(v) => {
@@ -187,11 +197,11 @@ pub fn handle(app: &App, path: &str, query: &str, pass: &str, origin: Option<&st
                 Err(_) => (200, json!({"txid": txid, "known": false, "confirmed": false, "confirmations": 0, "conflicted": false})),
             }
         }
-        ["blockheight"] => (200, json!(appindex::progress().0)),
+        ["blockheight"] => (200, json!(crate::home_index_height())),
         ["blocktime"] => {
             let t = rpc(&app.cfg, "getblockcount", json!([]))
                 .and_then(|n| rpc(&app.cfg, "getblockhash", json!([n])))
-                .and_then(|h| rpc(&app.cfg, "getblockheader", json!([h])))
+                .and_then(|h| rpc(&app.cfg, "getblock", json!([h, true])))
                 .map(|b| b["time"].clone())
                 .unwrap_or(Value::Null);
             (200, t)

@@ -146,6 +146,19 @@ pub fn is_home_address(addr: &str) -> bool {
     decode(addr).is_some_and(|(v, _)| v == home().pkh || v == home().p2sh)
 }
 
+/// Das Ausgabe-Skript (hex) einer Adresse der Heimat: P2PKH oder P2SH. Adressen anderer Netze: None (dorthin wird
+/// von hier nicht gezahlt).
+pub fn script_of(addr: &str) -> Option<String> {
+    let (v, h) = decode(addr)?;
+    if v == home().pkh {
+        Some(format!("76a914{}88ac", hex::encode(h)))
+    } else if v == home().p2sh {
+        Some(format!("a914{}87", hex::encode(h)))
+    } else {
+        None
+    }
+}
+
 /// Stand der Heimat fuer die Seiten
 pub fn describe() -> serde_json::Value {
     let h = home();

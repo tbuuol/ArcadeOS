@@ -13,7 +13,8 @@
 //! * Inschrift uebertragen: OP_RETURN "arcd" + AnyData-Kopf + "INSC" 01 02 <txid, Leitungs-Reihenfolge>, dazu eine
 //!   kleine Ausgabe an den Empfaenger, die nach determine_reference (appindex.rs reference) die Referenz ist; das
 //!   Wechselgeld geht an den Absender und zaehlt dort nicht. Nur der jetzige Besitzer.
-//! * Nur Pepecoin-Testnet: Adressen anderer Netze (auch Mainnet) sind unlesbar und werden abgelehnt.
+//! * Nur die Heimat-Chain (home.rs, Kotia Mainnet; Plan E5: Apps duerfen dort um Zahlungen bitten): Adressen anderer
+//!   Netze werden abgelehnt.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -160,8 +161,7 @@ pub fn transfer_data(txid: &str) -> Option<Vec<u8>> {
 
 /// Die Ausgaben, die eine Bitte verlangt (fund() haengt das Wechselgeld an den Absender an)
 pub fn outputs(kind: &str, to_address: &str, sats: u64, inscription: &str) -> Result<Vec<(u64, String)>, String> {
-    let k = crate::utxo::key_of(to_address).ok_or("not a Pepecoin testnet address")?;
-    let to = crate::utxo::script_of(&k);
+    let to = crate::home::script_of(to_address).ok_or_else(|| format!("not a {} address", crate::home::home().name))?;
     match kind {
         "coins" => Ok(vec![(sats, to)]),
         "inscription" => Ok(vec![(0, crate::op_return_script(&transfer_data(inscription).ok_or("not an inscription id")?)), (dust(), to)]),
@@ -175,8 +175,8 @@ pub fn resolve_to(app: &App, to: &str) -> Result<String, String> {
         let tag = tag.to_ascii_lowercase();
         return crate::names::holder(app, &tag).map(|h| h.address).ok_or_else(|| format!("nobody holds @{tag} on this chain"));
     }
-    // nur Pepecoin-Testnet: andere Netze (Mainnet) haben andere Versionsbytes und sind hier unlesbar
-    crate::utxo::key_of(t).map(|_| t.to_string()).ok_or_else(|| "not a Pepecoin testnet address (mainnet is refused)".to_string())
+    // nur Adressen der Heimat: andere Netze haben andere Versionsbytes
+    crate::home::script_of(t).map(|_| t.to_string()).ok_or_else(|| format!("not a {} address (other networks are refused)", crate::home::home().name))
 }
 
 // ------------------------------------------------------------------ die Seite bittet (r.rs)
@@ -191,8 +191,8 @@ pub fn file(app: &App, t: &crate::viewer::Ticket, b: &Value) -> (u16, Value) {
         Value::String(s) if !s.is_empty() && s.chars().count() <= MAX_REF => s.clone(),
         _ => return (400, json!({"error": format!("ref must be a string of 1 to {MAX_REF} characters, the page's own name for this send (asked again with the same ref, it is not sent twice)")})),
     };
-    if b["chain"].as_str().is_some_and(|c| !c.trim().is_empty() && c.trim() != "test") {
-        return (400, json!({"error": "this arcade sends on Pepecoin testnet only"}));
+    if b["chain"].as_str().is_some_and(|c| !c.trim().is_empty() && c.trim() != crate::home::home().net) {
+        return (400, json!({"error": format!("this arcade sends on {} only (chain \"{}\")", crate::home::home().name, crate::home::home().net)}));
     }
     if !r#ref.is_empty() {
         if let Some(first) = with(app, |s| s.rows.values().find(|a| a.account == t.account && a.r#ref == r#ref).cloned()) {
@@ -213,14 +213,14 @@ pub fn file(app: &App, t: &crate::viewer::Ticket, b: &Value) -> (u16, Value) {
         Ok(a) => a,
         Err(e) => return (400, json!({"error": e})),
     };
-    if to_address == t.address {
+    if crate::home::same_key(&to_address, &t.address) {
         return (400, json!({"error": "that is the player's own address"}));
     }
     let (mut amount, mut sats, mut inscription, mut name) = ("1".to_string(), 0u64, String::new(), String::new());
     if kind == "coins" {
         let Some(s) = parse_amount(&b["amount"]) else { return (400, json!({"error": "say who to pay and how much (amount in coins, e.g. \"1.5\")"})) };
         if s < dust() {
-            return (400, json!({"error": "at least 0.01 coins"}));
+            return (400, json!({"error": format!("at least {} coins", crate::fmt_pep(dust()))}));
         }
         sats = s;
         amount = match &b["amount"] { Value::String(x) => x.trim().to_string(), v => v.to_string() };
@@ -228,12 +228,12 @@ pub fn file(app: &App, t: &crate::viewer::Ticket, b: &Value) -> (u16, Value) {
         let key = b["inscription"].as_str().unwrap_or("").trim().to_ascii_lowercase();
         let key = key.strip_prefix("/content/").unwrap_or(&key).to_string();
         let found = if !key.is_empty() && key.bytes().all(|c| c.is_ascii_digit()) {
-            key.parse().ok().and_then(crate::appindex::by_number)
+            key.parse().ok().and_then(crate::home_inscription_by_number)
         } else {
-            crate::appindex::inscription(&key).map(|i| (key.clone(), i))
+            crate::home_inscription(&key).map(|i| (key.clone(), i))
         };
         let Some((txid, piece)) = found else { return (400, json!({"error": "there is no such inscription"})) };
-        if piece.owner != t.address {
+        if !crate::home::same_key(&piece.owner, &t.address) {
             return (400, json!({"error": "that inscription is not yours to send"}));
         }
         let title = serde_json::from_str::<Value>(&piece.json).ok().and_then(|j| j["name"].as_str().map(|s| s.chars().take(60).collect::<String>()));
@@ -268,7 +268,8 @@ pub fn file(app: &App, t: &crate::viewer::Ticket, b: &Value) -> (u16, Value) {
 /// GET /r/send/<id>: wie die Bitte steht (mit Bestaetigungen, wenn gesendet)
 pub fn status(app: &App, id: &str) -> (u16, Value) {
     let Some(a) = with(app, |s| s.rows.get(id).cloned()) else { return (404, json!({"error": "no such request"})) };
-    let conf = if a.status == "sent" && !a.txid.is_empty() {
+    // Bestaetigungen fragt nur ein Knoten mit getrawtransaction (der eigene Lese-Port der Heimat kennt es nicht)
+    let conf = if a.status == "sent" && !a.txid.is_empty() && crate::home::home().port.is_none() {
         crate::rpc(&app.cfg, "getrawtransaction", json!([a.txid, 1])).ok().map(|v| v["confirmations"].as_u64().unwrap_or(0))
     } else {
         None
@@ -302,7 +303,7 @@ fn mine(app: &App, account: &str, id: &str) -> Result<Ask, (u16, String)> {
 /// Die unsignierte Transaktion zur Bitte (Coins nur von der Adresse des Kontos): {offer, tx, fee}
 pub fn build(app: &App, account: &str, id: &str) -> Result<Value, (u16, String)> {
     let a = mine(app, account, id)?;
-    if a.kind == "inscription" && crate::appindex::inscription(&a.inscription).is_none_or(|i| i.owner != a.address) {
+    if a.kind == "inscription" && crate::home_inscription(&a.inscription).is_none_or(|i| !crate::home::same_key(&i.owner, &a.address)) {
         fail(app, id, "that inscription is not yours to send any more");
         return Err((409, "that inscription is not yours to send any more".into()));
     }
@@ -325,7 +326,7 @@ pub fn send(app: &App, account: &str, id: &str, b: &Value) -> Result<Value, (u16
     if offer.is_empty() || b["offer"].as_str() != Some(offer.as_str()) {
         return Err((400, "not the transaction built for this request - nothing sent".into()));
     }
-    if a.kind == "inscription" && crate::appindex::inscription(&a.inscription).is_none_or(|i| i.owner != a.address) {
+    if a.kind == "inscription" && crate::home_inscription(&a.inscription).is_none_or(|i| !crate::home::same_key(&i.owner, &a.address)) {
         fail(app, id, "that inscription is not yours to send any more");
         return Err((409, "that inscription is not yours to send any more".into()));
     }

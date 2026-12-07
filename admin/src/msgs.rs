@@ -69,6 +69,11 @@ pub struct Ver {
 /// Pepecoin Testnet (der bisherige Index)
 pub const TEST_VER: Ver = Ver { pkh: crate::home::TEST.pkh, p2sh: crate::home::TEST.p2sh };
 
+/// Die Heimat-Chain (home.rs)
+pub fn home_ver() -> Ver {
+    Ver { pkh: crate::home::home().pkh, p2sh: crate::home::home().p2sh }
+}
+
 /// Absender wie die Arcades: Adresse des ersten Inputs
 fn sender_on(tx: &Tx, v: &Ver) -> Option<String> {
     let i = tx.ins.first()?;

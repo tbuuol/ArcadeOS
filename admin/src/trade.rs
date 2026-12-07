@@ -427,6 +427,12 @@ pub fn api(app: &App, me: &str, tag: Option<&str>, coinpub: Option<Vec<u8>>, op:
     if tag.is_none_or(|t| t.is_empty()) {
         return Err((403, "a trade is for a player with an @name: claim one first".into()));
     }
+    // Kotia: der Arcade-Index liest dort (noch) keine Tausche (appnets.rs, Idx::for_chain swaps: false) und kennt die
+    // Betraege frueherer Ausgaben nicht (der Lese-Port hat kein getrawtransaction) - ein Tausch wuerde gesendet, ohne
+    // dass sich die Inschrift bewegt. Bis das geklaert ist: keiner.
+    if crate::home::home().port.is_some() {
+        return Err((409, format!("trades between players are not open on {} yet", crate::home::home().name)));
+    }
     for k in ["chain", "network"] {
         if let Some(n) = b[k].as_str().filter(|n| !n.is_empty()) {
             if !matches!(n, "test" | "pep-test" | "pepecoin-test" | "pepetest") {

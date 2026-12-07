@@ -350,6 +350,27 @@ pub fn inscription(txid: &str) -> Option<(&'static str, Insc)> {
     a.into_iter().find_map(|(net, o)| o.ix.lock().unwrap().insc.get(txid).cloned().map(|i| (net, i)))
 }
 
+/// Eine Inschrift einer Chain nach ihrer laufenden Nummer: (txid, Inschrift)
+pub fn by_number(net: &str, n: u64) -> Option<(String, Insc)> {
+    let o = all().lock().unwrap().iter().find(|(k, _)| **k == net).map(|(_, v)| v.clone())?;
+    let ix = o.ix.lock().unwrap();
+    ix.insc.iter().find(|(_, i)| i.number == n).map(|(t, i)| (t.clone(), i.clone()))
+}
+
+/// Alle Inschriften einer Chain, neueste zuerst: (txid, Inschrift)
+pub fn all_newest_first(net: &str) -> Vec<(String, Insc)> {
+    let Some(o) = all().lock().unwrap().iter().find(|(k, _)| **k == net).map(|(_, v)| v.clone()) else { return Vec::new() };
+    let ix = o.ix.lock().unwrap();
+    let mut v: Vec<(String, Insc)> = ix.insc.iter().map(|(t, i)| (t.clone(), i.clone())).collect();
+    v.sort_by(|a, b| b.1.number.cmp(&a.1.number));
+    v
+}
+
+/// Bis zu welchem Block der Index einer Chain gelesen hat (0: noch keiner)
+pub fn height(net: &str) -> u32 {
+    all().lock().unwrap().iter().find(|(k, _)| **k == net).map(|(_, o)| o.ix.lock().unwrap().height).unwrap_or(0)
+}
+
 /// Inhalt einer Inschrift einer anderen Chain (geprueft beim Zusammensetzen, hier noch einmal gegen den sha256)
 pub fn content(txid: &str) -> Option<(Insc, Vec<u8>)> {
     if txid.len() != 64 || !txid.bytes().all(|c| c.is_ascii_hexdigit()) {
