@@ -43,6 +43,8 @@ mod omni;
 mod arc;
 mod appnets;
 mod arcblob;
+mod arcgit;
+mod arcl;
 use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
 use ripemd::Ripemd160;
 use serde_json::{json, Value};
@@ -895,6 +897,7 @@ fn main() {
         // ... und aus allen anderen Chains, eigenen und geliehenen (appnets.rs, 2026-12-07)
         let a = app.clone();
         std::thread::spawn(move || appnets::run(a));
+        arcgit::run();
         // Inschriften ausliefern (Sandbox; Caddy: /content/* der Arcade-Seite)
         let a = app.clone();
         let cl = env("ADMIN_CONTENT_LISTEN", "127.0.0.1:8098");

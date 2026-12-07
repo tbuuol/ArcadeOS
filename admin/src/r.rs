@@ -105,6 +105,10 @@ fn wallet(app: &App, query: &str, referer: &str) -> (u16, Value) {
 
 /// (HTTP-Status, Antwort) fuer GET /r/...; None: keine dieser Schnittstellen
 pub fn handle(app: &App, path: &str, query: &str, referer: &str) -> Option<(u16, Value)> {
+    // Repositories der ARCADE-Chain (arcgit.rs: /r/git/repos, repo, items)
+    if let Some(r) = crate::arcgit::page_read(path, query) {
+        return Some(r);
+    }
     // Explorer fuer Apps (explorer.rs: /r/explorer/<name>?args=<json>)
     if let Some(r) = crate::explorer::page_read(app, path, query) {
         return Some(r);

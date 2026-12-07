@@ -1,0 +1,124 @@
+# Die ARCADE-Chain: wie sie funktioniert und wie ArcadeOS sie nutzt
+
+Für Menschen und Agents, die an ArcadeOS arbeiten. Stand 2026-12-07. Quellen: arcade-v1 (MIT, lokal unter
+`/root/repos/arcade-v1.20261130`): `docs/ARCADECHAIN.md` (Entwurf + §14 „Regeln wie gebaut“), `docs/HOMECHAIN.md`,
+`docs/FOGSTORE.md`, `crates/arcade-arc` (Konsens), `crates/arcade-ledger` (Ledger), `crates/arcaded` (Dienst).
+Bei Widerspruch gilt der Code von arcade-v1. „Martin“ in den Quellen ist der Entscheider bei arcade-v1.
+
+## 1. Was die ARCADE-Chain ist
+
+- Eigene Coin-Chain **ARCADE** der Arcade-Netzwerks (8 Nachkommastellen, 1 ARCADE = 10^8 Einheiten).
+  Blockzeit 2,5 min, 50 ARCADE pro Block für immer, kein Premine.
+- Bezahlt wird **Speicher**: Arcades halten Kopien der Chains und Indizes des Mesh (versiegelt mit eigenem Schlüssel),
+  werden geprüft (Audits, Serving-Checks) und nach geprüften Bytes bezahlt.
+- **Kein Proof of Work.** Der Schreiber des nächsten Blocks wird ausgelost, gewichtet nach geprüftem Speicher
+  (ECVRF über ed25519 = Mesh-Schlüssel der Arcade), dazu ein **Zeitbeweis** (Chia-Klassengruppen-VDF, Wesolowski) auf
+  jedem Block, damit Geschichte nicht schnell neu geschrieben werden kann.
+- Netze: `arctest` (öffentliches Testnet, läuft; Netz-Tag `ARCADE/arctest`) und `arc` (Mainnet, Block 0 geplant
+  2027-01-01). Adressen Testnet: P2PKH-Version `0x53`, P2SH `0x57`.
+- **Heimat-Chain (HOMECHAIN.md, 2026-11-15):** ARCADE testnet ist die Chain des Ledgers: @tags, Profile, Follows,
+  Posts/Feed, Nachrichten, verknüpfte Wallets, Repos (Arcade Git), App-Store-Standard. Pepecoin testnet ist nur noch
+  eine geteilte Coin-Chain wie andere.
+
+## 2. Block und Konsens (Kurzform, Details ARCADECHAIN.md §14)
+
+- **Hash:** `H(label; teile) = SHA-256(netz-tag ‖ "/" ‖ label ‖ 0x00 ‖ teile)`. Zahlen little-endian, Merkle nach RFC 6962.
+- **Header:** version, height u64, prev, time u64, tx-root, storage-root, Schwierigkeit D u128, Schreiber-Schlüssel,
+  beanspruchtes Gewicht, VRF-Beweis, Zeitbeweis, optional Draw-Seed-Zeitbeweis, Signatur.
+  **Block-ID = double SHA-256 ohne Signatur.**
+- **Zwei Teile pro Block:** (1) Coin-Transaktionen im **Dogecoin-Legacy-Format** (P2PKH, P2SH, bare Multisig, …),
+  (2) **Storage-Section** (Katalog, Registrierungen, Audit-Antworten, Auszahlung) – keine Coins, keine Gebühren.
+- **Block 0 hat keine Transaktionen.** Er ist nur Zahlen (Zeit, Listen-Hashes, zwei Bitcoin-Beacons, Start-D, beim
+  Testnet zusätzlich der Hash des Ledger-Snapshots). Seine ID rechnet jede Arcade selbst aus. **Niemand verleiht
+  Block 0** (Anfrage gibt „Block not found“).
+- **Branch-Wahl:** mehr Gesamt-D, dann kleinere Score-Summe, dann kleinere ID. Reorgs tiefer als 100 Blöcke werden
+  nicht genommen.
+- **Regel-Versionen statt App-Versionen** (`Net::rules`, Höhe pro Version). arctest: 3 ab 0 (Blobs), 4 ab 1 000
+  (u. a. Repo-Push mit Basis-Prüfung), 5 ab 2 150 (Fog-Storage: Blöcke ohne Blob-Bytes gültig), 6 und 7 später
+  (`RULES_V6_HEIGHT`, `RULES_V7_HEIGHT` in `arcade-arc/src/params.rs`). Jeder Mesh-Rahmen trägt `pv` und `rules`.
+- **Coins:** Coinbase zahlt zuerst genau die geschuldeten Auszahlungen, dann 1 ARCADE an den Schreiber; reif nach 100
+  Blöcken; jede ausgebbare Ausgabe ≥ 0,001 ARCADE. Gebühren gehen in den Pot.
+
+## 3. Blobs (Dateien auf der Chain)
+
+- Ein Blob wird in einer Transaktion angekündigt: Ausgabe `OP_RETURN "ablb" ‖ root(32) ‖ len(8 LE) ‖ class(1) ‖
+  encoding(1: 0 roh, 1 gzip) ‖ type`. **Blob-ID = `H(net, "blob", root ‖ len)`**, root = Merkle über 127-Byte-Blätter (`sloth::DATA_LEAF`, das letzte mit Nullen aufgefüllt).
+  So kann jede Arcade Bytes prüfen, die sie von irgendwem bekommt. Größe bis 4 MB (große Blobs bis 100 MB über
+  eigene Regeln, ARCADECHAIN.md §15.6).
+- **Fog-Storage (ab Regel 5):** Blöcke sind auch ohne Blob-Bytes gültig. Ein Block, der Bytes nicht mitbringt, trägt
+  Länge 0 + ID. **Geliehene Blöcke bringen in der Praxis keine Blob-Bytes mit.** Die Bytes halten die Arcades, die
+  sie gespeichert oder angesehen haben. Klassen: Temporary, Release, Permanent, Boost (Kopien-Untergrenze, Preis).
+- **Bytes holen** geht über das Mesh (siehe 6., `bq`).
+
+## 4. Arcade-Transaktionen und Ledger (arcade-ledger)
+
+- **Erkennen:** Class C = Ausgabe `OP_RETURN "arcd" ‖ nutzlast` (Kotia: OP_RETURN bis 10–15 kB). Class B = Ausgabe an
+  die Marker-Adresse (P2PKH von hash160("DogecoinArcade Class B marker v1")) + bare Multisig mit verschleierten Daten.
+- **Absender:** Class C = Adresse der **Ausgabe, die der erste Input ausgibt** (nur P2PKH/P2SH); Class B = Adresse mit
+  dem meisten Input-Wert. Man braucht also die **vorherigen Ausgaben** (Wert + Skript), nicht nur scriptSig.
+  **Empfänger (reference):** die eine Ausgabe-Adresse ≠ Marker, bei mehreren die letzte, die nicht der Absender ist.
+- **Nutzlast:** `version u16 BE ‖ typ u16 BE ‖ …` (Omni-artig). **Typ 200 = AnyData**, deren Daten:
+  - `"INSC" 01 01 …` Inschrift-Stück (Apps), `01 02` Transfer, `01 05–08` Markt (Swap, Offer, Ask, Bundle),
+  - `"INSC" 01 03 len tag` **@tag-Claim**, `01 04` Transfer (an reference), `01 20` Check-in, `01 21` Commitment,
+  - `"REPO" op …` **Repositories** (nur ARCADE), `"A://" …` Profile/Posts/Follows/Kontakte/Reaktionen (APROTO.md).
+- **Ledger-Start:** Block 0 nennt einen **Snapshot der Heimat-Chain** (`Genesis::ledger`, SHA-256). Datei beim Testnet:
+  `crates/arcaded/arctest-ledger.json` (sha256 `4b25079a…`), JSON `{chain, height, block, tags, tokens, balances}`.
+  Vor Block 1 werden dessen @tags (über 300, z. B. strawberry, maya_mesh, thinkpad), Tokens und Guthaben übernommen,
+  @tags **ohne Ablauf-Uhr** (Zeile `{"a", "t":"snapshot", "h":0, "p":i}`). **Ohne Snapshot fehlen die meisten @tags
+  und damit die meisten Repos.**
+- **@tag-Ablauf (nur ARCADE, tags.rs + engine.rs):** jede Arcade-Transaktion des Besitzers ist Aktivität. 365 Tage ohne
+  Aktivität + 30 Tage Gnade → freigegeben. Danach 576 Blöcke (1 Tag) Reveal-Fenster: Claim nur mit Commitment
+  `sha256("arcade tag commit"0 tag 0 address 0 salt 0)` aus einem früheren Block, das früheste gewinnt; danach wieder
+  „wer zuerst claimt“. Check-in kostet ≥ 0,1 ARCADE Gebühr.
+- **Repositories (repos.rs):** Name `@owner/name`. Ops: 1 push (Name, Manifest), 2 maintainer, 3 fork, 4 Issue/PR öffnen
+  (Text als Blob), 5 Kommentar/Review, 6 Status (open/closed/merged), 7 push onto (ab Regel 4: mit Basis, ohne
+  `force` abgelehnt, wenn die Basis nicht der aktuelle Stand ist; op 1 macht ab da nur neue Repos). Pushen dürfen nur
+  Besitzer und Maintainer; Absender braucht ein @tag.
+- **Git-Daten:** Manifest-Blob `{git:"manifest", name, head, refs, packs:[{name, pack, idx}], prev, time}`, Packs =
+  Git-v2-Pack + Index als Blobs.
+
+## 5. Leihen (ARCADECHAIN.md §14.14)
+
+- Eine Arcade ohne eigene ARCADE-Chain **leiht** sie wie eine Coin-Chain über das Mesh (Rahmen `cr`, Angebot nennt
+  Block 0). Eigene Calls: `arcade_headers [from, count]` (≤ 500), `arcade_coinscan`.
+- Der Leiher **prüft alle Köpfe selbst** (Signatur, Auslosung, Zeitbeweis, D, Draw-Seed) und nimmt einen Block nur,
+  wenn seine ID die der Köpfe an der Höhe ist und Transaktionen/Storage zu den Roots passen.
+- **Was er glaubt:** dass Transaktionen eines Blocks gültige Coins ausgeben (Schreiber mit Gewicht müsste lügen), dass
+  ein Coin-Scan nichts weglässt, dass es keinen besseren Branch gibt, den kein Verleiher zeigt.
+- arcade-v1 als Leiher fragt Ledger-Lesungen (Repos, Profile, …) bei einem Verleiher (`explorer.arc_ledger`), ungeprüft.
+  **ArcadeOS rechnet seinen Ledger selbst** (siehe 7.).
+
+## 6. Mesh-Rahmen der ARCADE-Chain (`t:"ac"`)
+
+- Jeder Rahmen: `{t:"ac", op, g:<Block-0-ID hex>, pv:1, rules:[[version, höhe], …], …}`. Fremde `g` / zu altes `pv`
+  werden ignoriert.
+- Ops u. a. `tip`, Köpfe/Blöcke, Transaktionen, `bl` (Blob-Stücke einer wartenden Transaktion), **`bq`** (Blob-Stück
+  fragen) und `a` (Antwort).
+- **Blob holen:** Frage `{op:"bq", id:<n>, b:<blob-id hex>, at:<versatz>}`, Antwort `{op:"a", id:<n>, len, kind, gz?}`
+  + bis 48 000 Bytes oder `{err:"not here"}`. Bis 16 Stücke gleichzeitig. Wer einen Blob angesehen hat, behält und
+  liefert ihn (auch Arcades, die nur leihen).
+
+## 7. ARCADE in ArcadeOS (Stand 2026-12-07)
+
+| Teil | Wo | Was |
+|---|---|---|
+| Köpfe + Blöcke prüfen (geliehen) | `admin/src/arc.rs` | `arctest.json` eingebaut, Zeitbeweis mit Chias VDF, `id_at`, `stored_with_blobs`, `blob_id`, `ac_head`, `ledger_hash` |
+| Blöcke lesen (App-Index) | `admin/src/appnets.rs` | arctest nur, wenn Leihen für arctest an ist; Blobs aus Blöcken nach `<state>/arcblobs` |
+| Blobs übers Mesh holen | `admin/src/arcblob.rs`, meshd `ext.rs` | `bq`/`a` über meshd (Art `ac` seit Commit ac40967), Bytes gegen ID geprüft |
+| Ledger (@tags + Repos) | `admin/src/arcgit.rs`, `admin/src/arcl/` | eigene Berechnung aus geprüften Blöcken; `arcl/` = tags/repos/extract/payload/script aus arcade-ledger (MIT) unverändert; Snapshot `admin/src/arctest-ledger.json`; Journal für Reorgs (300 Blöcke); Zustand `<state>/arcgit.bin` |
+| Lese-API für Apps | `content.rs`/`r.rs` (Port 8098) | `GET /r/git/repos?owner=`, `/r/git/repo?name=@o/n`, `/r/git/items?repo=@o/n[&number=]`, `/r/git/blob/<id>` (Antwort `{ok, result}`) |
+
+`<state>` = `/state/arcade`. Admin-Log: `/var/log/messages` (Zeilen `arcgit:`, `arcblob:`).
+
+**Gelernte Fallen:**
+- Block 0 nicht beim Verleiher anfragen (gibt es nicht als Block); Ledger beginnt mit Block 1.
+- Geliehene Blöcke bringen keine Blob-Bytes: immer über `bq` holen.
+- Ohne den Genesis-Snapshot fehlen @tags → Repos werden als „records come from an @tag“ abgelehnt.
+- Absender kommt aus der vorherigen Ausgabe → der Ledger führt die unverbrauchten Ausgaben der ganzen Chain mit.
+- Query-Werte kommen URL-kodiert (`%40owner%2Fname`).
+
+**Bewusst nicht (Entscheidungen des Users):**
+- Selbst hosten der ARCADE-Chain: nur Idee, wir **bleiben beim Leihen** (2026-12-07).
+- Unsere Blobs an andere ausliefern (`bq` beantworten): noch nicht.
+- Schreiben (Push, Fork, Issues): Stufe 3, eigener Plan nötig.
+- Kotia als Hauptkette für eigene Inhalte, ARCADE für Nachrichten/Feed: Richtung des Users, noch nicht geplant.

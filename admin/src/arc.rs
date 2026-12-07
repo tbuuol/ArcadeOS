@@ -534,3 +534,13 @@ mod tests {
         let _ = Empty.headers(1);
     }
 }
+
+/// Die Regeln der geliehenen ARCADE-Kette (arcgit.rs: ab wann die Basis eines Push geprueft wird)
+pub fn net() -> &'static Net {
+    &def().net
+}
+
+/// Der Ledger-Snapshot, den Block 0 nennt (§15 Schritt 19: @tags, Tokens, Guthaben der Heimat-Chain), sein SHA-256
+pub fn ledger_hash() -> Option<Hash> {
+    def().genesis.ledger
+}
