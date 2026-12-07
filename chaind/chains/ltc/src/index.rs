@@ -174,7 +174,7 @@ impl Index {
         let path = dir.join("index.lmdb");
         std::fs::create_dir_all(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         // address space, not memory; WRITE_MAP: what is dirty is page cache the kernel can take back
-        let env = unsafe { EnvOpenOptions::new().map_size(128 << 30).max_dbs(32).flags(EnvFlags::WRITE_MAP).open(&path) }.map_err(|e| format!("lmdb: {e}"))?;
+        let env = unsafe { EnvOpenOptions::new().map_size(256 << 30).max_dbs(32).flags(EnvFlags::WRITE_MAP).open(&path) }.map_err(|e| format!("lmdb: {e}"))?;
         let mut w = env.write_txn().map_err(|e| e.to_string())?;
         let e = |x: heed::Error| x.to_string();
         let meta = env.create_database(&mut w, Some("meta")).map_err(e)?;
@@ -296,6 +296,12 @@ impl Index {
     /// One block: its transactions in order (an output may be spent later in the same block). Returns the coins each
     /// transaction spent, for the rules.
     pub fn apply_block(&self, w: &mut RwTxn, b: &Block, height: u32) -> Result<Vec<Vec<Coin>>, String> {
+        self.apply_block_from(w, b, height, &NoBlocks)
+    }
+
+    /// Wie `apply_block`; ein Sink mit Abstand (`BlockSink::lag`) bekommt dabei die Bloecke bis `height - lag`,
+    /// gelesen aus `blocks`
+    pub fn apply_block_from(&self, w: &mut RwTxn, b: &Block, height: u32, blocks: &dyn BlockSource) -> Result<Vec<Vec<Coin>>, String> {
         let mut undo = Undo::default();
         let mut spent = Vec::with_capacity(b.txs.len());
         for tx in &b.txs {
@@ -308,10 +314,44 @@ impl Index {
             let _ = self.ids.delete(w, &old);
             let _ = self.undo.delete(w, &old);
         }
-        for s in &self.sinks {
+        for s in self.sinks.iter().filter(|s| s.lag() == 0) {
             s.connect(w, b, height, &spent).map_err(|x| format!("{}: {x}", s.name()))?;
         }
+        for s in self.sinks.iter().filter(|s| s.lag() > 0) {
+            let target = height.saturating_sub(s.lag());
+            let mut done = s.done(w).map_err(|x| format!("{}: {x}", s.name()))?;
+            while done < target {
+                let t = done + 1;
+                let blk = blocks.block(t).ok_or_else(|| format!("{}: Block {t} nicht lesbar", s.name()))?;
+                let coins = self.spent_of(w, &blk, t)?;
+                s.connect(w, &blk, t, &coins).map_err(|x| format!("{}: {x}", s.name()))?;
+                done = t;
+            }
+        }
         Ok(spent)
+    }
+
+    /// Die Muenzen, die der eingetragene Block `height` ausgab, je Transaktion in der Reihenfolge der Eingaenge (aus
+    /// seinem Rueckweg, der die letzten UNDO_KEEP Bloecke haelt)
+    fn spent_of(&self, w: &RwTxn, b: &Block, height: u32) -> Result<Vec<Vec<Coin>>, String> {
+        let rec = self.undo.get(w, &height.to_be_bytes()[..]).map_err(|e| e.to_string())?.ok_or_else(|| format!("no undo record for block {height}"))?;
+        let u = Undo::decode(rec).ok_or("undo record unreadable")?;
+        let mut recs = u.spent.iter();
+        let mut out = Vec::with_capacity(b.txs.len());
+        for tx in &b.txs {
+            let mut coins = Vec::new();
+            if !tx.is_coinbase() {
+                for _ in &tx.inputs {
+                    let (_, raw) = recs.next().ok_or_else(|| format!("undo record of block {height}: too few coins"))?;
+                    coins.push(Rec::decode(raw).and_then(|r| r.coin()).ok_or("undo: out record unreadable")?);
+                }
+            }
+            out.push(coins);
+        }
+        if recs.next().is_some() {
+            return Err(format!("undo record of block {height}: too many coins"));
+        }
+        Ok(out)
     }
 
     /// Take the block at `height` back (a reorg).
@@ -320,7 +360,15 @@ impl Index {
         let rec = self.undo.get(w, &key[..]).map_err(|e| e.to_string())?.ok_or_else(|| format!("no undo record for block {height} (a reorg deeper than {UNDO_KEEP}: index again)"))?;
         let u = Undo::decode(rec).ok_or("undo record unreadable")?;
         for s in self.sinks.iter().rev() {
-            s.disconnect(w, height).map_err(|x| format!("{}: {x}", s.name()))?;
+            if s.lag() == 0 {
+                s.disconnect(w, height).map_err(|x| format!("{}: {x}", s.name()))?;
+            } else if s.done(w).map_err(|x| format!("{}: {x}", s.name()))? >= height {
+                return Err(format!(
+                    "{}: a reorg takes back block {height}, which this index (no undo, {} blocks behind) already holds; it needs a rebuild",
+                    s.name(),
+                    s.lag()
+                ));
+            }
         }
         for (op, owner, value) in u.made.iter().rev() {
             self.out.delete(w, &op[..]).map_err(|e| e.to_string())?;
@@ -381,6 +429,15 @@ fn mtp(view: &ChainView, h: u32) -> Option<u32> {
 
 /// The blocks of the active chain as the core stored them, for a sink that reads blocks itself
 struct ViewBlocks<'a>(&'a ChainView);
+
+/// Keine Bloecke (fuer Aufrufer ohne Sink mit Abstand)
+struct NoBlocks;
+
+impl BlockSource for NoBlocks {
+    fn block(&self, _height: u32) -> Option<Block> {
+        None
+    }
+}
 
 impl BlockSource for ViewBlocks<'_> {
     fn block(&self, height: u32) -> Option<Block> {
@@ -477,7 +534,7 @@ pub fn run(view: ChainView, idx: std::sync::Arc<Index>) {
                 let next = h + 1;
                 let Some(raw) = view.block(next) else { break };
                 let b = Block::parse_with(&raw, &view.params.format).map_err(|e| format!("block {next} on disk does not parse: {e}"))?;
-                let coins = idx.apply_block(&mut w, &b, next).map_err(|e| format!("block {next}: {e}"))?;
+                let coins = idx.apply_block_from(&mut w, &b, next, &ViewBlocks(&view)).map_err(|e| format!("block {next}: {e}"))?;
                 // the rules: coin and block rules always; the scripts above the height at which the chain went Live
                 let spent: Vec<Vec<Spent>> = coins
                     .iter()

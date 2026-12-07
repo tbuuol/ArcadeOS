@@ -26,6 +26,8 @@ pest = "=2.9.4"
 pest_derive = "=2.9.4"
 hex = "=0.4.3"
 sha2 = "0.10"
+# Speicherform normalized-v1 der Referenz (storage_codec.rs: zstd mit Woerterbuch)
+zstd = "0.13"
 
 [dev-dependencies]
 chaind-ltc = { path = "../chains/ltc" }

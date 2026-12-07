@@ -24,7 +24,7 @@ use crate::meta::{
     config::{Chain, ChainParams, Network},
     error::Result,
     plugins::Registry,
-    store::{logical, MetaBatch, State},
+    store::{MetaBatch, State},
     types::{BlockRef, BlockStats, Inscription, InscriptionEvent, Location, OutPoint, Owner},
 };
 use crate::script::{Builder, Witness, OP_ENDIF, OP_IF};
@@ -55,6 +55,9 @@ pub struct Harness {
     /// alle Ausgaenge der Testbloecke (Betrag), fuer `spent`
     outputs: std::cell::RefCell<HashMap<OutPoint, u64>>,
     tips: std::cell::RefCell<Vec<BlockRef>>,
+    /// die ganze Tabelle vor jedem Block: die Datenbank hat keinen Rueckweg mehr (Nutzer 2026-12-06), die
+    /// Reorg-Faelle der Referenz-Tests nehmen den Block hier im Test zurueck
+    snapshots: std::cell::RefCell<Vec<Vec<(Vec<u8>, Vec<u8>)>>>,
 }
 
 impl Drop for Harness {
@@ -79,11 +82,11 @@ pub fn store_with(network: Network, registry: &Registry) -> Harness {
     std::fs::create_dir_all(&dir).unwrap();
     let env = unsafe { EnvOpenOptions::new().map_size(1 << 30).max_dbs(4).open(&dir) }.unwrap();
     let mut w = env.write_txn().unwrap();
-    let table = Table::open_named(&env, &mut w, "meta", "meta_undo").unwrap();
+    let table = Table::open_named(&env, &mut w, "ordmeta").unwrap();
     {
         // Store::open: die Index-Identitaet (wie OrdSink::open)
         let mut b = table.batch(&mut w, 0);
-        crate::meta::routes::record_identity(&mut MetaBatch(&mut b)).unwrap();
+        crate::meta::routes::record_identity(&mut MetaBatch(&mut b, Chain::Litecoin.params(network))).unwrap();
     }
     w.commit().unwrap();
     Harness {
@@ -98,6 +101,7 @@ pub fn store_with(network: Network, registry: &Registry) -> Harness {
             .collect(),
         outputs: Default::default(),
         tips: Default::default(),
+        snapshots: Default::default(),
     }
 }
 
@@ -115,10 +119,11 @@ impl Harness {
     where
         F: FnOnce(&mut State<'_>) -> Result<BlockStats>,
     {
+        let snapshot = self.rows();
         let mut w = self.env.write_txn().unwrap();
         {
             let mut b = self.table.batch(&mut w, block.height);
-            let mut kv = MetaBatch(&mut b);
+            let mut kv = MetaBatch(&mut b, self.params);
             crate::meta::store::commit(
                 &mut kv,
                 self.params,
@@ -130,6 +135,7 @@ impl Harness {
         }
         w.commit().unwrap();
         self.tips.borrow_mut().push(block);
+        self.snapshots.borrow_mut().push(snapshot);
         Ok(())
     }
 
@@ -168,10 +174,11 @@ impl Harness {
                     .collect()
             })
             .collect();
+        let snapshot = self.rows();
         let mut w = self.env.write_txn().unwrap();
         let stats = {
             let mut b = self.table.batch(&mut w, height);
-            let mut kv = MetaBatch(&mut b);
+            let mut kv = MetaBatch(&mut b, self.params);
             crate::meta::indexer::apply_block(
                 &mut kv,
                 registry,
@@ -195,6 +202,7 @@ impl Harness {
             }
         }
         self.tips.borrow_mut().push(chain::block_ref(height, block));
+        self.snapshots.borrow_mut().push(snapshot);
         Ok(stats)
     }
 
@@ -269,15 +277,33 @@ impl Harness {
     }
     /// Store::rollback_tip (Rueckweg des obersten Blocks)
     pub fn rollback_tip(&self) -> Result<()> {
-        let height = self.tips.borrow_mut().pop().expect("no block to roll back").height;
+        let height = self.tips.borrow().last().expect("no block to roll back").height;
         let mut w = self.env.write_txn().unwrap();
         {
+            // die Pruefungen der Referenz (nur an der Spitze); den Zustand setzt danach der Schnappschuss
             let mut b = self.table.batch(&mut w, height);
-            crate::meta::store::rollback(&mut MetaBatch(&mut b), height)?;
+            crate::meta::store::rollback(&mut MetaBatch(&mut b, self.params), height)?;
         }
-        self.table.undo_block(&mut w, height).unwrap();
+        let snapshot = self.snapshots.borrow_mut().pop().expect("snapshot");
+        self.tips.borrow_mut().pop();
+        // nur die Zustandszeilen (frueher: Rueckweg); die Hilfstabellen unter AUX schrieb die Referenz ohne Rueckweg,
+        // `rollback` oben hat sie wie dort zurueckgenommen
+        let state = |k: &[u8], v: &[u8]| crate::meta::store::logical(k, v).unwrap().0.first() != Some(&crate::meta::store::AUX);
+        let r: Vec<Vec<u8>> = self.table.iter_all(&w).unwrap().into_iter().filter(|(k, v)| state(k, v)).map(|(k, _)| k).collect();
+        for k in r {
+            self.table.delete_raw(&mut w, &k).unwrap();
+        }
+        for (k, v) in snapshot.into_iter().filter(|(k, v)| state(k, v)) {
+            self.table.put_raw(&mut w, &k, &v).unwrap();
+        }
         w.commit().unwrap();
         Ok(())
+    }
+
+    /// Die ganze Tabelle, wie gespeichert
+    fn rows(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let r = self.env.read_txn().unwrap();
+        self.table.iter_all(&r).unwrap()
     }
 
     /// Lesen wie die Routen (ein Lese-Stand der Tabelle `meta`)
@@ -300,7 +326,7 @@ impl Harness {
         let done = {
             let mut b = self.table.batch(&mut w, 0);
             crate::meta::activity::backfill_activity_batch(
-                &mut MetaBatch(&mut b),
+                &mut MetaBatch(&mut b, self.params),
                 &registry.setup(),
                 self.params,
                 self.params.first_inscription(),
@@ -346,13 +372,13 @@ impl Harness {
     /// Store::status (wie die RPC-Methode ordmeta_status, Kettenspitze = eingetragene Spitze)
     pub fn status(&self, registry: &Registry) -> Result<serde_json::Value> {
         let r = self.env.read_txn().unwrap();
-        let (undo_blocks, undo_bytes, undo_start_height) = self.table.undo_stats(&r).unwrap();
+        let (undo_blocks, undo_bytes, undo_start_height) = (0, 0, None);
         let runtime = crate::meta::routes::Runtime {
             source_tip: self.tip().map_or(0, |t| t.height),
             undo_blocks,
             undo_bytes,
             undo_start_height,
-            undo_retention_blocks: crate::index::UNDO_KEEP,
+            undo_retention_blocks: 0,
             database_bytes: self.env.real_disk_size().unwrap(),
             total_rows: self.table.len(&r).unwrap(),
         };
@@ -372,12 +398,11 @@ impl Harness {
 
     fn all(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
         let r = self.env.read_txn().unwrap();
-        let mut all: Vec<_> = self
-            .table
-            .all(&r)
+        let read = crate::meta::view::MetaRead { table: &self.table, r: &r };
+        let mut all: Vec<_> = read
+            .prefix(b"")
             .unwrap()
             .into_iter()
-            .map(|(k, v)| logical(k, v).unwrap())
             // nur STATE der Referenz: die Hilfstabellen (blocks, activity, ...) unter AUX nicht
             .filter(|(k, _)| k.first() != Some(&crate::meta::store::AUX))
             .collect();

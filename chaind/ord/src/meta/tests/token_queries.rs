@@ -73,7 +73,7 @@ pub fn route(
     query: &[(&str, &str)],
 ) -> std::result::Result<Value, (i64, String)> {
     let query: HashMap<String, String> = query.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-    for _ in 0..1000 {
+    for _ in 0..5000 {
         let result = store.ctx(registry, |ctx| crate::meta::rpc::route_with(ctx, plugin, route, &query, None));
         if !matches!(&result, Err((_, m)) if m.ends_with("retry later")) {
             return result;

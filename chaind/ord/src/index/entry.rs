@@ -64,13 +64,87 @@ impl SatPoint {
   }
 }
 
+/// Wo ein Sat liegt, als Verweis (Nutzer 2026-12-07, "pointers only"): Hoehe u32, Tx-Position u32, Ausgang u32,
+/// Versatz u64 (20 Byte, BE) statt txid + Ausgang + Versatz (44 Byte); die txid steht im Rohblock. Der null- und der
+/// unbound-Ausgang (keine Tx): Hoehe u32::MAX, Position 0 (null) bzw. 1 (unbound).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Loc {
+  At { height: u32, pos: u32, vout: u32, offset: u64 },
+  Special(SatPoint),
+}
+
+impl Loc {
+  /// `at`: Hoehe und Position der Tx, deren Ausgang der SatPoint nennt (fuer null/unbound egal)
+  pub fn of(at: (u32, u32), satpoint: SatPoint) -> Loc {
+    if is_special_outpoint(satpoint.outpoint) {
+      Loc::Special(satpoint)
+    } else {
+      Loc::At { height: at.0, pos: at.1, vout: satpoint.outpoint.vout, offset: satpoint.offset }
+    }
+  }
+
+  pub fn store(&self) -> [u8; 20] {
+    let (height, pos, vout, offset) = match *self {
+      Loc::At { height, pos, vout, offset } => (height, pos, vout, offset),
+      Loc::Special(s) => (u32::MAX, u32::from(s.outpoint != OutPoint::null()), 0, s.offset),
+    };
+    let mut v = [0; 20];
+    v[..4].copy_from_slice(&height.to_be_bytes());
+    v[4..8].copy_from_slice(&pos.to_be_bytes());
+    v[8..12].copy_from_slice(&vout.to_be_bytes());
+    v[12..].copy_from_slice(&offset.to_be_bytes());
+    v
+  }
+
+  pub fn load(v: &[u8]) -> Option<Loc> {
+    if v.len() != 20 {
+      return None;
+    }
+    let mut r = Reader(v);
+    let height = u32::from_be_bytes(r.take()?);
+    let pos = u32::from_be_bytes(r.take()?);
+    let vout = u32::from_be_bytes(r.take()?);
+    let offset = u64::from_be_bytes(r.take()?);
+    Some(if height == u32::MAX {
+      let outpoint = match pos {
+        0 => OutPoint::null(),
+        1 => unbound_outpoint(),
+        _ => return None,
+      };
+      Loc::Special(SatPoint { outpoint, offset })
+    } else {
+      Loc::At { height, pos, vout, offset }
+    })
+  }
+
+  /// Die Tx (Hoehe, Position), wenn es eine gibt
+  pub fn tx(&self) -> Option<(u32, u32)> {
+    match *self {
+      Loc::At { height, pos, .. } => Some((height, pos)),
+      Loc::Special(_) => None,
+    }
+  }
+
+  /// Der SatPoint, mit der txid aus dem Rohblock
+  pub fn satpoint(&self, txid_at: &dyn Fn(u32, u32) -> Result<Txid, String>) -> Result<SatPoint, String> {
+    match *self {
+      Loc::At { height, pos, vout, offset } => Ok(SatPoint { outpoint: OutPoint { txid: txid_at(height, pos)?, vout }, offset }),
+      Loc::Special(s) => Ok(s),
+    }
+  }
+}
+
 #[derive(Debug, Eq, PartialEq, Clone)]
 pub struct InscriptionEntry {
   pub charms: u16,
   pub fee: u64,
+  /// Hoehe des Reveal-Blocks; mit `tx` der Verweis auf die Genesis-Tx (ord: id.txid, hier aus dem Rohblock)
   pub height: u32,
   pub hidden: bool,
-  pub id: InscriptionId,
+  /// Position der Reveal-Tx im Block (statt ihrer txid, Nutzer 2026-12-07 "pointers only")
+  pub tx: u32,
+  /// id.index (das wievielte Envelope der Tx)
+  pub index: u32,
   pub inscription_number: i32,
   pub parents: Vec<u32>,
   pub sat: Option<Sat>,
@@ -79,16 +153,21 @@ pub struct InscriptionEntry {
 }
 
 impl InscriptionEntry {
-  /// charms u16, fee u64, height u32, hidden u8, txid 32, index u32, number i32, sat (0 | 1 + u64), sequence u32,
+  /// Die Inscription-Id, mit der txid der Reveal-Tx aus dem Rohblock
+  pub fn id(&self, txid_at: &dyn Fn(u32, u32) -> Result<Txid, String>) -> Result<InscriptionId, String> {
+    Ok(InscriptionId { txid: txid_at(self.height, self.tx)?, index: self.index })
+  }
+
+  /// charms u16, fee u64, height u32, hidden u8, tx u32, index u32, number i32, sat (0 | 1 + u64), sequence u32,
   /// timestamp u32, parents (je u32) bis zum Ende; alles BE
   pub fn store(&self) -> Vec<u8> {
-    let mut v = Vec::with_capacity(72 + 4 * self.parents.len());
+    let mut v = Vec::with_capacity(44 + 4 * self.parents.len());
     v.extend(self.charms.to_be_bytes());
     v.extend(self.fee.to_be_bytes());
     v.extend(self.height.to_be_bytes());
     v.push(self.hidden as u8);
-    v.extend(self.id.txid);
-    v.extend(self.id.index.to_be_bytes());
+    v.extend(self.tx.to_be_bytes());
+    v.extend(self.index.to_be_bytes());
     v.extend(self.inscription_number.to_be_bytes());
     match self.sat {
       Some(sat) => {
@@ -111,7 +190,7 @@ impl InscriptionEntry {
     let fee = u64::from_be_bytes(r.take()?);
     let height = u32::from_be_bytes(r.take()?);
     let hidden = r.take::<1>()?[0] != 0;
-    let txid = r.take::<32>()?;
+    let tx = u32::from_be_bytes(r.take()?);
     let index = u32::from_be_bytes(r.take()?);
     let inscription_number = i32::from_be_bytes(r.take()?);
     let sat = match r.take::<1>()?[0] {
@@ -124,18 +203,7 @@ impl InscriptionEntry {
       return None;
     }
     let parents = r.0.chunks(4).map(|c| u32::from_be_bytes(c.try_into().unwrap())).collect();
-    Some(Self {
-      charms,
-      fee,
-      height,
-      hidden,
-      id: InscriptionId { txid, index },
-      inscription_number,
-      parents,
-      sat,
-      sequence_number,
-      timestamp,
-    })
+    Some(Self { charms, fee, height, hidden, tx, index, inscription_number, parents, sat, sequence_number, timestamp })
   }
 }
 
@@ -176,6 +244,26 @@ pub fn sat_range_store(range: SatRange) -> [u8; 11] {
   n.to_le_bytes()[0..11].try_into().unwrap()
 }
 
+/// MWEB ist nicht im Ord-Index (Nutzer 2026-12-06): Sats, die aus MWEB kommen (Peg-out-Ausgaenge, MWEB-Gebuehren in
+/// der Coinbase), sind unbekannt. Sie laufen als Ranges ab dieser Nummer (ueber der ganzen Litecoin-Menge von
+/// 8.4e15, unter 2^53) mit, damit die Reihenfolge der uebrigen Sats stimmt, und werden nie als Sats gemeldet.
+pub const UNKNOWN_SAT: u64 = 8_500_000_000_000_000;
+
+pub fn is_unknown_sat(n: u64) -> bool {
+  n >= UNKNOWN_SAT
+}
+
+/// `len` unbekannte Sats als Ranges (je hoechstens 2^35 - 1 lang)
+pub fn unknown_sat_ranges(mut len: u64) -> Vec<u8> {
+  let mut out = Vec::new();
+  while len > 0 {
+    let n = len.min((1 << DELTA_BITS) - 1);
+    out.extend(sat_range_store((UNKNOWN_SAT, UNKNOWN_SAT + n)));
+    len -= n;
+  }
+  out
+}
+
 /// Die Statistik-Nummern von ord (index.rs `Statistic`), soweit der Index sie fuehrt
 #[derive(Debug, Clone, Copy)]
 pub enum Statistic {
@@ -213,7 +301,7 @@ pub mod key {
   pub fn number(n: i32) -> Vec<u8> {
     k(b'N', &[&((n as u32) ^ 0x8000_0000).to_be_bytes()])
   }
-  /// SEQUENCE_NUMBER_TO_SATPOINT
+  /// SEQUENCE_NUMBER_TO_SATPOINT (Wert: `Loc`, Verweis Hoehe/Position/Ausgang/Versatz)
   pub fn satpoint(seq: u32) -> Vec<u8> {
     k(b'P', &[&seq.to_be_bytes()])
   }
@@ -245,11 +333,6 @@ pub mod key {
   pub fn height_last(height: u32) -> Vec<u8> {
     k(b'B', &[&height.to_be_bytes()])
   }
-  /// statt TRANSACTION_ID_TO_TRANSACTION / txindex: wo eine Tx liegt, die neue Inscriptions enthaelt oder einen Ausgang
-  /// mit Inscriptions schafft (Hoehe u32 + Position u32, BE); bleibt nach dem Ausgeben (Nutzer 2026-12-06)
-  pub fn tx(txid: &Txid) -> Vec<u8> {
-    k(b'X', &[txid])
-  }
   /// RUNE_ID_TO_RUNE_ENTRY (Wert: RuneEntry::store)
   pub fn rune_entry(id: crate::runes::RuneId) -> Vec<u8> {
     k(b'r', &[&super::super::rune_entry::rune_id_store(id)])
@@ -275,7 +358,7 @@ pub mod key {
   pub fn sat_ranges(o: &OutPoint) -> Vec<u8> {
     k(b'R', &[&o.store()])
   }
-  /// SAT_TO_SATPOINT (nur nicht-gewoehnliche Sats; Wert: SatPoint)
+  /// SAT_TO_SATPOINT (nur nicht-gewoehnliche Sats; Wert: `Loc`)
   pub fn sat_satpoint(sat: u64) -> Vec<u8> {
     k(b'a', &[&sat.to_be_bytes()])
   }
@@ -283,6 +366,11 @@ pub mod key {
   pub fn sat_sequence(sat: u64, seq: u32) -> Vec<u8> {
     k(b'z', &[&sat.to_be_bytes(), &seq.to_be_bytes()])
   }
+  /// Der letzte eingetragene Block (BlockSink::done)
+  pub fn done() -> Vec<u8> {
+    k(b'H', &[])
+  }
+
   /// STATISTIC_TO_COUNT
   pub fn statistic(s: Statistic) -> Vec<u8> {
     k(b'!', &[&(s as u64).to_be_bytes()])
@@ -295,21 +383,23 @@ mod tests {
 
   #[test]
   fn inscription_entry() {
-    let id = InscriptionId { txid: [1; 32], index: 7 };
     for (sat, parents) in [(None, vec![]), (Some(Sat(9)), vec![1, 2, 3])] {
       let entry = InscriptionEntry {
         charms: 0x1234,
         fee: 5,
         height: 6,
         hidden: true,
-        id,
+        tx: 11,
+        index: 7,
         inscription_number: -3,
         parents,
         sat,
         sequence_number: 8,
         timestamp: 9,
       };
-      assert_eq!(InscriptionEntry::load(&entry.store()), Some(entry));
+      assert_eq!(InscriptionEntry::load(&entry.store()), Some(entry.clone()));
+      let id = entry.id(&|h, p| if (h, p) == (6, 11) { Ok([1; 32]) } else { Err("falsch".into()) }).unwrap();
+      assert_eq!(id, InscriptionId { txid: [1; 32], index: 7 });
     }
   }
 
@@ -319,6 +409,20 @@ mod tests {
     assert_eq!(SatPoint::load(&s.store()), Some(s));
     assert!(OutPoint::null().is_null());
     assert!(is_special_outpoint(unbound_outpoint()));
+  }
+
+  #[test]
+  fn loc() {
+    let s = SatPoint { outpoint: OutPoint { txid: [3; 32], vout: 4 }, offset: 5 };
+    let l = Loc::of((7, 2), s);
+    assert_eq!(Loc::load(&l.store()), Some(l));
+    assert_eq!(l.satpoint(&|h, p| if (h, p) == (7, 2) { Ok([3; 32]) } else { Err("falsch".into()) }).unwrap(), s);
+    for outpoint in [OutPoint::null(), unbound_outpoint()] {
+      let s = SatPoint { outpoint, offset: 9 };
+      let l = Loc::of((7, 2), s);
+      assert_eq!(l.tx(), None);
+      assert_eq!(Loc::load(&l.store()).unwrap().satpoint(&|_, _| Err("keine Tx".into())).unwrap(), s);
+    }
   }
 
   #[test]

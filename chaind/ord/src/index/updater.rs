@@ -10,8 +10,8 @@
 //! - statt TRANSACTION_ID_TO_TRANSACTION (--index-transactions) die Lage der Tx mit neuen Inscriptions (`X`).
 //! Ein `.unwrap()` von ord (Index haelt an) ist hier ein Fehler (der chaind-Index haelt an).
 
-use super::entry::{
-  is_special_outpoint, key, sat_range_load, sat_range_store, unbound_outpoint, InscriptionEntry, OutPoint, SatPoint, Statistic,
+use super::entry::{is_unknown_sat, unknown_sat_ranges, 
+  is_special_outpoint, key, sat_range_load, sat_range_store, unbound_outpoint, InscriptionEntry, Loc, OutPoint, SatPoint, Statistic,
 };
 use super::store::{Batch, Store};
 use crate::inscriptions::inscription_id::Txid;
@@ -38,9 +38,19 @@ enum Curse {
   UnrecognizedEvenField,
 }
 
+/// inscribed_offsets: die erste Inscription an einem Versatz; eine weitergereichte ueber ihre Sequenznummer, eine
+/// neue dieser Tx ueber ihre Id (steht noch nicht in ID_TO_SEQUENCE_NUMBER)
+#[derive(Debug, Clone, Copy)]
+enum Inscribed {
+  Seq(u32),
+  Id(InscriptionId),
+}
+
 #[derive(Debug, Clone)]
 pub struct Flotsam {
-  inscription_id: InscriptionId,
+  /// die Id einer neuen Inscription; eine weitergereichte kennt ihre Sequenznummer (Origin::Old), ihre txid steht
+  /// nicht im Index (Nutzer 2026-12-07 "pointers only")
+  inscription_id: Option<InscriptionId>,
   offset: u64,
   origin: Origin,
 }
@@ -53,6 +63,8 @@ enum Origin {
     gallery: bool,
     hidden: bool,
     parents: Vec<InscriptionId>,
+    /// Position der Reveal-Tx im Block (Verweis statt txid)
+    tx: u32,
     reinscription: bool,
     unbound: bool,
     vindicated: bool,
@@ -172,7 +184,6 @@ impl InscriptionUpdater<'_, '_, '_> {
 
     let witnesses: Vec<&[Vec<u8>]> = tx.inputs.iter().map(|i| i.witness.as_slice()).collect();
     let envelopes = ParsedEnvelope::from_witnesses(&witnesses);
-    let has_new_inscriptions = !envelopes.is_empty();
     let mut envelopes = envelopes.into_iter().peekable();
 
     for (input_index, txin) in tx.inputs.iter().enumerate() {
@@ -194,16 +205,14 @@ impl InscriptionUpdater<'_, '_, '_> {
           offset: old_satpoint_offset,
         };
 
-        let inscription_id = load_entry(self.b, sequence_number)?.id;
-
         let offset = total_input_value + old_satpoint_offset;
         floating_inscriptions.push(Flotsam {
           offset,
-          inscription_id,
+          inscription_id: None,
           origin: Origin::Old { sequence_number, old_satpoint },
         });
 
-        inscribed_offsets.entry(offset).or_insert((inscription_id, 0)).1 += 1;
+        inscribed_offsets.entry(offset).or_insert((Inscribed::Seq(sequence_number), 0)).1 += 1;
       }
 
       let offset = total_input_value;
@@ -235,12 +244,14 @@ impl InscriptionUpdater<'_, '_, '_> {
           Some(Curse::Pushnum)
         } else if inscription.stutter {
           Some(Curse::Stutter)
-        } else if let Some((id, count)) = inscribed_offsets.get(&offset) {
+        } else if let Some((first, count)) = inscribed_offsets.get(&offset) {
           if *count > 1 {
             Some(Curse::Reinscription)
           } else {
-            let initial_inscription_sequence_number =
-              get_u32(self.b, &key::id(id))?.ok_or("ord: erste Inscription am Offset fehlt")?;
+            let initial_inscription_sequence_number = match first {
+              Inscribed::Seq(n) => *n,
+              Inscribed::Id(id) => get_u32(self.b, &key::id(id))?.ok_or("ord: erste Inscription am Offset fehlt")?,
+            };
 
             let entry = load_entry(self.b, initial_inscription_sequence_number)?;
 
@@ -260,7 +271,7 @@ impl InscriptionUpdater<'_, '_, '_> {
         let offset = inscription.payload.pointer().filter(|&pointer| pointer < total_output_value).unwrap_or(offset);
 
         floating_inscriptions.push(Flotsam {
-          inscription_id,
+          inscription_id: Some(inscription_id),
           offset,
           origin: Origin::New {
             cursed: curse.is_some() && !jubilant,
@@ -268,6 +279,7 @@ impl InscriptionUpdater<'_, '_, '_> {
             gallery: !inscription.payload.properties().gallery.is_empty(),
             hidden: inscription.payload.hidden(),
             parents: inscription.payload.parents(),
+            tx: tx_position,
             reinscription: inscribed_offsets.contains_key(&offset),
             unbound: input_value == 0
               || curse == Some(Curse::UnrecognizedEvenField)
@@ -276,21 +288,36 @@ impl InscriptionUpdater<'_, '_, '_> {
           },
         });
 
-        inscribed_offsets.entry(offset).or_insert((inscription_id, 0)).1 += 1;
+        inscribed_offsets.entry(offset).or_insert((Inscribed::Id(inscription_id), 0)).1 += 1;
 
         envelopes.next();
         id_counter += 1;
       }
     }
 
-    if has_new_inscriptions {
-      let mut at = self.height.to_be_bytes().to_vec();
-      at.extend(tx_position.to_be_bytes());
-      self.b.put(&key::tx(&txid), &at)?;
+    // ord: potential_parents = die Ids aller schwebenden Inscriptions. Eine weitergereichte kennt hier nur ihre
+    // Sequenznummer: eine behauptete Elter-Id zaehlt, wenn sie eine neue dieser Tx ist oder ueber ID_TO_SEQUENCE_NUMBER
+    // auf eine weitergereichte zeigt (Id <-> Sequenznummer ist eindeutig, also dieselbe Menge wie bei ord)
+    let new_ids = floating_inscriptions.iter().filter_map(|flotsam| flotsam.inscription_id).collect::<HashSet<InscriptionId>>();
+    let old_sequence_numbers = floating_inscriptions
+      .iter()
+      .filter_map(|flotsam| match flotsam.origin {
+        Origin::Old { sequence_number, .. } => Some(sequence_number),
+        Origin::New { .. } => None,
+      })
+      .collect::<HashSet<u32>>();
+    let mut potential_parents = HashSet::new();
+    for flotsam in &floating_inscriptions {
+      if let Origin::New { parents, .. } = &flotsam.origin {
+        for parent in parents {
+          if new_ids.contains(parent)
+            || get_u32(self.b, &key::id(parent))?.is_some_and(|n| old_sequence_numbers.contains(&n))
+          {
+            potential_parents.insert(*parent);
+          }
+        }
+      }
     }
-
-    let potential_parents =
-      floating_inscriptions.iter().map(|flotsam| flotsam.inscription_id).collect::<HashSet<InscriptionId>>();
 
     for flotsam in &mut floating_inscriptions {
       if let Flotsam { origin: Origin::New { parents: purported_parents, .. }, .. } = flotsam {
@@ -369,7 +396,8 @@ impl InscriptionUpdater<'_, '_, '_> {
       let size = end - start;
       if offset + size > input_offset {
         let n = start + input_offset - offset;
-        return Ok(Some(Sat(n)));
+        // ein unbekannter Sat (aus MWEB) hat keine Nummer
+        return Ok((!is_unknown_sat(n)).then_some(Sat(n)));
       }
       offset += size;
     }
@@ -385,7 +413,6 @@ impl InscriptionUpdater<'_, '_, '_> {
     op_return: bool,
     mut normal_output_utxo_entry: Option<&mut Vec<u8>>,
   ) -> R<()> {
-    let inscription_id = flotsam.inscription_id;
     let (unbound, sequence_number) = match flotsam.origin {
       Origin::Old { sequence_number, old_satpoint: _ } => {
         if op_return {
@@ -399,7 +426,8 @@ impl InscriptionUpdater<'_, '_, '_> {
 
         (false, sequence_number)
       }
-      Origin::New { cursed, fee, gallery, hidden, parents, reinscription, unbound, vindicated } => {
+      Origin::New { cursed, fee, gallery, hidden, parents, reinscription, unbound, vindicated, tx } => {
+        let inscription_id = flotsam.inscription_id.ok_or("ord: neue Inscription ohne Id")?;
         let inscription_number = if cursed {
           let number: i32 = self.cursed_inscription_count.try_into().map_err(|_| "ord: zu viele cursed")?;
           self.cursed_inscription_count += 1;
@@ -487,7 +515,8 @@ impl InscriptionUpdater<'_, '_, '_> {
             fee,
             height: self.height,
             hidden,
-            id: inscription_id,
+            tx,
+            index: inscription_id.index,
             inscription_number,
             parents: parent_sequence_numbers,
             sat,
@@ -559,13 +588,14 @@ pub const REGTEST: Heights = Heights { first_inscription: 0, jubilee: 110 };
 
 /// Ausgang mit seiner Inscriptions-Liste schreiben (ord: utxo_cache.insert + commit: OUTPOINT_TO_UTXO_ENTRY und
 /// SEQUENCE_NUMBER_TO_SATPOINT); leere Listen werden nicht gespeichert
-fn write_output(b: &mut Batch, outpoint: OutPoint, inscriptions: &[u8]) -> R<()> {
+/// `at`: Hoehe und Position der Tx, die den Ausgang schafft (SEQUENCE_NUMBER_TO_SATPOINT als Verweis, `Loc`)
+fn write_output(b: &mut Batch, at: (u32, u32), outpoint: OutPoint, inscriptions: &[u8]) -> R<()> {
   if inscriptions.is_empty() {
     return Ok(());
   }
   b.put(&key::utxo(&outpoint), inscriptions)?;
   for (sequence_number, offset) in parse_inscriptions(inscriptions)? {
-    b.put(&key::satpoint(sequence_number), &SatPoint { outpoint, offset }.store())?;
+    b.put(&key::satpoint(sequence_number), &Loc::of(at, SatPoint { outpoint, offset }).store())?;
   }
   Ok(())
 }
@@ -624,8 +654,7 @@ fn hex_decode(s: &str) -> Option<Vec<u8>> {
 /// (Coinbase [0, 50 LTC) an den Genesis-Coinbase-Ausgang; die Inscriptions-Seite ab Hoehe 0 auf Regtest).
 pub fn index_genesis(store: &Store, w: &mut heed::RwTxn, heights: Heights) -> R<()> {
   index_block(store, w, heights, true, None, &genesis_block(), 0, &[Vec::new()])?;
-  // so tief wird nie zurueckgenommen
-  store.forget_block(w, 0)
+  Ok(())
 }
 
 
@@ -643,6 +672,10 @@ fn index_runes(b: &mut Batch, network: Network, block: &Block, height: u32, spen
   };
 
   for (i, tx) in block.txs.iter().enumerate() {
+    // MWEB ist nicht im Ord-Index: die HogEx-Tx (immer die letzte, die Positionen der anderen bleiben)
+    if tx.hogex {
+      continue;
+    }
     let coins = spent.get(i).map(Vec::as_slice).unwrap_or_default();
     rune_updater.index_runes(u32::try_from(i).unwrap(), &Transaction::from_tx(tx), tx.txid.0, coins)?;
   }
@@ -715,6 +748,11 @@ fn index_utxo_entries(
 
   for (tx_offset, tx) in block.txs.iter().enumerate().skip(1).chain(block.txs.iter().enumerate().take(1)) {
     let txid = tx.txid.0;
+    // MWEB ist nicht im Ord-Index (Nutzer 2026-12-06): die HogEx-Tx wird uebergangen (ihre Eingaenge, die Peg-ins und
+    // der alte HogAddr, bleiben stehen; ihre Ausgaenge gibt es hier nicht)
+    if tx.hogex {
+      continue;
+    }
 
     let input_utxo_entries = if tx_offset == 0 {
       Vec::new()
@@ -746,6 +784,8 @@ fn index_utxo_entries(
               ranges
             }
             None if value == 0 => Vec::new(),
+            // ein Peg-out-Ausgang der (uebergangenen) HogEx: Sats aus MWEB, unbekannt
+            None if coin.pegout => unknown_sat_ranges(value),
             None => {
               return Err(format!(
                 "ord: Sat-Ranges fuer {}:{} fehlen (Tx {tx_offset}, Hoehe {height})",
@@ -765,6 +805,21 @@ fn index_utxo_entries(
     let mut output_utxo_entries = tx.outputs.iter().map(|_| Vec::new()).collect::<Vec<Vec<u8>>>();
     let mut output_sat_ranges = tx.outputs.iter().map(|_| Vec::new()).collect::<Vec<Vec<u8>>>();
 
+    // die MWEB-Gebuehren, die die Coinbase mit einfordert, kamen ueber die uebergangene HogEx: unbekannte Sats
+    if sats && tx_offset == 0 && block.txs.iter().any(|t| t.hogex) {
+      let have: u64 = coinbase_inputs.chunks_exact(11).map(|c| { let (s, e) = sat_range_load(c.try_into().unwrap()); e - s }).sum();
+      let need: u64 = tx.outputs.iter().map(|o| o.value).sum();
+      if need > have {
+        coinbase_inputs.extend(unknown_sat_ranges(need - have));
+      }
+    }
+
+    // dasselbe fuer die Inscriptions: die Belohnung reicht bis zu dem, was die Coinbase einfordert (der MWEB-Teil am Ende)
+    if tx_offset == 0 && block.txs.iter().any(|t| t.hogex) {
+      let need: u64 = tx.outputs.iter().map(|o| o.value).sum();
+      inscription_updater.reward = inscription_updater.reward.max(need);
+    }
+
     let input_sat_ranges: Option<Vec<&[u8]>>;
     if sats {
       let leftover_sat_ranges;
@@ -782,6 +837,7 @@ fn index_utxo_entries(
         inscription_updater.b,
         tx,
         txid,
+        (height, u32::try_from(tx_offset).unwrap()),
         &mut output_sat_ranges,
         input_sat_ranges.as_ref().unwrap(),
         &mut leftover,
@@ -802,19 +858,11 @@ fn index_utxo_entries(
         &mut output_utxo_entries,
         input_sat_ranges.as_ref(),
       )?;
-
-      // Nutzer 2026-12-06 (Schritt 3, A): der Ort JEDER Tx, die einen Ausgang mit Inscriptions schafft, auch nach dem
-      // Ausgeben (ord_output, inscription_info: ord holt diese Txs per txindex); nur fuer Inscriptions, kein voller txindex
-      if output_utxo_entries.iter().any(|e| !e.is_empty()) {
-        let mut at = height.to_be_bytes().to_vec();
-        at.extend(u32::try_from(tx_offset).unwrap().to_be_bytes());
-        inscription_updater.b.put(&key::tx(&txid), &at)?;
-      }
     }
 
     for (vout, (output_utxo_entry, sat_ranges)) in output_utxo_entries.into_iter().zip(output_sat_ranges).enumerate() {
       let vout = u32::try_from(vout).unwrap();
-      write_output(inscription_updater.b, OutPoint { txid, vout }, &output_utxo_entry)?;
+      write_output(inscription_updater.b, (height, u32::try_from(tx_offset).unwrap()), OutPoint { txid, vout }, &output_utxo_entry)?;
       write_sat_ranges(inscription_updater.b, OutPoint { txid, vout }, &sat_ranges)?;
     }
   }
@@ -830,13 +878,15 @@ fn index_utxo_entries(
     b.put(&key::height_last(height), &next.to_be_bytes())?;
   }
 
+  // unbekannte Sats (MWEB) gehen nicht verloren, sie sind nie bekannt gewesen
+  let lost_sat_ranges: Vec<u8> = lost_sat_ranges.chunks_exact(11).filter(|c| !is_unknown_sat(sat_range_load((*c).try_into().unwrap()).0)).flatten().copied().collect();
   if !lost_sat_ranges.is_empty() {
     // der Lost-Ausgang (OutPoint null) wird mehrfach beschrieben: die neuen Ranges an die bestehenden anhaengen
     // (commit: UtxoEntryBuf::merged)
     for chunk in lost_sat_ranges.chunks_exact(11) {
       let (start, end) = sat_range_load(chunk.try_into().unwrap());
       if !Sat(start).common() {
-        b.put(&key::sat_satpoint(start), &SatPoint { outpoint: OutPoint::null(), offset: lost_sats }.store())?;
+        b.put(&key::sat_satpoint(start), &Loc::Special(SatPoint { outpoint: OutPoint::null(), offset: lost_sats }).store())?;
       }
 
       lost_sats += end - start;
@@ -852,7 +902,8 @@ fn index_utxo_entries(
   for (outpoint, entry) in special {
     let mut merged = b.get(&key::utxo(&outpoint))?.unwrap_or_default();
     merged.extend(entry);
-    write_output(b, outpoint, &merged)?;
+    // nur null und unbound (keine Tx: der Verweis ist Loc::Special)
+    write_output(b, (u32::MAX, 0), outpoint, &merged)?;
   }
 
   let lost = if sats { lost_sats } else { inscription_lost_sats };
@@ -877,6 +928,8 @@ fn index_transaction_sats(
   b: &mut Batch,
   tx: &Tx,
   txid: Txid,
+  // Hoehe und Position der Tx (Verweis fuer SAT_TO_SATPOINT)
+  at: (u32, u32),
   output_sat_ranges: &mut [Vec<u8>],
   input_sat_ranges: &[&[u8]],
   leftover_sat_ranges: &mut Vec<u8>,
@@ -901,8 +954,8 @@ fn index_transaction_sats(
         ),
       };
 
-      if !Sat(range.0).common() {
-        b.put(&key::sat_satpoint(range.0), &SatPoint { outpoint, offset: output.value - remaining }.store())?;
+      if !is_unknown_sat(range.0) && !Sat(range.0).common() {
+        b.put(&key::sat_satpoint(range.0), &Loc::of(at, SatPoint { outpoint, offset: output.value - remaining }).store())?;
       }
 
       let count = range.1 - range.0;

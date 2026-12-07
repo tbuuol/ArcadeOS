@@ -33,4 +33,14 @@ pub trait BlockSink: Send + Sync {
     /// mehr dorthin, sie brauchen keinen Rueckweg (wie ord: Savepoints nur nahe der Spitze; arcade-v1: settled height).
     /// Der Index sagt es vor jedem Stapel; ohne eigene Umsetzung schreibt der Sink seinen Rueckweg wie bisher.
     fn set_settled(&self, _height: u32) {}
+    /// Bestaetigungen, die ein Block haben muss, bevor dieser Sink ihn bekommt (0 = sofort). Ein Sink mit Abstand
+    /// schreibt keinen Rueckweg: der Index gibt ihm Block h, wenn er Block h + lag eintraegt (die ausgegebenen Muenzen
+    /// aus seinem eigenen Rueckweg), und haelt laut an, wenn ein Reorg tiefer reicht als der Abstand.
+    fn lag(&self) -> u32 {
+        0
+    }
+    /// Bei einem Sink mit Abstand: der letzte Block, den er bekommen hat
+    fn done(&self, _r: &heed::RoTxn) -> Result<u32, String> {
+        Ok(0)
+    }
 }

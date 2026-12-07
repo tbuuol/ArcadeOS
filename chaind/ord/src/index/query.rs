@@ -2,7 +2,7 @@
 //! get_inscription_by_id, get_inscriptions_for_output, get_inscriptions_paginated, get_parents_by_inscription_id,
 //! statistic). Grundlage fuer die JSON-Methoden (Schritt 3) und fuer die portierten Tests.
 
-use super::entry::{is_special_outpoint, key, sat_range_load, InscriptionEntry, OutPoint, SatPoint, Statistic};
+use super::entry::{is_special_outpoint, key, sat_range_load, InscriptionEntry, Loc, OutPoint, SatPoint, Statistic};
 use crate::Sat;
 use super::updater::parse_inscriptions;
 use super::rune_entry::{rune_id_load, RuneEntry};
@@ -58,7 +58,7 @@ impl OrdSink {
         return Ok(None);
       };
       s.get(r, &key::satpoint(sequence_number))?
-        .map(|v| SatPoint::load(&v).ok_or_else(|| "ord: SatPoint unlesbar".to_string()))
+        .map(|v| self.satpoint_of(&v))
         .transpose()
     })
   }
@@ -67,22 +67,63 @@ impl OrdSink {
     Ok(self.sequence_number(inscription_id)?.is_some())
   }
 
-  /// Wo die Tx mit neuen Inscriptions liegt (Hoehe, Position im Block)
-  pub fn transaction_location(&self, txid: &[u8; 32]) -> R<Option<(u32, u32)>> {
-    self.read(|r, s| {
-      Ok(s.get(r, &key::tx(txid))?.and_then(|v| Some((be_u32(v.get(..4)?).ok()?, be_u32(v.get(4..8)?).ok()?))))
+  /// Die Id einer Inscription: die txid ihrer Reveal-Tx aus dem Rohblock (der Eintrag haelt nur den Verweis)
+  pub fn id_of(&self, entry: &InscriptionEntry) -> R<InscriptionId> {
+    entry.id(&|height, pos| self.txid_at(height, pos))
+  }
+
+  /// Ein gespeicherter Ort (SEQUENCE_NUMBER_TO_SATPOINT, SAT_TO_SATPOINT) als SatPoint, die txid aus dem Rohblock
+  pub fn satpoint_of(&self, v: &[u8]) -> R<SatPoint> {
+    Loc::load(v).ok_or("ord: SatPoint unlesbar")?.satpoint(&|height, pos| self.txid_at(height, pos))
+  }
+
+  /// Wo die Tx eines Ausgangs liegt (Hoehe, Position), soweit der Ord-Index sie kennt: ueber die Inscriptions auf einem
+  /// ihrer Ausgaenge, sonst ueber seltene Sats darauf (Sat-Index). Statt der frueheren Tabelle X (Nutzer 2026-12-07:
+  /// eine Inscription kennt zwei Txs, ihre Genesis und ihren jetzigen Ort); eine Tx, deren Ausgaenge der Ord-Index
+  /// nicht mehr fuehrt, ist hier unbekannt (wie bei ord ohne txindex).
+  pub fn locate(&self, outpoint: OutPoint) -> R<Option<(u32, u32)>> {
+    if is_special_outpoint(outpoint) {
+      return Ok(None);
+    }
+    // die Schluessel U/R: Vorsilbe, txid, Ausgang -> alle Ausgaenge dieser Tx liegen beieinander
+    let same_tx = |k: Vec<u8>| k[..33].to_vec();
+    let found = self.read(|r, s| {
+      for (_, entry) in s.prefix(r, &same_tx(key::utxo(&outpoint)))? {
+        if let Some((sequence_number, _)) = parse_inscriptions(&entry)?.first() {
+          if let Some(v) = s.get(r, &key::satpoint(*sequence_number))? {
+            if let Some(at) = Loc::load(&v).ok_or("ord: SatPoint unlesbar")?.tx() {
+              return Ok(Some(at));
+            }
+          }
+        }
+      }
+      for (k, ranges) in s.prefix(r, &same_tx(key::sat_ranges(&outpoint)))? {
+        let vout = be_u32(&k[33..37])?;
+        for c in ranges.chunks_exact(11) {
+          let (start, _) = sat_range_load(c.try_into().unwrap());
+          if let Some(v) = s.get(r, &key::sat_satpoint(start))? {
+            let loc = Loc::load(&v).ok_or("ord: SatPoint unlesbar")?;
+            if matches!(loc, Loc::At { vout: v, .. } if v == vout) {
+              return Ok(loc.tx());
+            }
+          }
+        }
+      }
+      Ok(None)
+    })?;
+    // der Verweis muss wirklich auf diese Tx zeigen
+    Ok(match found {
+      Some((height, pos)) if self.txid_at(height, pos)? == outpoint.txid => Some((height, pos)),
+      _ => None,
     })
   }
 
-  /// get_inscription_by_id: die Tx aus dem Rohblock (statt get_transaction per RPC/txindex)
+  /// get_inscription_by_id: die Reveal-Tx aus dem Rohblock (Verweis im Eintrag, statt get_transaction per txindex)
   pub fn get_inscription_by_id(&self, inscription_id: InscriptionId, blocks: &dyn BlockSource) -> R<Option<Inscription>> {
-    if !self.inscription_exists(inscription_id)? {
-      return Ok(None);
-    }
-
-    let Some((height, position)) = self.transaction_location(&inscription_id.txid)? else {
+    let Some(entry) = self.get_inscription_entry(inscription_id)? else {
       return Ok(None);
     };
+    let (height, position) = (entry.height, entry.tx);
     let Some(block) = blocks.block(height) else {
       return Ok(None);
     };
@@ -112,7 +153,7 @@ impl OrdSink {
         .map(|(sequence_number, offset)| {
           let entry = Self::entry_by_sequence_number(r, s, sequence_number)?;
           let satpoint = SatPoint { outpoint, offset };
-          Ok((satpoint, entry.id))
+          Ok((satpoint, self.id_of(&entry)?))
         })
         .collect::<R<_>>()
         .map(Some)
@@ -141,7 +182,7 @@ impl OrdSink {
       let mut inscriptions = Vec::new();
       for n in (end..=start).rev() {
         if let Some(v) = s.get(r, &key::entry(n))? {
-          inscriptions.push(InscriptionEntry::load(&v).ok_or("ord: Eintrag unlesbar")?.id);
+          inscriptions.push(self.id_of(&InscriptionEntry::load(&v).ok_or("ord: Eintrag unlesbar")?)?);
         }
       }
 
@@ -161,7 +202,7 @@ impl OrdSink {
       let parent_sequences = Self::entry_by_sequence_number(r, s, sequence_number)?.parents;
       parent_sequences
         .into_iter()
-        .map(|parent_sequence_number| Ok(Self::entry_by_sequence_number(r, s, parent_sequence_number)?.id))
+        .map(|parent_sequence_number| Ok(self.id_of(&Self::entry_by_sequence_number(r, s, parent_sequence_number)?)?))
         .collect()
     })
   }
@@ -172,7 +213,7 @@ impl OrdSink {
         return Ok(None);
       };
       s.get(r, &key::entry(sequence_number))?
-        .map(|v| InscriptionEntry::load(&v).map(|e| e.id).ok_or_else(|| "ord: Eintrag unlesbar".to_string()))
+        .map(|v| self.id_of(&InscriptionEntry::load(&v).ok_or("ord: Eintrag unlesbar")?))
         .transpose()
     })
   }
@@ -198,7 +239,7 @@ impl OrdSink {
         .into_iter()
         .skip(page_index.saturating_mul(page_size))
         .take(page_size.saturating_add(1))
-        .map(|(k, _)| Ok(Self::entry_by_sequence_number(r, s, be_u32(&k[5..9])?)?.id))
+        .map(|(k, _)| Ok(self.id_of(&Self::entry_by_sequence_number(r, s, be_u32(&k[5..9])?)?)?))
         .collect::<R<Vec<InscriptionId>>>()?;
 
       let more = children.len() > page_size;
@@ -229,7 +270,7 @@ impl OrdSink {
   pub fn sequence_number_satpoint(&self, sequence_number: u32) -> R<Option<SatPoint>> {
     self.read(|r, s| {
       s.get(r, &key::satpoint(sequence_number))?
-        .map(|v| SatPoint::load(&v).ok_or_else(|| "ord: SatPoint unlesbar".to_string()))
+        .map(|v| self.satpoint_of(&v))
         .transpose()
     })
   }
@@ -246,7 +287,8 @@ impl OrdSink {
     }
     self.read(|r, s| {
       if let Some(ranges) = s.get(r, &key::sat_ranges(&outpoint))? {
-        return Ok(Some(ranges.chunks_exact(11).map(|c| sat_range_load(c.try_into().unwrap())).collect()));
+        // unbekannte Sats (aus MWEB, siehe entry::UNKNOWN_SAT) werden nicht gemeldet
+        return Ok(Some(ranges.chunks_exact(11).map(|c| sat_range_load(c.try_into().unwrap())).filter(|(s, _)| !super::entry::is_unknown_sat(*s)).collect()));
       }
       let present = if is_special_outpoint(outpoint) { s.get(r, &key::utxo(&outpoint))?.is_some() } else { unspent };
       Ok(present.then(Vec::new))
@@ -257,7 +299,7 @@ impl OrdSink {
   pub fn rare_sat_satpoint(&self, sat: Sat) -> R<Option<SatPoint>> {
     self.read(|r, s| {
       s.get(r, &key::sat_satpoint(sat.n()))?
-        .map(|v| SatPoint::load(&v).ok_or_else(|| "ord: SatPoint unlesbar".to_string()))
+        .map(|v| self.satpoint_of(&v))
         .transpose()
     })
   }
@@ -269,7 +311,7 @@ impl OrdSink {
         .into_iter()
         .map(|(k, v)| {
           let sat = u64::from_be_bytes(k.get(1..9).and_then(|x| x.try_into().ok()).ok_or("ord: Sat-Schluessel unlesbar")?);
-          Ok((Sat(sat), SatPoint::load(&v).ok_or("ord: SatPoint unlesbar")?))
+          Ok((Sat(sat), self.satpoint_of(&v)?))
         })
         .collect()
     })
@@ -295,7 +337,7 @@ impl OrdSink {
           return Ok(false);
         }
         let sat = k.get(1..9).and_then(|x| x.try_into().ok()).map(u64::from_be_bytes);
-        match (sat, SatPoint::load(v)) {
+        match (sat, self.satpoint_of(v).ok()) {
           (Some(sat), Some(satpoint)) => rows.push((Sat(sat), satpoint)),
           _ => {
             failed = Some("ord: seltener Sat unlesbar".to_string());
@@ -321,7 +363,7 @@ impl OrdSink {
     self.read(|r, s| {
       Self::sat_sequence_numbers(r, s, sat)?
         .into_iter()
-        .map(|n| Ok(Self::entry_by_sequence_number(r, s, n)?.id))
+        .map(|n| Ok(self.id_of(&Self::entry_by_sequence_number(r, s, n)?)?))
         .collect()
     })
   }
@@ -333,7 +375,7 @@ impl OrdSink {
         .into_iter()
         .skip(usize::try_from(page_index.saturating_mul(page_size)).unwrap_or(usize::MAX))
         .take(usize::try_from(page_size.saturating_add(1)).unwrap_or(usize::MAX))
-        .map(|n| Ok(Self::entry_by_sequence_number(r, s, n)?.id))
+        .map(|n| Ok(self.id_of(&Self::entry_by_sequence_number(r, s, n)?)?))
         .collect::<R<Vec<InscriptionId>>>()?;
 
       let more = ids.len() as u64 > page_size;
@@ -355,7 +397,7 @@ impl OrdSink {
       } else {
         numbers.get(inscription_index.unsigned_abs())
       };
-      n.map(|n| Ok(Self::entry_by_sequence_number(r, s, *n)?.id)).transpose()
+      n.map(|n| Ok(self.id_of(&Self::entry_by_sequence_number(r, s, *n)?)?)).transpose()
     })
   }
 

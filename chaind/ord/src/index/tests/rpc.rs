@@ -258,7 +258,7 @@ fn get_inscriptions_in_block() {
   assert_eq!(context.ok("ord_inscriptions_block", json!([99]))["ids"], json!([]));
 }
 
-/// json_api.rs get_output (ohne Sat-Index: sat_ranges null), dann ausgegeben (Abweichung A), Mempool, Sonderfaelle
+/// json_api.rs get_output (ohne Sat-Index: sat_ranges null), dann ausgegeben, Mempool, Sonderfaelle
 #[test]
 fn get_output() {
   let context = Context::builder().build();
@@ -307,20 +307,16 @@ fn get_output() {
   let v = context.ok("ord_output", json!([format!("{}:0", txh(&spend))]));
   assert_eq!((v["spent"].clone(), v["indexed"].clone(), v["confirmations"].clone()), (json!(false), json!(false), json!(0)));
 
-  // bestaetigt ausgegeben: der Ausgang bleibt abfragbar (Ort X), ohne Inscriptions, die sind weitergezogen
+  // bestaetigt ausgegeben und die Inscriptions sind weitergezogen: der Ord-Index kennt die Tx nicht mehr (keine
+  // Tabelle X, Nutzer 2026-12-07: eine Inscription kennt nur ihre Genesis und ihren jetzigen Ort) -> nicht gefunden,
+  // wie ord ohne txindex
   context.mine_blocks(2);
-  let v = context.ok("ord_output", json!([outpoint]));
-  assert_eq!(v["spent"], json!(true));
-  assert_eq!(v["indexed"], json!(false));
-  assert_eq!(v["confirmations"], json!(3));
-  assert_eq!(v["value"], json!(3 * 50 * COIN_VALUE));
-  assert_eq!(v["address"], json!(addr));
-  assert_eq!(v["inscriptions"], json!([]));
+  assert_eq!(code(context.q("ord_output", json!([outpoint]))), -5);
   let v = context.ok("ord_output", json!([format!("{}:0", txh(&spend))]));
   assert_eq!(v["inscriptions"], json!(ids));
   assert_eq!((v["spent"].clone(), v["indexed"].clone(), v["confirmations"].clone()), (json!(false), json!(true), json!(2)));
 
-  // ausgegebene Coinbase ohne Inscriptions: kein txindex -> nicht gefunden (Abweichung A)
+  // ausgegebene Coinbase ohne Inscriptions: kein txindex -> nicht gefunden
   let cb = context.tx(1, 0).txid.0;
   assert_eq!(code(context.q("ord_output", json!([format!("{}:0", txh(&cb))]))), -5);
   // unverbrauchte Coinbase ohne Inscriptions: wie ord
@@ -558,25 +554,6 @@ fn children_and_parents() {
   assert_eq!(code(context.q("ord_parents", json!([format!("{}i0", "00".repeat(32))]))), -5);
 }
 
-/// Der Ort X wird bei einem Reorg mit zurueckgenommen
-#[test]
-fn tx_location_is_undone_on_reorg() {
-  let context = Context::builder().build();
-  context.mine_blocks(1);
-  let txid = context.broadcast_tx(TransactionTemplate {
-    inputs: &[(1, 0, 0, inscription("text/plain", "hi").to_witness())],
-    ..default()
-  });
-  context.mine_blocks(1);
-  let send = context.broadcast_tx(TransactionTemplate { inputs: &[(2, 1, 0, Witness::new())], ..default() });
-  context.mine_blocks(1);
-  assert_eq!(context.ord.transaction_location(&send).unwrap(), Some((3, 1)));
-  context.invalidate_tip();
-  assert_eq!(context.ord.transaction_location(&send).unwrap(), None);
-  assert_eq!(context.ord.transaction_location(&txid).unwrap(), Some((2, 1)));
-  let v = context.ok("ord_inscription", json!([InscriptionId { txid, index: 0 }.to_string()]));
-  assert_eq!(v["satpoint"], json!(format!("{}:0:0", txh(&txid))));
-}
 
 /// Nur ord_*-Methoden
 #[test]

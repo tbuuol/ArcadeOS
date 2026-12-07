@@ -553,14 +553,16 @@ impl Q<'_> {
     crate::index::updater::genesis_block().txs.into_iter().next()
   }
 
-  /// get_transaction (+ Hoehe): Genesis-Coinbase, sonst der Ort aus `X` (Abweichung A)
-  fn transaction(&self, txid: &Txid) -> Result<Option<(Tx, u32)>, RpcErr> {
+  /// get_transaction (+ Hoehe) fuer die Tx eines Ausgangs: Genesis-Coinbase, sonst ueber die Verweise des Ord-Index
+  /// (Inscriptions oder seltene Sats auf dem Ausgang, OrdSink::locate; Nutzer 2026-12-07, statt Tabelle X)
+  fn transaction(&self, outpoint: &OutPoint) -> Result<Option<(Tx, u32)>, RpcErr> {
+    let txid = &outpoint.txid;
     if let Some(g) = self.genesis_coinbase() {
       if &g.txid.0 == txid {
         return Ok(Some((g, 0)));
       }
     }
-    let Some((height, position)) = self.sink.transaction_location(txid).map_err(internal)? else {
+    let Some((height, position)) = self.sink.locate(*outpoint).map_err(internal)? else {
       return Ok(None);
     };
     let Some(block) = self.chain.block(height) else {
@@ -641,15 +643,16 @@ impl Q<'_> {
         let entry = entry_at(r, s, sequence_number)?;
         let satpoint = s
           .get(r, &key::satpoint(sequence_number))?
-          .and_then(|v| SatPoint::load(&v))
+          .map(|v| self.sink.satpoint_of(&v))
+          .transpose()?
           .ok_or_else(|| format!("ord: SatPoint {sequence_number} fehlt"))?;
 
         let previous = match sequence_number.checked_sub(1) {
-          Some(n) => Some(entry_at(r, s, n)?.id),
+          Some(n) => Some(self.sink.id_of(&entry_at(r, s, n)?)?),
           None => None,
         };
         let next = match sequence_number.checked_add(1) {
-          Some(n) => s.get(r, &key::entry(n))?.and_then(|v| InscriptionEntry::load(&v)).map(|e| e.id),
+          Some(n) => s.get(r, &key::entry(n))?.and_then(|v| InscriptionEntry::load(&v)).map(|e| self.sink.id_of(&e)).transpose()?,
           None => None,
         };
 
@@ -658,14 +661,14 @@ impl Q<'_> {
         let children = all_children
           .iter()
           .take(4)
-          .map(|(k, _)| Ok(entry_at(r, s, be_u32(&k[5..9])?)?.id))
+          .map(|(k, _)| self.sink.id_of(&entry_at(r, s, be_u32(&k[5..9])?)?))
           .collect::<Result<Vec<InscriptionId>, String>>()?;
 
         let parents = entry
           .parents
           .iter()
           .take(4)
-          .map(|parent| Ok(entry_at(r, s, *parent)?.id))
+          .map(|parent| self.sink.id_of(&entry_at(r, s, *parent)?))
           .collect::<Result<Vec<InscriptionId>, String>>()?;
 
         Ok(Some((sequence_number, entry, satpoint, previous, next, child_count, children, parents)))
@@ -678,14 +681,16 @@ impl Q<'_> {
 
     let rune = self.sink.rune_of_sequence(sequence_number).map_err(internal)?;
 
-    let Some(inscription) = self.get_inscription_by_id(entry.id)? else {
+    let id = self.sink.id_of(&entry).map_err(internal)?;
+
+    let Some(inscription) = self.get_inscription_by_id(id)? else {
       return Ok(Value::Null);
     };
 
     let output = if satpoint.outpoint == unbound_outpoint() || satpoint.outpoint == OutPoint::null() {
       None
     } else {
-      let Some((transaction, _)) = self.transaction(&satpoint.outpoint.txid)? else {
+      let Some((transaction, _)) = self.transaction(&satpoint.outpoint)? else {
         return Ok(Value::Null);
       };
       transaction.outputs.into_iter().nth(satpoint.outpoint.vout as usize)
@@ -716,7 +721,7 @@ impl Q<'_> {
       "effective_content_type": effective_mime_type,
       "fee": entry.fee,
       "height": entry.height,
-      "id": entry.id.to_string(),
+      "id": id.to_string(),
       "metaprotocol": inscription.metaprotocol(),
       "next": next.map(|id| id.to_string()),
       "number": entry.inscription_number,
@@ -754,8 +759,8 @@ impl Q<'_> {
           .map(|num| {
             s.get(r, &key::entry(num))?
               .and_then(|v| InscriptionEntry::load(&v))
-              .map(|e| e.id)
               .ok_or_else(|| format!("could not find inscription for inscription number {num}"))
+              .and_then(|e| self.sink.id_of(&e))
           })
           .collect::<Result<Vec<InscriptionId>, String>>()
       })
@@ -806,7 +811,7 @@ impl Q<'_> {
         value = v;
         script_pubkey = script;
       } else {
-        let Some((transaction, height)) = self.transaction(&outpoint.txid)? else {
+        let Some((transaction, height)) = self.transaction(&outpoint)? else {
           return Err(not_found(format!("output {}", outpoint_str(&outpoint))));
         };
         let Some(output) = transaction.outputs.into_iter().nth(outpoint.vout as usize) else {
@@ -992,7 +997,7 @@ impl Q<'_> {
           .iter()
           .skip(page * page_size)
           .take(page_size.saturating_add(1))
-          .map(|sequence_number| Ok(entry_at(r, s, *sequence_number)?.id))
+          .map(|sequence_number| self.sink.id_of(&entry_at(r, s, *sequence_number)?))
           .collect::<Result<Vec<InscriptionId>, String>>()
       })
       .map_err(internal)?;
@@ -1206,7 +1211,7 @@ impl Q<'_> {
       return Ok(script);
     }
     let (tx, _) = self
-      .transaction(&satpoint.outpoint.txid)?
+      .transaction(&satpoint.outpoint)?
       .ok_or_else(|| internal("could not get transaction for sat".to_string()))?;
     tx.outputs
       .into_iter()

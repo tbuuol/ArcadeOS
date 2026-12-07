@@ -358,7 +358,8 @@ fn lookup_keys(code: u8, height: u32, index: u64, record: &Record) -> Vec<Vec<u8
 }
 
 /// normalized.rs OwnerRecord: Skriptlaenge u16 LE + Skript + Adresse (leer, wenn keine)
-pub(crate) struct OwnerRecord {
+#[derive(Clone, Debug)]
+pub struct OwnerRecord {
     pub script: Vec<u8>,
     pub address: String,
 }
@@ -396,7 +397,7 @@ impl OwnerRecord {
 }
 
 /// normalized.rs Writer::intern
-fn intern(b: &mut dyn Kv, params: ChainParams, script: &[u8]) -> Result<u64> {
+pub(crate) fn intern(b: &mut dyn Kv, params: ChainParams, script: &[u8]) -> Result<u64> {
     if let Some(id) = owner_id(&*b, script)? {
         return Ok(id);
     }
@@ -411,7 +412,7 @@ fn intern(b: &mut dyn Kv, params: ChainParams, script: &[u8]) -> Result<u64> {
     Ok(id)
 }
 
-fn owner_id<T: Tables + ?Sized>(t: &T, script: &[u8]) -> Result<Option<u64>> {
+pub(crate) fn owner_id<T: Tables + ?Sized>(t: &T, script: &[u8]) -> Result<Option<u64>> {
     aux_get(t, OWNER_IDS, script)?
         .map(|v| Ok(u64::from_be_bytes(v.as_slice().try_into()?)))
         .transpose()

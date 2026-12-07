@@ -17,12 +17,18 @@ use arcade_chain::Block;
 use chaind_core::mempool::Coin;
 use chaind_core::sink::BlockSink;
 use heed::{Env, RwTxn};
-use std::sync::OnceLock;
+use crate::inscriptions::inscription_id::Txid;
+use chaind_core::sink::BlockSource;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 use store::Store;
 pub use updater::{Heights, LTC_MAINNET, REGTEST};
 
-/// so tief kann der Index zuruecknehmen (chaind-ltc UNDO_KEEP); aelterer Rueckweg wird vergessen
-pub const UNDO_KEEP: u32 = 300;
+/// Bestaetigungen, die ein Block auf ltcmain hat, bevor der Ord-Index ihn eintraegt (ohne Rueckweg, Nutzer 2026-12-06)
+pub const LAG: u32 = 6;
+
+/// So viele Bloecke behaelt der txid-Zwischenspeicher (eine Seite Inscriptions liest bis zu 100)
+const TXID_BLOCKS: usize = 256;
 
 pub struct OrdSink {
   heights: Heights,
@@ -33,17 +39,23 @@ pub struct OrdSink {
   db: OnceLock<(Env, Store)>,
   /// ord-metaprotocols (LTC-20, .ltc, .litemap; Schritt 6): eigene Engine, Tabellen `meta`/`meta_undo`
   meta: Option<Meta>,
+  /// Bestaetigungen vor dem Eintragen (BlockSink::lag): ltcmain `LAG`, die Tests 0
+  lag: u32,
+  /// Die Rohbloecke der aktiven Kette: die Verweise (Hoehe, Position) werden beim Abfragen zu txids (Nutzer
+  /// 2026-12-07 "pointers only"); `txids`: die txids der zuletzt gelesenen Bloecke
+  blocks: OnceLock<Box<dyn BlockSource + Send + Sync>>,
+  txids: Mutex<HashMap<u32, Arc<Vec<Txid>>>>,
 }
 
 impl OrdSink {
   /// Nur Inscriptions (ord ohne --index-runes)
   pub fn new(heights: Heights) -> OrdSink {
-    OrdSink { heights, runes: None, sats: false, db: OnceLock::new(), meta: None }
+    OrdSink { heights, runes: None, sats: false, db: OnceLock::new(), meta: None, lag: 0, blocks: OnceLock::new(), txids: Mutex::default() }
   }
 
   /// Inscriptions und Runen (ord --index-runes)
   pub fn with_runes(heights: Heights, network: Network) -> OrdSink {
-    OrdSink { heights, runes: Some(network), sats: false, db: OnceLock::new(), meta: None }
+    OrdSink { heights, runes: Some(network), sats: false, db: OnceLock::new(), meta: None, lag: 0, blocks: OnceLock::new(), txids: Mutex::default() }
   }
 
   pub fn has_rune_index(&self) -> bool {
@@ -54,6 +66,42 @@ impl OrdSink {
   pub fn with_sats(mut self) -> OrdSink {
     self.sats = true;
     self
+  }
+
+  /// Erst Bloecke mit so vielen Bestaetigungen eintragen (ohne Rueckweg)
+  pub fn with_lag(mut self, lag: u32) -> OrdSink {
+    self.lag = lag;
+    self
+  }
+
+  /// Woher die Abfragen die Rohbloecke lesen (einmal beim Start)
+  pub fn set_blocks(&self, blocks: Box<dyn BlockSource + Send + Sync>) {
+    let _ = self.blocks.set(blocks);
+  }
+
+  /// Die txid der Tx an (Hoehe, Position) aus dem Rohblock. Der Ord-Index haelt nur Bloecke mit `lag` Bestaetigungen,
+  /// die tauscht kein Reorg aus (ein tieferer haelt ihn an), darum darf der Zwischenspeicher nach Hoehe gehen.
+  pub fn txid_at(&self, height: u32, pos: u32) -> Result<Txid, String> {
+    let cached = self.txids.lock().map_err(|_| "ord: txid-Speicher vergiftet")?.get(&height).cloned();
+    let txids = match cached {
+      Some(t) => t,
+      None => {
+        let block = if height == 0 {
+          // ord liest Block 0 mit, chaind beginnt bei 1
+          updater::genesis_block()
+        } else {
+          self.blocks.get().ok_or("ord: keine Rohbloecke")?.block(height).ok_or_else(|| format!("ord: Block {height} fehlt"))?
+        };
+        let t = Arc::new(block.txs.iter().map(|tx| tx.txid.0).collect::<Vec<Txid>>());
+        let mut m = self.txids.lock().map_err(|_| "ord: txid-Speicher vergiftet")?;
+        if m.len() >= TXID_BLOCKS {
+          m.clear();
+        }
+        m.insert(height, t.clone());
+        t
+      }
+    };
+    txids.get(pos as usize).copied().ok_or_else(|| format!("ord: Block {height} hat keine Tx {pos}"))
   }
 
   pub fn has_sat_index(&self) -> bool {
@@ -96,14 +144,14 @@ impl Meta {
     {
       // Store::open der Referenz: die Index-Identitaet
       let mut b = store.batch(w, 0);
-      crate::meta::routes::record_identity(&mut crate::meta::store::MetaBatch(&mut b))
+      crate::meta::routes::record_identity(&mut crate::meta::store::MetaBatch(&mut b, self.params))
         .map_err(|e| format!("meta: Identitaet: {e}"))?;
     }
     loop {
       // Rueckweg-Hoehe 0: es wird nur ohne Rueckweg geschrieben (Hilfstabellen)
       let mut b = store.batch(w, 0);
       let done = crate::meta::activity::backfill_activity_batch(
-        &mut crate::meta::store::MetaBatch(&mut b),
+        &mut crate::meta::store::MetaBatch(&mut b, self.params),
         &setup,
         self.params,
         self.params.first_inscription(),
@@ -121,7 +169,7 @@ impl Meta {
     let store = self.store()?;
     if height >= self.params.first_inscription() {
       let mut b = store.batch(w, height);
-      let mut kv = crate::meta::store::MetaBatch(&mut b);
+      let mut kv = crate::meta::store::MetaBatch(&mut b, self.params);
       let empty = crate::meta::store::tip(&kv).map_err(|e| format!("meta: {e}"))?.is_none();
       if height == 1 && self.params.first_inscription() == 0 && empty {
         // chaind beginnt bei Block 1; die Referenz traegt bei Wiedergabe ab 0 den Genesis-Block ein (Regtest)
@@ -131,26 +179,9 @@ impl Meta {
       crate::meta::indexer::apply_block(&mut kv, &self.registry, self.params, height, block, spent, wire_bytes)
         .map_err(|e| format!("meta: Hoehe {height}: {e}"))?;
     }
-    if height > UNDO_KEEP {
-      store.forget_block(w, height - UNDO_KEEP)?;
-    }
     Ok(())
   }
 
-  /// Store::rollback_tip: Aktivitaet, Block-Eintrag, Zaehler (ohne Rueckweg) und die Zustands-Zeilen (Rueckweg)
-  fn disconnect(&self, w: &mut RwTxn, height: u32) -> Result<(), String> {
-    let store = self.store()?;
-    if height >= self.params.first_inscription() {
-      let mut b = store.batch(w, height);
-      let mut kv = crate::meta::store::MetaBatch(&mut b);
-      crate::meta::store::rollback(&mut kv, height).map_err(|e| format!("meta: Hoehe {height}: {e}"))?;
-      if height == 1 && self.params.first_inscription() == 0 {
-        // der Genesis-Eintrag kam mit Block 1 (sein Zustand steht in dessen Rueckweg)
-        crate::meta::store::rollback(&mut kv, 0).map_err(|e| format!("meta: Genesis: {e}"))?;
-      }
-    }
-    store.undo_block(w, height)
-  }
 }
 
 impl BlockSink for OrdSink {
@@ -186,7 +217,7 @@ impl BlockSink for OrdSink {
     }
     let _ = self.db.set((env.clone(), s));
     if let Some(meta) = &self.meta {
-      let store = Store::open_named(env, w, "meta", "meta_undo")?;
+      let store = Store::open_named(env, w, "ordmeta")?;
       meta.backfill(w, &store)?;
       let _ = meta.store.set(store);
     }
@@ -196,31 +227,25 @@ impl BlockSink for OrdSink {
   fn connect(&self, w: &mut RwTxn, block: &Block, height: u32, spent: &[Vec<Coin>]) -> Result<(), String> {
     let (_, store) = self.db()?;
     updater::index_block(store, w, self.heights, self.sats, self.runes, block, height, spent)?;
-    if height > UNDO_KEEP {
-      store.forget_block(w, height - UNDO_KEEP)?;
-    }
+    store.put_raw(w, &entry::key::done(), &height.to_be_bytes())?;
     if let Some(meta) = &self.meta {
       meta.connect(w, block, height, spent)?;
     }
     Ok(())
   }
 
-  /// Plan Schritt 10.2: gesetzte Bloecke ohne Rueckweg, fuer ord- und meta-Tabellen
-  fn set_settled(&self, height: u32) {
-    if let Ok((_, store)) = self.db() {
-      store.set_settled(height);
-    }
-    if let Some(Ok(store)) = self.meta.as_ref().map(|m| m.store()) {
-      store.set_settled(height);
-    }
+  /// Ohne Rueckweg: ein Sink mit Abstand bekommt keinen Block zurueck (der Index haelt vorher laut an); ohne Abstand
+  /// (Tests) ist jede Reorg in den Ord-Index ein Fehler
+  fn disconnect(&self, _w: &mut RwTxn, height: u32) -> Result<(), String> {
+    Err(format!("ord: Block {height} soll zurueckgenommen werden; der Ord-Index hat keinen Rueckweg und braucht einen Neuaufbau"))
   }
 
-  fn disconnect(&self, w: &mut RwTxn, height: u32) -> Result<(), String> {
+  fn lag(&self) -> u32 {
+    self.lag
+  }
+
+  fn done(&self, r: &heed::RoTxn) -> Result<u32, String> {
     let (_, store) = self.db()?;
-    store.undo_block(w, height)?;
-    if let Some(meta) = &self.meta {
-      meta.disconnect(w, height)?;
-    }
-    Ok(())
+    Ok(store.get(r, &entry::key::done())?.map(|v| u32::from_be_bytes(v.as_slice().try_into().unwrap_or_default())).unwrap_or(0))
   }
 }

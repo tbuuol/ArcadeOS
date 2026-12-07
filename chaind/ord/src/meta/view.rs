@@ -1,4 +1,4 @@
-//! Lesen der Tabelle `meta` (logische Schluessel, siehe store.rs) und Store::state_hashes / ReadView der Referenz
+//! Lesen der Tabelle `ordmeta` (logische Schluessel, siehe store.rs) und Store::state_hashes / ReadView der Referenz
 //! (store.rs). Checkpoint (letzter Block) und Anker (Block vor der Wiedergabe-Untergrenze) gibt der Aufrufer, weil sie
 //! hier nicht in einer eigenen Tabelle liegen, sondern im chaind-Index.
 
@@ -8,52 +8,42 @@ use crate::meta::{
     error::{ensure, Context, Result},
     plugins::Registry,
     state_hash::{HashContext, HashReport, HashView, PluginDigest, RangeVisitor, RecordVisitor},
-    store::{logical, logical_prefix, logical_value, physical_key, SHORT},
+    store::{lget, lprefix, lrange, Phys},
     types::{Anchor, BlockRef, Inscription},
 };
 use heed::RoTxn;
 
-/// Logischer Lesezugriff auf `meta`
+/// Logischer Lesezugriff auf `ordmeta` (Speicherform siehe store.rs)
 pub struct MetaRead<'a, 't> {
     pub table: &'a Table,
     pub r: &'a RoTxn<'t>,
 }
 
+impl Phys for MetaRead<'_, '_> {
+    fn pget(&self, key: &[u8]) -> std::result::Result<Option<Vec<u8>>, String> {
+        self.table.get(self.r, key)
+    }
+    fn pvisit(
+        &self,
+        lower: &[u8],
+        upper: std::ops::Bound<&[u8]>,
+        rev: bool,
+        f: &mut crate::meta::store::RawVisitor<'_>,
+    ) -> std::result::Result<(), String> {
+        self.table.visit(self.r, lower, upper, rev, f)
+    }
+}
+
 impl MetaRead<'_, '_> {
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        Ok(self
-            .table
-            .get(self.r, &physical_key(key))
-            .map_err(crate::meta::error::store)?
-            .map(|v| logical_value(key, v))
-            .transpose()
-            .map_err(crate::meta::error::store)?)
+        lget(self, key).map_err(crate::meta::error::store)
     }
     pub fn prefix(&self, pre: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        logical_prefix(pre, |p| self.table.prefix(self.r, p)).map_err(crate::meta::error::store)
+        lprefix(self, pre).map_err(crate::meta::error::store)
     }
     /// start <= Schluessel < end (logisch)
     pub fn range(&self, start: &[u8], end: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        // physisch: lange Schluessel tragen ihre ersten SHORT Byte vorn; die Grenzen auf SHORT gekuerzt (Ende +1 Byte
-        // 0xff dahinter, damit kein gekuerzter Schluessel herausfaellt) und danach logisch gefiltert
-        let lower = &start[..start.len().min(SHORT)];
-        let mut upper = end[..end.len().min(SHORT)].to_vec();
-        if end.len() > SHORT {
-            upper.push(0xff);
-        }
-        let mut out = Vec::new();
-        let mut long = false;
-        for (k, v) in self.table.range(self.r, lower, &upper).map_err(crate::meta::error::store)? {
-            long |= k.len() == crate::meta::store::LONG;
-            let (k, v) = logical(k, v).map_err(crate::meta::error::store)?;
-            if k.as_slice() >= start && k.as_slice() < end {
-                out.push((k, v));
-            }
-        }
-        if long {
-            out.sort_by(|a, b| a.0.cmp(&b.0));
-        }
-        Ok(out)
+        lrange(self, start, Some(end)).map_err(crate::meta::error::store)
     }
 }
 
@@ -190,7 +180,7 @@ impl crate::meta::store::Tables for MetaRead<'_, '_> {
         rev: bool,
         f: &mut crate::meta::store::RawVisitor<'_>,
     ) -> Result<()> {
-        crate::meta::store::visit_short(lower, upper, f, |l, u, f| self.table.visit(self.r, l, u, rev, f))
+        crate::meta::store::lvisit(self, lower, upper, rev, f)
             .map_err(crate::meta::error::store)
     }
 }

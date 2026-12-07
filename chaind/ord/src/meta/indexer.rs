@@ -97,7 +97,13 @@ pub fn apply_block(
         "missing coinbase"
     );
     let values = input_values(block, spent)?;
-    apply(b, registry, params, reference, &block.txs, &values, wire_bytes)
+    // MWEB ist nicht im Ord-Index (Nutzer 2026-12-06): die HogEx-Tx wird uebergangen
+    let txs: std::borrow::Cow<[Transaction]> = if block.txs.iter().any(|t| t.hogex) {
+        block.txs.iter().filter(|t| !t.hogex).cloned().collect::<Vec<_>>().into()
+    } else {
+        block.txs.as_slice().into()
+    };
+    apply(b, registry, params, reference, &txs, &values, wire_bytes)
 }
 
 /// Genesis wie die Referenz (Hoehe 0: begin_block/end_block, Zaehler und Hash-Eintrag, keine Transaktionen). chaind

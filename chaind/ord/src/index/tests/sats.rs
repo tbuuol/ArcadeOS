@@ -284,30 +284,6 @@ fn sat_ranges_statistic_counts_subsidies_and_splits() {
   assert_eq!(context.statistic(Statistic::SatRanges), 5);
 }
 
-/// Reorg: Sat-Ranges, seltene Sats und Zaehler kommen mit dem Rueckweg zurueck
-#[test]
-fn reorg_restores_sat_ranges() {
-  let context = sats();
-  context.mine_blocks(1);
-  let coinbase = OutPoint { txid: context.tx(1, 0).txid.0, vout: 0 };
-  let txid = context.broadcast_tx(TransactionTemplate { inputs: &[(1, 0, 0, Default::default())], outputs: 2, fee: 10, ..default() });
-  context.mine_blocks_with_subsidy(1, 0);
-  assert_eq!(context.list(coinbase), None);
-  assert_eq!(context.list(OutPoint { txid, vout: 0 }).unwrap(), &[(50 * COIN_VALUE, 7499999995)]);
-  assert_eq!(context.ord.rare_sat_satpoint(Sat(50 * COIN_VALUE)).unwrap().unwrap().outpoint, OutPoint { txid, vout: 0 });
-  assert!(context.statistic(Statistic::LostSats) > 0);
-  assert!(!context.list(OutPoint::null()).unwrap().is_empty());
-
-  context.invalidate_tip();
-
-  assert_eq!(context.list(coinbase).unwrap(), &[(50 * COIN_VALUE, 100 * COIN_VALUE)]);
-  assert_eq!(context.list(OutPoint { txid, vout: 0 }), None);
-  assert_eq!(context.ord.rare_sat_satpoint(Sat(50 * COIN_VALUE)).unwrap().unwrap().outpoint, coinbase);
-  assert_eq!(context.ord.rare_sat_satpoint(Sat(100 * COIN_VALUE)).unwrap(), None);
-  assert_eq!(context.statistic(Statistic::LostSats), 0);
-  assert_eq!(context.statistic(Statistic::SatRanges), 2);
-  assert_eq!(context.list(OutPoint::null()), None);
-}
 
 /// Inscription auf einem seltenen Sat: sat, Charms, SAT_TO_SEQUENCE_NUMBER (assert_inscription_location mit Sat)
 #[test]

@@ -200,13 +200,14 @@ fn route(sink: &OrdSink, chain: &dyn OrdChain, plugin: &str, route: &str, p: &[V
     let r = env.read_txn().map_err(|e| (INTERNAL_ERROR, e.to_string()))?;
     let table = meta.store().map_err(|e| (INTERNAL_ERROR, e))?;
     let runtime = if route == "status" {
-        let (undo_blocks, undo_bytes, undo_start_height) = table.undo_stats(&r).map_err(|e| (INTERNAL_ERROR, e))?;
+        // ohne Rueckweg (Nutzer 2026-12-06): Status meldet keinen
+        let (undo_blocks, undo_bytes, undo_start_height) = (0, 0, None);
         Some(Runtime {
             source_tip: chain.tip(),
             undo_blocks,
             undo_bytes,
             undo_start_height,
-            undo_retention_blocks: crate::index::UNDO_KEEP,
+            undo_retention_blocks: 0,
             database_bytes: env.real_disk_size().map_err(|e| (INTERNAL_ERROR, e.to_string()))?,
             total_rows: table.len(&r).map_err(|e| (INTERNAL_ERROR, e))?,
         })

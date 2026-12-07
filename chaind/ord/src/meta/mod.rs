@@ -4,6 +4,7 @@
 
 pub mod activity;
 pub mod chain;
+pub mod codec;
 pub mod config;
 pub mod envelope;
 pub mod error;

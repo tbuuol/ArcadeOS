@@ -56,6 +56,8 @@ impl ChainModule for Ltc {
         let mut ord = None;
         if chain == "ltcmain" {
             let s = Arc::new(ord_mainnet()?);
+            // die Verweise des Ord-Index (Hoehe, Position) werden beim Abfragen aus den Rohbloecken zu txids
+            s.set_blocks(Box::new(OwnBlocks(view.clone())));
             sinks.push(s.clone());
             ord = Some(s);
         }
@@ -69,10 +71,12 @@ impl ChainModule for Ltc {
     }
 }
 
-/// The Ordinals sink of ltcmain (ord-litecoin mainnet heights, ord --index-runes --index-sats, metaprotocols standard)
+/// The Ordinals sink of ltcmain (ord-litecoin mainnet heights, ord --index-runes --index-sats, metaprotocols standard),
+/// LAG blocks behind the index and without undo (user 2026-12-06)
 fn ord_mainnet() -> Result<OrdSink, String> {
     OrdSink::with_runes(chaind_ord::index::LTC_MAINNET, chaind_ord::runes::Network::Bitcoin)
         .with_sats()
+        .with_lag(chaind_ord::index::LAG)
         .with_meta(chaind_ord::meta::config::Network::Mainnet, chaind_ord::meta::config::ProtocolProfile::Standard)
 }
 
@@ -216,8 +220,12 @@ impl chaind_ord::rpc::OrdChain for OrdView<'_> {
         // as getaddresscoins: only Live and caught up (plan step 10.4: no partial states during a rebuild)
         self.0.ready()
     }
+    /// the block the Ord index holds (it runs LAG blocks behind the index, without undo)
     fn tip(&self) -> u32 {
-        self.0.idx.indexed()
+        use chaind_core::sink::BlockSink;
+        let Some(ord) = self.0.ord.as_ref() else { return 0 };
+        let Ok((env, _)) = ord.db() else { return 0 };
+        env.read_txn().ok().and_then(|r| ord.done(&r).ok()).unwrap_or(0)
     }
     fn chain(&self) -> &'static str {
         match self.0.view.chain.as_str() {
@@ -563,5 +571,14 @@ mod tests {
         let omni2: Arc<dyn chaind_core::sink::BlockSink> = Arc::new(OmniSink::new(&chaind_omni::params::OMNILITE_LTC));
         assert!(index::Index::open_with(&d, vec![ord2, omni2]).is_ok());
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// Die Rohbloecke der aktiven Kette fuer den Ord-Index (seine Verweise auf Txs, Nutzer 2026-12-07 "pointers only")
+struct OwnBlocks(ChainView);
+
+impl chaind_core::sink::BlockSource for OwnBlocks {
+    fn block(&self, height: u32) -> Option<arcade_chain::Block> {
+        arcade_chain::Block::parse_with(&self.0.block(height)?, &self.0.params.format).ok()
     }
 }

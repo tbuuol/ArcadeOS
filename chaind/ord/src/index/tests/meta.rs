@@ -137,15 +137,6 @@ fn ltc20_names_and_maps_through_the_chaind_index() {
   assert_eq!(context.m("ltcnames_get_info_of_sns", json!([{"name":"bob.ltc"}])).unwrap_err().0, -8);
   assert!(crate::meta::rpc::call(&context.ord, &context, "ltc20_unknown", &[]).is_none());
 
-  // Reorg: Block 11 (litemap) zurueck, danach wieder angehaengt
-  context.invalidate_tip();
-  assert_eq!(context.m("litemaps_block_height", json!([])).unwrap(), json!(10));
-  assert_eq!(context.m("litemaps_get_inscription_id_of_bitmap", json!([{"bitmap_number":"5"}])).unwrap_err().0, -8);
-  assert!(context.m("ltc20_get_hash_of_all_activity", json!([{"block_height":11}])).is_err());
-  let map = context.inscribe_to(5, "5.litemap", a());
-  context.mine_blocks(1);
-  let claim = context.m("litemaps_get_inscription_id_of_bitmap", json!([{"bitmap_number":"5"}])).unwrap();
-  assert_eq!(claim["inscription_id"], id(&map));
 }
 
 #[test]

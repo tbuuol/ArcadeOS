@@ -13,7 +13,7 @@ mod rpc;
 mod runes;
 mod sats;
 mod addresses;
-mod settled;
+mod lag;
 mod mweb;
 
 use super::entry::{unbound_outpoint, InscriptionEntry, OutPoint, SatPoint, Statistic};
@@ -94,16 +94,23 @@ pub struct ContextBuilder {
   addresses: bool,
   /// ord-metaprotocols (Schritt 6) mit Profil standard dazu
   meta: bool,
+  /// Bestaetigungen vor dem Eintragen (OrdSink::with_lag; ltcmain 6)
+  lag: u32,
 }
 
 impl ContextBuilder {
+  pub fn lag(mut self, lag: u32) -> Self {
+    self.lag = lag;
+    self
+  }
+
   pub fn build(self) -> Context {
     let heights = match self.chain {
       Chain::Regtest => REGTEST,
       Chain::Mainnet => super::LTC_MAINNET,
     };
     let mut context =
-      Context::start_full(heights, self.runes.then(|| self.chain.network()), self.meta.then_some(self.chain), self.sats);
+      Context::start_full(heights, self.runes.then(|| self.chain.network()), self.meta.then_some(self.chain), self.sats, self.lag);
     context.chain = self.chain;
     context.addresses = self.addresses;
     context
@@ -186,6 +193,15 @@ impl BlockSource for StoreBlocks<'_> {
   }
 }
 
+/// Dasselbe, besessen (OrdSink::set_blocks: die Verweise des Ord-Index werden daraus zu txids)
+struct OwnStoreBlocks(Arc<ChainStore>);
+
+impl BlockSource for OwnStoreBlocks {
+  fn block(&self, height: u32) -> Option<Block> {
+    StoreBlocks(&self.0).block(height)
+  }
+}
+
 pub struct Context {
   i: Arc<Index>,
   ord: Arc<OrdSink>,
@@ -218,7 +234,7 @@ impl Drop for Context {
 
 impl Context {
   pub fn builder() -> ContextBuilder {
-    ContextBuilder { chain: Chain::Regtest, runes: false, sats: false, addresses: false, meta: false }
+    ContextBuilder { chain: Chain::Regtest, runes: false, sats: false, addresses: false, meta: false, lag: 0 }
   }
 
   /// ord: [ohne --index-sats, mit --index-sats]
@@ -227,7 +243,7 @@ impl Context {
   }
 
   /// `meta`: ord-metaprotocols (Profil standard) fuer das Netz dieser Kette dazu; `sats`: --index-sats
-  fn start_full(heights: Heights, runes: Option<Network>, meta: Option<Chain>, sats: bool) -> Context {
+  fn start_full(heights: Heights, runes: Option<Network>, meta: Option<Chain>, sats: bool, lag: u32) -> Context {
     static N: AtomicU32 = AtomicU32::new(0);
     let tag = format!("ord{}", N.fetch_add(1, Ordering::SeqCst));
     let dir = std::env::temp_dir().join(format!("chaind-ord-{tag}-{}", std::process::id()));
@@ -237,8 +253,8 @@ impl Context {
       None => OrdSink::new(heights),
     };
     let ord = match sats {
-      true => ord.with_sats(),
-      false => ord,
+      true => ord.with_sats().with_lag(lag),
+      false => ord.with_lag(lag),
     };
     let ord = Arc::new(match meta {
       Some(chain) => ord.with_meta(chain.meta_network(), crate::meta::config::ProtocolProfile::Standard).unwrap(),
@@ -248,6 +264,7 @@ impl Context {
     let omni = Arc::new(chaind_omni::state::OmniSink::new(&chaind_omni::params::OMNILITE_LTCREGTEST));
     let i = Arc::new(Index::open_with(&dir, vec![ord.clone() as Arc<dyn BlockSink>, omni as Arc<dyn BlockSink>]).unwrap());
     let store = Arc::new(ChainStore::open(&dir.join("blocks")).unwrap());
+    ord.set_blocks(Box::new(OwnStoreBlocks(store.clone())));
     let progress = Arc::new(Progress::default());
     progress.live.store(true, Ordering::SeqCst);
     // keine Skripte (die Eingaenge sind nicht signiert), kein Mempool
@@ -483,6 +500,11 @@ impl Context {
   #[track_caller]
   pub fn assert_inscription_location(&self, inscription_id: InscriptionId, satpoint: SatPoint, sat: Option<u64>) {
     let sequence_number = self.ord.sequence_number(inscription_id).unwrap().unwrap();
+
+    // der Eintrag haelt nur einen Verweis auf die Reveal-Tx (Hoehe, Position): er muss zur Id zurueckfuehren, auch
+    // wenn die Inscription ueber die Gebuehr in die Coinbase wanderte
+    let entry = self.ord.get_inscription_entry(inscription_id).unwrap().unwrap();
+    assert_eq!(self.ord.id_of(&entry).unwrap(), inscription_id);
 
     assert_eq!(self.ord.sequence_number_satpoint(sequence_number).unwrap().unwrap(), satpoint);
 
@@ -2148,179 +2170,8 @@ fn reinscriptions_are_ordered_correctly_for_many_outpoints() {
   }
 }
 
-#[test]
-fn recover_from_reorg() {
-  for context in Context::configurations() {
 
-    context.mine_blocks(1);
 
-    let txid = context.broadcast_tx(TransactionTemplate {
-      inputs: &[(
-        1,
-        0,
-        0,
-        inscription("text/plain;charset=utf-8", "hello").to_witness(),
-      )],
-      ..default()
-    });
-    let first_id = InscriptionId { txid, index: 0 };
-    let first_location = SatPoint {
-      outpoint: OutPoint { txid, vout: 0 },
-      offset: 0,
-    };
-
-    context.mine_blocks(6);
-
-    context
-      .assert_inscription_location(first_id, first_location, Some(50 * COIN_VALUE));
-
-    let txid = context.broadcast_tx(TransactionTemplate {
-      inputs: &[(
-        2,
-        0,
-        0,
-        inscription("text/plain;charset=utf-8", "hello").to_witness(),
-      )],
-      ..default()
-    });
-    let second_id = InscriptionId { txid, index: 0 };
-    let second_location = SatPoint {
-      outpoint: OutPoint { txid, vout: 0 },
-      offset: 0,
-    };
-
-    context.mine_blocks(1);
-
-    context
-      .assert_inscription_location(second_id, second_location, Some(100 * COIN_VALUE));
-
-    context.invalidate_tip();
-    context.mine_blocks(2);
-
-    context
-      .assert_inscription_location(first_id, first_location, Some(50 * COIN_VALUE));
-
-    assert!(!context.inscription_exists(second_id).unwrap());
-  }
-}
-
-#[test]
-fn recover_from_3_block_deep_and_consecutive_reorg() {
-  for context in Context::configurations() {
-
-    context.mine_blocks(1);
-
-    let txid = context.broadcast_tx(TransactionTemplate {
-      inputs: &[(
-        1,
-        0,
-        0,
-        inscription("text/plain;charset=utf-8", "hello").to_witness(),
-      )],
-      ..default()
-    });
-    let first_id = InscriptionId { txid, index: 0 };
-    let first_location = SatPoint {
-      outpoint: OutPoint { txid, vout: 0 },
-      offset: 0,
-    };
-
-    context.mine_blocks(10);
-
-    let txid = context.broadcast_tx(TransactionTemplate {
-      inputs: &[(
-        2,
-        0,
-        0,
-        inscription("text/plain;charset=utf-8", "hello").to_witness(),
-      )],
-      ..default()
-    });
-    let second_id = InscriptionId { txid, index: 0 };
-    let second_location = SatPoint {
-      outpoint: OutPoint { txid, vout: 0 },
-      offset: 0,
-    };
-
-    context.mine_blocks(1);
-
-    context
-      .assert_inscription_location(second_id, second_location, Some(100 * COIN_VALUE));
-
-    context.invalidate_tip();
-    context.invalidate_tip();
-    context.invalidate_tip();
-
-    context.mine_blocks(4);
-
-    assert!(!context.inscription_exists(second_id).unwrap());
-
-    context.invalidate_tip();
-
-    context.mine_blocks(2);
-
-    context
-      .assert_inscription_location(first_id, first_location, Some(50 * COIN_VALUE));
-  }
-}
-
-#[test]
-fn recover_from_very_unlikely_7_block_deep_reorg() {
-  for context in Context::configurations() {
-
-    context.mine_blocks(1);
-
-    let txid = context.broadcast_tx(TransactionTemplate {
-      inputs: &[(
-        1,
-        0,
-        0,
-        inscription("text/plain;charset=utf-8", "hello").to_witness(),
-      )],
-      ..default()
-    });
-
-    context.mine_blocks(11);
-
-    let first_id = InscriptionId { txid, index: 0 };
-    let first_location = SatPoint {
-      outpoint: OutPoint { txid, vout: 0 },
-      offset: 0,
-    };
-
-    let txid = context.broadcast_tx(TransactionTemplate {
-      inputs: &[(
-        2,
-        0,
-        0,
-        inscription("text/plain;charset=utf-8", "hello").to_witness(),
-      )],
-      ..default()
-    });
-
-    let second_id = InscriptionId { txid, index: 0 };
-    let second_location = SatPoint {
-      outpoint: OutPoint { txid, vout: 0 },
-      offset: 0,
-    };
-
-    context.mine_blocks(7);
-
-    context
-      .assert_inscription_location(second_id, second_location, Some(100 * COIN_VALUE));
-
-    for _ in 0..7 {
-      context.invalidate_tip();
-    }
-
-    context.mine_blocks(9);
-
-    assert!(!context.inscription_exists(second_id).unwrap());
-
-    context
-      .assert_inscription_location(first_id, first_location, Some(50 * COIN_VALUE));
-  }
-}
 
 #[test]
 fn inscription_without_parent_tag_has_no_parent_entry() {
@@ -3840,10 +3691,6 @@ fn lost_sats_are_tracked_without_sat_index() {
   context.mine_blocks(1);
   assert_eq!(context.statistic(Statistic::LostSats), 100 * COIN_VALUE);
 
-  // eine Reorg nimmt den Zaehler mit zurueck
-  context.invalidate_tip();
-  context.invalidate_tip();
-  assert_eq!(context.statistic(Statistic::LostSats), 50 * COIN_VALUE);
 }
 
 // ================================================================== Runen (ord src/index/testing.rs)

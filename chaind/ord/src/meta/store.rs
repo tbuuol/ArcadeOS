@@ -1,8 +1,8 @@
 //! store.rs (ord-metaprotocols 0.1.1): der logische Schluessel-Wert-Zustand `State` und `commit` (Block-Event-Hashes je
-//! Plugin). Gespeichert wird in chaind's LMDB-Umgebung, Tabelle `meta` mit Rueckweg `meta_undo` (wie die ord-Tabellen);
+//! Plugin). Gespeichert wird in chaind's LMDB-Umgebung, Tabelle `ordmeta` mit Rueckweg `ordmeta_undo` (wie die ord-Tabellen);
 //! der Rueckweg ersetzt die Vorher-Abbilder (`before`/UNDO) der Referenz, das Ergebnis eines Reorgs ist dasselbe.
-//! Nicht portiert, weil nur Speicherform: Normalisierung/Woerterbuch (normalized.rs, storage_codec.rs), Cache, redb.
-//! Werte sind die logischen Bytes der Referenz (bincode bzw. JSON, Coins: Wert LE + bincode-Marken).
+//! Speicherform wie die Referenz mit `open_packed` (normalized-v1, codec.rs); nicht portiert: Cache, redb.
+//! Logische Werte sind die Bytes der Referenz (bincode bzw. JSON, Coins: Wert LE + bincode-Marken).
 
 use crate::index::store::Batch;
 use crate::meta::{
@@ -314,69 +314,151 @@ pub fn rollback(b: &mut dyn Kv, height: u32) -> Result<()> {
     crate::meta::activity::tokens::checkpoint(b)
 }
 
-/// LMDB nimmt Schluessel bis 511 Byte, redb (Referenz) beliebig lange; Plugin-Schluessel enthalten Skript-Hex und
-/// Namen. Reine Speicherform (wie die Normalisierung der Referenz, die hier entfaellt): logische Schluessel bis
-/// `SHORT` Byte liegen unveraendert; laengere unter `erste SHORT Byte + sha256(Schluessel)` (genau `LONG` Byte, kein
-/// kurzer Schluessel ist so lang), der Wert ist dann `Laenge u32 LE + voller Schluessel + Wert`. Lesen per Vorsilbe
-/// liefert die logischen Schluessel, nach logischem Schluessel sortiert, wie redb.
+/// Speicherform (Plan "Groessenpruefung" F2): wie die Referenz mit `open_packed` (normalized-v1, siehe codec.rs).
+/// Schluessel: Vorsilben-Code der Referenz (`codec::key`, ordnungserhaltend). LMDB nimmt Schluessel bis 511 Byte,
+/// redb beliebig lange: kodierte Schluessel bis `SHORT` Byte liegen unveraendert, laengere unter
+/// `erste SHORT Byte + sha256(kodierter Schluessel)` (genau `LONG` Byte), der Wert ist dann
+/// `Laenge u32 LE + kodierter Schluessel + Wert`. Werte: Zustandszeilen gepackt/normalisiert wie die Referenz, die
+/// Hilfstabellen unter `AUX` roh (eigene redb-Tabellen in der Referenz). Alles Lesen liefert logische Schluessel und
+/// Werte, nach logischem Schluessel sortiert, wie redb.
 pub const SHORT: usize = 400;
 pub const LONG: usize = SHORT + 32;
 
-pub fn physical_key(key: &[u8]) -> std::borrow::Cow<'_, [u8]> {
-    if key.len() <= SHORT {
-        return key.into();
+fn hashed(n: Vec<u8>) -> Vec<u8> {
+    if n.len() <= SHORT {
+        return n;
     }
     use sha2::{Digest, Sha256};
-    let mut physical = key[..SHORT].to_vec();
-    physical.extend_from_slice(&Sha256::digest(key));
-    physical.into()
+    let mut physical = n[..SHORT].to_vec();
+    physical.extend_from_slice(&Sha256::digest(&n));
+    physical
 }
 
-fn physical_value(key: &[u8], value: &[u8]) -> std::borrow::Cow<'static, [u8]> {
-    if key.len() <= SHORT {
-        return value.to_vec().into();
+/// Gespeicherter Schluessel zu einem logischen
+pub fn physical_key(key: &[u8]) -> Vec<u8> {
+    hashed(crate::meta::codec::key(key))
+}
+
+fn wrap_long(key: &[u8], value: &[u8]) -> Vec<u8> {
+    let n = crate::meta::codec::key(key);
+    if n.len() <= SHORT {
+        return value.to_vec();
     }
-    let mut out = Vec::with_capacity(4 + key.len() + value.len());
-    out.extend_from_slice(&(key.len() as u32).to_le_bytes());
-    out.extend_from_slice(key);
+    let mut out = Vec::with_capacity(4 + n.len() + value.len());
+    out.extend_from_slice(&(n.len() as u32).to_le_bytes());
+    out.extend_from_slice(&n);
     out.extend_from_slice(value);
-    out.into()
+    out
 }
 
-/// (logischer Schluessel, Wert) aus einem gespeicherten Paar
-pub fn logical(physical: Vec<u8>, value: Vec<u8>) -> std::result::Result<(Vec<u8>, Vec<u8>), String> {
-    if physical.len() != LONG {
-        return Ok((physical, value));
-    }
-    let n = u32::from_le_bytes(value.get(..4).ok_or("meta: kaputter langer Schluessel")?.try_into().unwrap()) as usize;
-    let key = value.get(4..4 + n).ok_or("meta: kaputter langer Schluessel")?.to_vec();
-    Ok((key, value[4 + n..].to_vec()))
+/// (logischer Schluessel, gespeicherter Wert) aus einem gespeicherten Paar
+pub fn logical(physical: &[u8], value: &[u8]) -> std::result::Result<(Vec<u8>, Vec<u8>), String> {
+    let (n, value) = if physical.len() == LONG {
+        let len = u32::from_le_bytes(value.get(..4).ok_or("meta: kaputter langer Schluessel")?.try_into().unwrap()) as usize;
+        let n = value.get(4..4 + len).ok_or("meta: kaputter langer Schluessel")?;
+        (n, &value[4 + len..])
+    } else {
+        (physical, value)
+    };
+    let key = crate::meta::codec::logical_key(n).map_err(|e| e.0)?.into_owned();
+    Ok((key, value.to_vec()))
 }
 
-/// Gespeicherten Wert zu einem logischen Schluessel entpacken
-pub fn logical_value(key: &[u8], value: Vec<u8>) -> std::result::Result<Vec<u8>, String> {
-    if key.len() <= SHORT {
-        return Ok(value);
+fn is_aux(key: &[u8]) -> bool {
+    key.first() == Some(&AUX)
+}
+
+/// Gespeicherte Paare lesen (chaind-Batch im Block, Lese-Transaktion in view.rs)
+pub trait Phys {
+    fn pget(&self, key: &[u8]) -> std::result::Result<Option<Vec<u8>>, String>;
+    fn pvisit(&self, lower: &[u8], upper: Bound<&[u8]>, rev: bool, f: &mut RawVisitor<'_>) -> std::result::Result<(), String>;
+}
+
+/// Gespeicherter (gepackter) Wert eines logischen Schluessels
+pub fn stored<P: Phys + ?Sized>(p: &P, key: &[u8]) -> std::result::Result<Option<Vec<u8>>, String> {
+    let Some(v) = p.pget(&physical_key(key))? else {
+        return Ok(None);
+    };
+    if crate::meta::codec::key(key).len() <= SHORT {
+        return Ok(Some(v));
     }
-    let (stored, value) = logical(physical_key(key).into_owned(), value)?;
+    let (stored, v) = logical(&physical_key(key), &v)?;
     if stored != key {
         return Err("meta: Schluessel-Kollision".into());
     }
-    Ok(value)
+    Ok(Some(v))
 }
 
-/// Vorsilben-Suche ueber die gespeicherten Paare (`scan(physische Vorsilbe)`), Ergebnis logisch
-pub fn logical_prefix(
-    pre: &[u8],
-    scan: impl FnOnce(&[u8]) -> std::result::Result<Vec<(Vec<u8>, Vec<u8>)>, String>,
+fn owner<P: Phys + ?Sized>(p: &P, id: u64) -> Result<crate::meta::codec::OwnerRecord> {
+    crate::meta::codec::OwnerRecord::parse(
+        &stored(p, &aux(OWNERS, &id.to_be_bytes())).map_err(store)?.context("missing owner")?,
+    )
+}
+
+/// Gespeicherten Wert zu einem logischen Schluessel entpacken (normalized::decode)
+pub fn decode<P: Phys + ?Sized>(p: &P, key: &[u8], value: Vec<u8>) -> std::result::Result<Vec<u8>, String> {
+    if is_aux(key) {
+        return Ok(value);
+    }
+    crate::meta::codec::decode(key, &value, &mut |id| owner(p, id), &mut |target| stored(p, target).map_err(store))
+        .map(|v| v.into_owned())
+        .map_err(|e| e.0)
+}
+
+pub fn lget<P: Phys + ?Sized>(p: &P, key: &[u8]) -> std::result::Result<Option<Vec<u8>>, String> {
+    stored(p, key)?.map(|v| decode(p, key, v)).transpose()
+}
+
+/// Kleinster Schluessel nach allen mit dieser Vorsilbe (None: keiner)
+fn after_prefix(pre: &[u8]) -> Option<Vec<u8>> {
+    let mut end = pre.to_vec();
+    while let Some(last) = end.pop() {
+        if last < 0xff {
+            end.push(last + 1);
+            return Some(end);
+        }
+    }
+    None
+}
+
+/// start <= Schluessel < end (logisch; end None: bis zum Ende), entpackt und logisch sortiert
+pub fn lrange<P: Phys + ?Sized>(
+    p: &P,
+    start: &[u8],
+    end: Option<&[u8]>,
 ) -> std::result::Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
-    let physical = &pre[..pre.len().min(SHORT)];
-    let mut long = false;
+    if end.is_some_and(|end| start >= end) {
+        return Ok(Vec::new());
+    }
+    // physisch: die Kodierung erhaelt die Ordnung; lange Schluessel tragen ihre ersten SHORT Byte vorn, darum die
+    // Grenzen auf SHORT gekuerzt (Ende mit 0xff dahinter, damit kein gekuerzter Schluessel herausfaellt), danach
+    // logisch gefiltert
+    let lower = crate::meta::codec::key(start);
+    let lower = &lower[..lower.len().min(SHORT)];
+    let upper = end.map(|end| {
+        let n = crate::meta::codec::key(end);
+        let mut u = n[..n.len().min(SHORT)].to_vec();
+        if n.len() > SHORT {
+            u.push(0xff);
+        }
+        u
+    });
+    let bound = match &upper {
+        Some(u) => Bound::Excluded(u.as_slice()),
+        None => Bound::Unbounded,
+    };
+    let mut raw = Vec::new();
+    p.pvisit(lower, bound, false, &mut |k, v| {
+        raw.push((k.to_vec(), v.to_vec()));
+        Ok(true)
+    })?;
     let mut out = Vec::new();
-    for (k, v) in scan(physical)? {
+    let mut long = false;
+    for (k, v) in raw {
         long |= k.len() == LONG;
-        let (k, v) = logical(k, v)?;
-        if k.starts_with(pre) {
+        let (k, v) = logical(&k, &v)?;
+        if k.as_slice() >= start && end.is_none_or(|end| k.as_slice() < end) {
+            let v = decode(p, &k, v)?;
             out.push((k, v));
         }
     }
@@ -386,50 +468,100 @@ pub fn logical_prefix(
     Ok(out)
 }
 
-/// Der chaind-Batch der Tabelle `meta` mit dieser Schluessel-Kodierung
-pub struct MetaBatch<'b, 'a, 't>(pub &'b mut Batch<'a, 't>);
+pub fn lprefix<P: Phys + ?Sized>(p: &P, pre: &[u8]) -> std::result::Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+    let end = after_prefix(pre);
+    Ok(lrange(p, pre, end.as_deref())?.into_iter().filter(|(k, _)| k.starts_with(pre)).collect())
+}
 
-/// Bereich ueber gespeicherte Paare mit kurzen Grenzen: physische und logische Reihenfolge sind dort gleich; ein
+/// Bereich mit kurzen Grenzen in Schluessel-Reihenfolge (vorwaerts/rueckwaerts) bis der Besucher false sagt; ein
 /// langer Schluessel darin waere ein Fehler der Schluessel-Form (kommt in den genutzten Bereichen nicht vor)
-pub fn visit_short(
+pub fn lvisit<P: Phys + ?Sized>(
+    p: &P,
     lower: &[u8],
     upper: Bound<&[u8]>,
+    rev: bool,
     f: &mut RawVisitor<'_>,
-    scan: impl FnOnce(&[u8], Bound<&[u8]>, &mut RawVisitor<'_>) -> std::result::Result<(), String>,
 ) -> std::result::Result<(), String> {
-    let long_upper = matches!(upper, Bound::Included(u) | Bound::Excluded(u) if u.len() > SHORT);
-    if lower.len() > SHORT || long_upper {
+    let lo = crate::meta::codec::key(lower);
+    let hi = match upper {
+        Bound::Included(u) | Bound::Excluded(u) => Some(crate::meta::codec::key(u)),
+        Bound::Unbounded => None,
+    };
+    if lo.len() > SHORT || hi.as_ref().is_some_and(|h| h.len() > SHORT) {
         return Err("meta: Bereich mit langem Schluessel".into());
     }
-    scan(lower, upper, &mut |k, v| {
+    let bound = match (&upper, &hi) {
+        (Bound::Included(_), Some(h)) => Bound::Included(h.as_slice()),
+        (Bound::Excluded(_), Some(h)) => Bound::Excluded(h.as_slice()),
+        _ => Bound::Unbounded,
+    };
+    p.pvisit(&lo, bound, rev, &mut |k, v| {
         if k.len() == LONG {
             return Err("meta: langer Schluessel im Bereich".into());
         }
-        f(k, v)
+        let (k, v) = logical(k, v)?;
+        let v = decode(p, &k, v)?;
+        f(&k, &v)
     })
+}
+
+/// Der chaind-Batch der Tabelle `ordmeta` mit dieser Speicherform; die Kettenparameter fuer die Besitzer-Adressen
+pub struct MetaBatch<'b, 'a, 't>(pub &'b mut Batch<'a, 't>, pub ChainParams);
+
+impl Phys for MetaBatch<'_, '_, '_> {
+    fn pget(&self, key: &[u8]) -> std::result::Result<Option<Vec<u8>>, String> {
+        self.0.get(key)
+    }
+    fn pvisit(&self, lower: &[u8], upper: Bound<&[u8]>, rev: bool, f: &mut RawVisitor<'_>) -> std::result::Result<(), String> {
+        self.0.visit(lower, upper, rev, f)
+    }
+}
+
+impl MetaBatch<'_, '_, '_> {
+    /// State::put_bytes der Referenz: Verweis statt Kopie, sonst normalisiert/gepackt
+    fn encode(&mut self, key: &[u8], val: &[u8]) -> std::result::Result<Vec<u8>, String> {
+        if is_aux(key) {
+            return Ok(wrap_long(key, val));
+        }
+        if let Some(target) = crate::meta::codec::alias_target(key, val) {
+            if lget(self, &target)?.as_deref() == Some(val) {
+                let alias = crate::meta::codec::alias(key, &target).map_err(|e| e.0)?;
+                return Ok(wrap_long(key, &alias));
+            }
+        }
+        let params = self.1;
+        let value = crate::meta::codec::encode(key, val, &mut |script| {
+            let id = crate::meta::activity::intern(self, params, script)?;
+            Ok((id, owner(self, id)?.address))
+        })
+        .map_err(|e| e.0)?;
+        Ok(wrap_long(key, &value))
+    }
 }
 
 impl Kv for MetaBatch<'_, '_, '_> {
     fn get(&self, key: &[u8]) -> std::result::Result<Option<Vec<u8>>, String> {
-        self.0.get(&physical_key(key))?.map(|v| logical_value(key, v)).transpose()
+        lget(self, key)
     }
     fn prefix(&self, pre: &[u8]) -> std::result::Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
-        logical_prefix(pre, |p| self.0.prefix(p))
+        lprefix(self, pre)
     }
     fn put(&mut self, key: &[u8], val: &[u8]) -> std::result::Result<(), String> {
-        self.0.put(&physical_key(key), &physical_value(key, val))
+        let value = self.encode(key, val)?;
+        self.0.put(&physical_key(key), &value)
     }
     fn delete(&mut self, key: &[u8]) -> std::result::Result<(), String> {
         self.0.delete(&physical_key(key))
     }
     fn put_raw(&mut self, key: &[u8], val: &[u8]) -> std::result::Result<(), String> {
-        self.0.put_raw(&physical_key(key), &physical_value(key, val))
+        let value = self.encode(key, val)?;
+        self.0.put_raw(&physical_key(key), &value)
     }
     fn delete_raw(&mut self, key: &[u8]) -> std::result::Result<(), String> {
         self.0.delete_raw(&physical_key(key))
     }
     fn visit(&self, lower: &[u8], upper: Bound<&[u8]>, rev: bool, f: &mut RawVisitor<'_>) -> std::result::Result<(), String> {
-        visit_short(lower, upper, f, |l, u, f| self.0.visit(l, u, rev, f))
+        lvisit(self, lower, upper, rev, f)
     }
 }
 
