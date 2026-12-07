@@ -55,7 +55,7 @@ const savedVault = () => { try { return JSON.parse(localStorage.getItem(VAULT) |
 async function refresh() {
   try { S = await api('/status'); } catch (e) { view.innerHTML = `<div class="box"><p class="msg err">Box nicht erreichbar: ${esc(e.message)}</p></div>`; return; }
   C.setHome(S.home);   // Adressen und Signaturen in der Form der Heimat-Chain (Kotia: K…, "kotia Signed Message")
-  $('#foot').textContent = `${S.version} · Knoten ${S.node_id ? S.node_id.slice(0, 12) + '…' : '?'} · Pepecoin-Testnet Block ${S.chain ? S.chain.blocks : '?'}`;
+  $('#foot').textContent = `${S.version} · Knoten ${S.node_id ? S.node_id.slice(0, 12) + '…' : '?'} · ${(S.home && S.home.name) || 'Pepecoin-Testnet'} Block ${S.chain ? S.chain.blocks : '?'}`;
   render();
 }
 
@@ -164,8 +164,8 @@ function unlock() {
 
 function fundAndName() {
   steps(1);
-  view.innerHTML = `<div class="box"><h2>Guthaben (Pepecoin-Testnet)</h2>
-      <p>Ein @name wird mit einer kleinen Transaktion beansprucht. Schick dafür etwas Testnet-PEP (0,1 reicht) an deine Admin-Adresse:</p>
+  view.innerHTML = `<div class="box"><h2>Guthaben (${esc((S.home && S.home.name) || 'Pepecoin-Testnet')})</h2>
+      <p>Ein @name wird mit einer kleinen Transaktion beansprucht. Schick dafür etwas ${S.home && S.home.net === 'kot' ? 'KOT (0,1 reicht; echtes Geld)' : 'Testnet-PEP (0,1 reicht)'} an deine Admin-Adresse:</p>
       <p class="addr" id="ad">${esc(acct.address)}</p><div class="row"><button class="alt" id="cp">Adresse kopieren</button></div>
       <div class="kv" style="margin-top:12px"><b>Bestätigt</b><span id="bc">…</span><b>Unterwegs</b><span id="bu">…</span></div></div>
     <div class="box"><h2>Dein @name</h2>
@@ -178,7 +178,7 @@ function fundAndName() {
   let bal = 0, free = false, t = null;
   const upd = () => { $('#claim').disabled = !(free && bal > 0); };
   const loadBal = async () => {
-    try { const b = await api('/balance'); bal = b.confirmed + b.unconfirmed; $('#bc').textContent = `${pep(b.confirmed)} PEP`; $('#bu').textContent = `${pep(b.unconfirmed)} PEP`; upd(); } catch (e) { $('#bc').textContent = e.message; }
+    try { const b = await api('/balance'); bal = b.confirmed + b.unconfirmed; $('#bc').textContent = `${pep(b.confirmed)} ${(S.home && S.home.unit) || 'PEP'}`; $('#bu').textContent = `${pep(b.unconfirmed)} ${(S.home && S.home.unit) || 'PEP'}`; upd(); } catch (e) { $('#bc').textContent = e.message; }
   };
   loadBal(); timer = setInterval(loadBal, 10000);
   $('#tg').oninput = () => {
@@ -200,7 +200,7 @@ function fundAndName() {
     try {
       msg(box, 'Baue die Transaktion …', 'wait');
       const offer = await api('/claim', { tag: $('#tg').value });
-      if (!confirm(`@${offer.tag} beanspruchen?\nGebühr: ${pep(offer.tx.fee)} PEP (Testnet)`)) { msg(box, 'Abgebrochen.', 'muted'); upd(); return; }
+      if (!confirm(`@${offer.tag} beanspruchen?\nGebühr: ${pep(offer.tx.fee)} ${(S.home && S.home.unit) || 'PEP'}${S.home && S.home.mainnet ? ' (echtes Geld)' : ' (Testnet)'}`)) { msg(box, 'Abgebrochen.', 'muted'); upd(); return; }
       const hex = C.signTx(offer.tx, acct);                 // signiert hier im Browser
       const sent = await api('/send', { offer: offer.offer, hex });
       await publishOwner($('#nm').value);
@@ -220,7 +220,7 @@ async function publishOwner(name) {
 function pending() {
   steps(2);
   view.innerHTML = `<div class="box"><h2>@${esc(S.pending.tag)} ist unterwegs</h2>
-    <p>Die Transaktion ist gesendet und wartet auf den nächsten Block (Testnet: meist wenige Minuten).</p>
+    <p>Die Transaktion ist gesendet und wartet auf den nächsten Block (meist wenige Minuten).</p>
     <div class="kv"><b>Transaktion</b><span>${esc(S.pending.txid)}</span></div>
     <p class="msg wait">Warte auf Bestätigung …</p></div>`;
   timer = setInterval(refresh, 15000);

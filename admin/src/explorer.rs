@@ -6,7 +6,7 @@
 //! Nur oeffentliche Daten der Chains, nur Lesen, ohne Anmeldung (CORS * wie das uebrige /r/).
 //!
 //! Eigener Code. Quellen:
-//!   - Pepecoin-Testnet (Heimat): die Kettenquelle des Admins (rpc(), geliehen und geprueft, chain.rs), Coins aus utxo.rs.
+//!   - Pepecoin-Testnet (Heimat bis 2026-12; mit Kotia als Heimat nicht mehr in der Liste): die Kettenquelle des Admins (rpc(), geliehen und geprueft, chain.rs), Coins aus utxo.rs.
 //!   - Kotia, Litecoin, Litecoin-Testnet, Bitcoin, Bitcoin-Testnet: chaind-ng am Lese-Port (nur Lesen, ohne Cookie).
 //!
 //! Gebaut sind summary, blocks, block, tx, address, mempool, search (und chains). Inschriften, Tokens, Namen, Maps und
@@ -67,7 +67,8 @@ impl Ctx<'_> {
 }
 
 fn ctx<'a>(app: &'a App, key: &str) -> Result<Ctx<'a>, String> {
-    let c = CHAINS.iter().find(|c| c.0 == key).ok_or_else(|| format!("{key} is not a chain on this arcade"))?;
+    // Kotia als Heimat (Plan Schritt 8): Pepecoin Testnet ist keine Kette dieser Arcade mehr
+    let c = CHAINS.iter().find(|c| c.0 == key && !(c.0 == "peptest" && crate::home::is_kot())).ok_or_else(|| format!("{key} is not a chain on this arcade"))?;
     // Bitcoin testnet4 steht nicht in der allgemeinen Liste (wie wallets.rs params)
     let p = match c.0 {
         "btctest" => &arcade_chain::params::BITCOIN_TEST4,
@@ -150,7 +151,9 @@ fn chains(app: &App) -> Value {
             .filter_map(|c| {
                 let x = ctx(app, c.0).ok()?;
                 let t = tip(&x).ok();
-                Some(json!({"key": x.key, "name": x.p.name, "installed": t.is_some(), "home": x.home(), "borrowed": false,
+                // Heimat: die Chain der @names und Apps (Kotia, sonst Pepecoin Testnet)
+                let home = if crate::home::is_kot() { x.key == "kot" } else { x.home() };
+                Some(json!({"key": x.key, "name": x.p.name, "installed": t.is_some(), "home": home, "borrowed": false,
                     "indexes": [], "tip": t, "mode": if x.home() { "borrowed and checked" } else { "own node" }}))
             })
             .collect(),
@@ -519,11 +522,11 @@ fn search(x: &Ctx, q: &str) -> R {
     if let Some(t) = q.strip_prefix('@') {
         let t = t.to_ascii_lowercase();
         if let Some(a) = crate::names::holder(x.app, &t).map(|h| h.address) {
-            if x.home() {
+            if x.home() && !crate::home::is_kot() || crate::home::is_kot() && x.key == "kot" {
                 return hit("address", a);
             }
         }
-        return Err(format!("@{t}: tags are shown on Pepecoin testnet only here"));
+        return Err(format!("@{t}: tags are shown on {} only here", crate::home::home().name));
     }
     Err(format!("nothing matches \"{q}\" (looked in blocks, transactions and addresses)"))
 }

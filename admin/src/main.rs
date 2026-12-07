@@ -981,8 +981,11 @@ fn main() {
     // ADMIN_ONLY=share: nur das Teilen (Tests mit eigener meshd-Instanz; keine Indizes)
     if env("ADMIN_ONLY", "") != "share" {
         app.write_about();
+        // Kotia als Heimat (Plan Schritt 8): Pepecoin Testnet wird nicht mehr gelesen - kein Blockholer, kein UTXO- und
+        // kein App-Index davon; ihre Dateien bleiben als Sicherung liegen
+        let tpep = !home::is_kot();
         // geliehen: EIN Blockholer fuer alle Indexe
-        if chain::borrowed().is_some() {
+        if tpep && chain::borrowed().is_some() {
             let st = app.cfg.state.clone();
             std::thread::spawn(move || chain::run(st));
         }
@@ -994,12 +997,16 @@ fn main() {
             std::thread::spawn(move || indexer(a));
         }
         let a = app.clone();
-        std::thread::spawn(move || utxo::run(a));
+        if tpep {
+            std::thread::spawn(move || utxo::run(a));
+        }
         let a = app.clone();
         std::thread::spawn(move || msgs::run(a));
         // App-Index aus der Chain (welche Apps es gibt; was Nutzer sehen, schaltet der Betreiber: apps.rs)
         let a = app.clone();
-        std::thread::spawn(move || appindex::run(a));
+        if tpep {
+            std::thread::spawn(move || appindex::run(a));
+        }
         // ... und aus allen anderen Chains, eigenen und geliehenen (appnets.rs, 2026-12-07)
         let a = app.clone();
         std::thread::spawn(move || appnets::run(a));
