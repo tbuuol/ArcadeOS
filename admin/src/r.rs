@@ -20,7 +20,7 @@ fn num(query: &str, k: &str, d: i64) -> i64 {
 
 /// Eine Inschrift, wie eine Seite sie sieht (content.py describe); nie die Bytes
 fn describe(app: &App, txid: &str, i: &Insc) -> Value {
-    let names = &app.index.lock().unwrap().by_addr;
+    let names = &crate::names::all_by_addr(app);
     let parsed: Value = serde_json::from_str(&i.json).unwrap_or(Value::Null);
     json!({
         "id": txid, "number": i.number, "creator": i.creator, "owner": i.owner,
@@ -113,7 +113,7 @@ fn wallet(app: &App, query: &str, pass: &str, origin: Option<&str>) -> (u16, Val
         .ok()
         .map(|c| c.iter().map(|x| x["sats"].as_u64().unwrap_or(0)).sum::<u64>() as f64 / crate::COIN as f64);
     let owned = appindex::all_newest_first().iter().filter(|(_, i)| i.owner == t.address).count();
-    let tag = app.index.lock().unwrap().by_addr.get(&t.address).cloned();
+    let tag = crate::names::tag_of(app, &t.address);
     (200, json!({
         "network": "test", "mainnet": false, "addresses": [t.address], "tag": tag,
         "coin": {"spendable": spendable, "ticker": "tPEP"}, "spendable": spendable,
@@ -152,16 +152,16 @@ pub fn handle(app: &App, path: &str, query: &str, pass: &str, origin: Option<&st
         },
         ["tag", name] => {
             let t = name.trim().trim_start_matches('@').to_ascii_lowercase();
-            let addr = app.index.lock().unwrap().tags.get(&t).map(|x| x.0.clone());
+            let addr = crate::names::holder(app, &t).map(|h| h.address);
             (200, json!({"tag": t, "address": addr}))
         }
         ["address", address] => {
-            let tag = app.index.lock().unwrap().by_addr.get(*address).cloned();
+            let tag = crate::names::tag_of(app, *address);
             (200, json!({"address": address, "tag": tag}))
         }
         ["profile", tag] => {
             let t = tag.trim().trim_start_matches('@').to_ascii_lowercase();
-            match app.index.lock().unwrap().tags.get(&t).map(|x| x.0.clone()) {
+            match crate::names::holder(app, &t).map(|h| h.address) {
                 Some(addr) => (200, json!({"tag": t, "address": addr, "pending": false, "mainnet": "", "bio": "", "url": "", "picture": null, "content": ""})),
                 None => (404, json!({"error": "nobody holds that tag on this chain"})),
             }

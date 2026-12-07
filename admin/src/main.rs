@@ -47,6 +47,7 @@ mod arcgit;
 mod arcl;
 mod arcwrite;
 mod home;
+mod names;
 use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
 use ripemd::Ripemd160;
 use serde_json::{json, Value};
@@ -248,6 +249,11 @@ fn rpc(cfg: &Cfg, method: &str, params: Value) -> Result<Value, String> {
 
 /// Rohe JSON-RPC-Anfrage (einzeln oder als Batch-Liste)
 fn rpc_post(cfg: &Cfg, body: &str) -> Result<Value, String> {
+    // Heimat mit eigenem Knoten (home.rs, Kotia): dessen Lese-Port ohne Cookie - Bloecke, Mempool, Coins einer Adresse,
+    // Weitergeben fertig signierter Transaktionen; mehr beantwortet er nicht (keine Schluessel, kein Wallet)
+    if let Some(port) = home::home().port {
+        return node_post(port, body);
+    }
     // geliehene Chain: aus der eigenen, geprueften Liste des Blockholers (chain.rs)
     if let Some(net) = chain::borrowed() {
         return chain::post(net, body);
@@ -263,6 +269,18 @@ fn rpc_post(cfg: &Cfg, body: &str) -> Result<Value, String> {
         body.len()
     )
     .map_err(|e| format!("RPC: {e}"))?;
+    let mut resp = Vec::new();
+    s.read_to_end(&mut resp).map_err(|e| format!("RPC: {e}"))?;
+    let at = resp.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4).unwrap_or(resp.len());
+    serde_json::from_slice(&resp[at..]).map_err(|_| format!("RPC: no answer ({})", String::from_utf8_lossy(&resp[..at.min(80)]).lines().next().unwrap_or("")))
+}
+
+/// JSON-RPC an einen Lese-Port ohne Cookie (chaind-ng)
+fn node_post(port: &str, body: &str) -> Result<Value, String> {
+    let mut s = TcpStream::connect_timeout(&port.parse().map_err(|_| "RPC: port")?, Duration::from_secs(3)).map_err(|e| format!("RPC: {e} (is the node running?)"))?;
+    s.set_read_timeout(Some(Duration::from_secs(120))).ok();
+    write!(s, "POST / HTTP/1.1\r\nHost: {port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+        .map_err(|e| format!("RPC: {e}"))?;
     let mut resp = Vec::new();
     s.read_to_end(&mut resp).map_err(|e| format!("RPC: {e}"))?;
     let at = resp.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4).unwrap_or(resp.len());
@@ -358,13 +376,14 @@ impl App {
         format!("ArcadeOS {v}")
     }
     fn operator_addr(&self) -> Option<String> {
-        self.admin.lock().unwrap()["operator"]["address"].as_str().map(String::from)
+        // in der Form der Heimat (derselbe Schluessel, home.rs): admin.json kann noch die Pepecoin-Testnet-Form haben
+        self.admin.lock().unwrap()["operator"]["address"].as_str().map(home::norm)
     }
     /// about.json fuer meshd (op/me-Rahmen): @name nur, wenn er dem Betreiber laut Chain gehoert
     fn write_about(&self) {
         let admin = self.admin.lock().unwrap().clone();
         let Some(addr) = admin["operator"]["address"].as_str() else { return };
-        let tag = self.index.lock().unwrap().by_addr.get(addr).cloned().unwrap_or_default();
+        let tag = names::tag_of(self, addr).unwrap_or_default();
         let mut about = json!({"tag": tag, "name": admin["name"], "version": self.version()});
         if !admin["owner"].is_null() {
             about["owner"] = admin["owner"].clone();
@@ -481,6 +500,11 @@ fn indexer(app: Arc<App>) {
 /// Claims im Mempool fuer diesen Namen (noch nicht in einem Block)
 fn pending_claims(app: &App, tag: &str) -> Vec<String> {
     let mut out = Vec::new();
+    // der Lese-Port eines eigenen Knotens nennt wartende Transaktionen nicht einzeln (kein getrawtransaction): dann zaehlt
+    // erst der Block (ein zweiter Claim desselben Namens im selben Block verliert nach den Regeln)
+    if home::home().port.is_some() {
+        return out;
+    }
     let Ok(ids) = rpc(&app.cfg, "getrawmempool", json!([])) else { return out };
     for id in ids.as_array().cloned().unwrap_or_default().iter().take(300) {
         let Ok(tx) = rpc(&app.cfg, "getrawtransaction", json!([id, 1])) else { continue };
@@ -506,19 +530,21 @@ fn err(code: u16, msg: impl Into<String>) -> Resp {
 fn status(app: &App) -> Resp {
     let admin = app.admin.lock().unwrap().clone();
     let chain = rpc(&app.cfg, "getblockchaininfo", json!([])).ok();
-    let (ix_height, tag) = {
-        let ix = app.index.lock().unwrap();
-        let tag = admin["operator"]["address"].as_str().and_then(|a| ix.by_addr.get(a).cloned());
-        (ix.height, tag)
-    };
+    let tag = app.operator_addr().and_then(|a| names::tag_of(app, &a));
+    let mut operator = admin["operator"].clone();
+    if let Some(a) = app.operator_addr() {
+        operator["address"] = json!(a);
+    }
     (200, json!({
         "node_id": app.node_id(),
         "version": app.version(),
+        "home": home::describe(),
         "chain": chain.map(|c| json!({"chain": c["chain"], "blocks": c["blocks"], "headers": c["headers"],
                                        "ibd": c["initialblockdownload"]})),
-        "names_height": ix_height,
-        "names_ready": chain_tip(app).map(|t| ix_height + 1 >= t).unwrap_or(false),
-        "operator": admin["operator"],
+        "names_height": names::height(app),
+        "names_ready": names::ready(app),
+        "names": names::status(app),
+        "operator": operator,
         "name": admin["name"],
         "tag": tag,
         "pending": admin["pending"],
@@ -552,9 +578,11 @@ fn setup(app: &App, b: &Value) -> Resp {
         return err(400, "pubkey, address, nonce, sig fehlen");
     };
     let Ok(pk) = hex::decode(pubkey) else { return err(400, "pubkey ist kein hex") };
-    if pk.len() != 33 || b58check(pkh(), &hash160(&pk)) != address {
+    if pk.len() != 33 || home::key_hash(address) != Some(hash160(&pk)) {
         return err(400, "Adresse passt nicht zum Schluessel");
     }
+    // der Betreiber in der Form der Heimat (derselbe Schluessel)
+    let address = &home::address(&hash160(&pk));
     if app.nonces.lock().unwrap().remove(nonce).is_none() {
         return err(400, "Zufallszahl unbekannt oder abgelaufen, bitte neu laden");
     }
@@ -609,17 +637,18 @@ fn name_check_for(app: &App, q: &str, me: Option<&str>) -> Value {
         Ok(t) => t,
         Err(e) => return json!({"ok": false, "reason": e}),
     };
-    let held = app.index.lock().unwrap().tags.get(&tag).cloned();
-    if let Some((a, tx, h)) = held {
-        let mine = me == Some(a.as_str());
-        return json!({"ok": mine, "tag": tag, "taken": !mine, "mine": mine, "by": a, "txid": tx, "height": h,
-            "reason": if mine { "already yours" } else { "taken" }});
+    // Heimat, dann ARCADE (names.rs); "dir" heisst: derselbe Schluessel, auf welcher Chain auch immer
+    if let Some(hd) = names::holder(app, &tag) {
+        let mine = me.is_some_and(|m| names::holds(app, &tag, m));
+        let on = if hd.chain == "home" { home::home().name } else { "ARCADE" };
+        return json!({"ok": mine, "tag": tag, "taken": !mine, "mine": mine, "by": hd.address, "txid": hd.txid, "height": hd.height,
+            "chain": hd.chain, "reason": if mine { format!("already yours (on {on})") } else { format!("taken (on {on})") }});
     }
     let pending = pending_claims(app, &tag);
     if !pending.is_empty() {
         return json!({"ok": false, "tag": tag, "pending": pending, "reason": "being claimed right now (unconfirmed)"});
     }
-    let ready = chain_tip(app).map(|t| app.index.lock().unwrap().height + 1 >= t).unwrap_or(false);
+    let ready = names::ready(app);
     json!({"ok": ready, "tag": tag, "free": true, "reason": if ready { "available" } else { "name index not ready yet" }})
 }
 
@@ -633,11 +662,15 @@ fn claim(app: &App, b: &Value) -> Resp {
 
 /// Unsignierte Claim-Transaktion fuer `addr`: Inputs nur von dieser Adresse (Absender = erster Input)
 fn build_claim(app: &App, addr: &str, want: &str) -> Result<Value, (u16, String)> {
-    let check = name_check_for(app, want, Some(addr));
-    if check["ok"] != true || check["mine"] == true {
-        return Err((400, check["reason"].as_str().unwrap_or("this name does not work").to_string()));
+    let tag = validate_tag(want).map_err(|e| (400, e))?;
+    // frei auf der Heimat und (E1) auf ARCADE frei oder schon derselbe Schluessel (names.rs)
+    names::claim_check(app, &tag, addr).map_err(|e| (409, e))?;
+    if !pending_claims(app, &tag).is_empty() {
+        return Err((409, "being claimed right now (unconfirmed)".into()));
     }
-    let tag = check["tag"].as_str().unwrap().to_string();
+    if !names::ready(app) {
+        return Err((503, "name index not ready yet".into()));
+    }
     let data = tag_data(&tag, KIND_CLAIM);
     let op_return = op_return_script(&data);
     let mut v = fund(app, addr, vec![(0, op_return)], &tag)?;
@@ -902,7 +935,12 @@ fn main() {
             std::thread::spawn(move || chain::run(st));
         }
         let a = app.clone();
-        std::thread::spawn(move || indexer(a));
+        if home::is_kot() {
+            // @names der Heimat Kotia (names.rs); der Pepecoin-Testnet-Index laeuft nur als Heimat test
+            std::thread::spawn(move || names::run(a));
+        } else {
+            std::thread::spawn(move || indexer(a));
+        }
         let a = app.clone();
         std::thread::spawn(move || utxo::run(a));
         let a = app.clone();

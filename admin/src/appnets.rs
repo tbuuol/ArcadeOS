@@ -113,7 +113,7 @@ fn one(n: &Net) -> Arc<One> {
 // ------------------------------------------------------------------ Quellen
 
 /// Mehrere Aufrufe am Lese-Port eines eigenen Knotens (JSON-RPC-Batch, ohne Cookie)
-fn own_batch(port: &str, calls: &[(String, Value)]) -> Result<Vec<Value>, String> {
+pub(crate) fn own_batch(port: &str, calls: &[(String, Value)]) -> Result<Vec<Value>, String> {
     let body = Value::Array(calls.iter().enumerate().map(|(i, (m, p))| json!({"jsonrpc": "1.0", "id": i, "method": m, "params": p})).collect()).to_string();
     let mut s = TcpStream::connect_timeout(&port.parse().map_err(|_| "Port")?, Duration::from_secs(3)).map_err(|_| "node off".to_string())?;
     s.set_read_timeout(Some(Duration::from_secs(60))).ok();

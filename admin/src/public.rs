@@ -46,6 +46,9 @@ impl Pub {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_else(|| json!({}));
         let dropped = drop_sent_copies(&mut accounts);
+        // Konten fuehren die Adresse in der Form der Heimat (home.rs; derselbe Schluessel): beim Wechsel der Heimat
+        // werden die gespeicherten umgeschrieben (Sicherung von accounts.json beim Umschalten, Rueckweg mit HOME=test)
+        let moved = home_addresses(&mut accounts);
         let p = Pub {
             accounts: Mutex::new(accounts),
             sessions: Mutex::new(load_sessions(&app.cfg.state.join("sessions.json"))),
@@ -65,6 +68,10 @@ impl Pub {
         if dropped > 0 {
             p.save(app);
             crate::log(&format!("Konten: {dropped} alte Kopie(n) gesendeter Nachrichten geloescht (die Box speichert keine mehr)"));
+        }
+        if moved > 0 {
+            p.save(app);
+            crate::log(&format!("Konten: {moved} Adresse(n) in die Form der Heimat {} umgeschrieben", crate::home::home().name));
         }
         p
     }
@@ -185,7 +192,7 @@ fn elsewhere(app: &App, p: &Pub, tag: &str) -> Option<Value> {
             return Some(v.clone());
         }
     }
-    let holder = app.index.lock().unwrap().tags.get(tag).map(|e| e.0.clone());
+    let holder = crate::names::holder(app, tag).map(|h| h.address);
     for peer in &p.peers {
         let out = std::process::Command::new("/usr/bin/curl")
             .args(["-fsS", "-m", "8", "--max-filesize", "65536", "-H", "Accept: application/json"])
@@ -201,7 +208,7 @@ fn elsewhere(app: &App, p: &Pub, tag: &str) -> Option<Value> {
             continue;
         }
         // Haelt laut Chain jemand den Namen, dann nur dessen Wallet
-        if holder.as_deref().map(|h| h != addr).unwrap_or(false) {
+        if holder.as_deref().map(|h| !crate::home::same_key(h, addr)).unwrap_or(false) {
             continue;
         }
         let w = json!({"tag": tag, "pubkey": pk, "address": addr, "blob": v["blob"], "from": peer});
@@ -257,7 +264,7 @@ fn signup(app: &App, p: &Pub, r: &Req) -> Out {
     if !take_nonce(app, nonce) || !ed_verify(pk, &login_message(p, nonce), sig) {
         return bad(400, "sign-in signature does not match (reload the page)");
     }
-    if app.index.lock().unwrap().tags.contains_key(&tag) {
+    if crate::names::holder(app, &tag).is_some() {
         return bad(409, format!("@{tag} is already taken"));
     }
     if p.by_tag(&tag).is_some() || p.accounts.lock().unwrap().get(pk).is_some() {
@@ -289,11 +296,11 @@ fn login(app: &App, p: &Pub, r: &Req) -> Out {
         let w = p.elsewhere.lock().unwrap().get(&tag).map(|x| x.1.clone());
         let Some(w) = w.filter(|w| w["pubkey"] == pk) else { return bad(404, "This account is not known here.") };
         let addr = w["address"].as_str().unwrap_or("").to_string();
-        let holder = app.index.lock().unwrap().tags.get(&tag).map(|e| e.0.clone());
-        if holder.as_deref().map(|h| h != addr).unwrap_or(false) || p.by_tag(&tag).is_some() {
+        let holder = crate::names::holder(app, &tag).map(|h| h.address);
+        if holder.as_deref().map(|h| !crate::home::same_key(h, &addr)).unwrap_or(false) || p.by_tag(&tag).is_some() {
             return bad(409, "According to the chain, this name belongs to someone else.");
         }
-        p.accounts.lock().unwrap()[pk] = json!({"tag": tag, "address": addr, "coinpub": null, "blob": w["blob"],
+        p.accounts.lock().unwrap()[pk] = json!({"tag": tag, "address": crate::home::norm(&addr), "coinpub": null, "blob": w["blob"],
             "made": now(), "source": w["from"], "faucet": null, "pending": null});
         p.save(app);
         log(&format!("Konto @{tag} von {} uebernommen", w["from"].as_str().unwrap_or("?")));
@@ -329,10 +336,10 @@ fn recover(app: &App, p: &Pub, r: &Req) -> Out {
     if !take_nonce(app, nonce) || !ed_verify(pk, &m, sig) || !verify_message(coinsig, &m, addr) {
         return bad(400, "signature does not match (reload the page)");
     }
-    let holder = app.index.lock().unwrap().tags.get(&tag).map(|e| e.0.clone());
+    let holder = crate::names::holder(app, &tag).map(|h| h.address);
     match p.by_tag(&tag) {
         Some((known, a)) => {
-            if known != pk || a["address"].as_str() != Some(addr) {
+            if known != pk || !a["address"].as_str().is_some_and(|x| crate::home::same_key(x, addr)) {
                 return bad(403, "These 12 words do not belong to @".to_string() + &tag);
             }
             let mut acc = p.accounts.lock().unwrap();
@@ -340,7 +347,7 @@ fn recover(app: &App, p: &Pub, r: &Req) -> Out {
             acc[pk]["coinpub"] = json!(coinpub);
         }
         None => {
-            if holder.as_deref() != Some(addr) {
+            if !holder.as_deref().is_some_and(|h| crate::home::same_key(h, addr)) {
                 return bad(404, format!("According to the chain, @{tag} does not belong to these 12 words."));
             }
             if p.accounts.lock().unwrap().get(pk).is_some() {
@@ -359,7 +366,7 @@ fn recover(app: &App, p: &Pub, r: &Req) -> Out {
 fn me(app: &App, p: &Pub, pk: &str) -> Out {
     let a = p.accounts.lock().unwrap().get(pk).cloned().unwrap_or(Value::Null);
     let addr = a["address"].as_str().unwrap_or("").to_string();
-    let held = app.index.lock().unwrap().by_addr.get(&addr).cloned();
+    let held = crate::names::tag_of(app, &addr);
     let (conf, unconf) = match utxos(app, &addr) {
         Ok(u) => (
             u.iter().filter(|x| x["confirmations"].as_u64().unwrap_or(0) > 0).map(|x| x["sats"].as_u64().unwrap_or(0)).sum::<u64>(),
@@ -369,7 +376,7 @@ fn me(app: &App, p: &Pub, pk: &str) -> Out {
     };
     ok(json!({"pubkey": pk, "tag": a["tag"], "held": held, "address": addr, "confirmed": conf, "unconfirmed": unconf,
         "faucet": a["faucet"], "pending": a["pending"], "source": a["source"],
-        "faucet_amount": p.faucet_amount, "msgkey": app.msgs.lock().unwrap().keys.get(&addr).map(|k| json!({"pubkey": k.0, "height": k.1})), "names_ready": chain_tip(app).map(|t| app.index.lock().unwrap().height + 1 >= t).unwrap_or(false)}))
+        "faucet_amount": p.faucet_amount, "msgkey": app.msgs.lock().unwrap().keys.get(&addr).map(|k| json!({"pubkey": k.0, "height": k.1})), "names_ready": crate::names::ready(app)}))
 }
 
 fn faucet(app: &App, p: &Pub, r: &Req, pk: &str) -> Out {
@@ -470,7 +477,7 @@ fn pay(app: &App, p: &Pub, pk: &str, b: &Value) -> Out {
     };
     match fund(app, &addr, outs, label) {
         Ok(mut v) => {
-            let tag = app.index.lock().unwrap().by_addr.get(&to).cloned();
+            let tag = crate::names::tag_of(app, &to);
             if let Some(id) = v["offer"].as_str() {
                 let mut n = p.notes.lock().unwrap();
                 if n.len() > 500 {
@@ -525,7 +532,7 @@ fn history(app: &App, p: &Pub, pk: &str) -> Out {
         } else {
             None
         };
-        let tag = x["to"].as_str().and_then(|a| app.index.lock().unwrap().by_addr.get(a).cloned());
+        let tag = x["to"].as_str().and_then(|a| crate::names::tag_of(app, a));
         rows.push(json!({"dir": "out", "txid": x["txid"], "sats": x["paid"], "fee": x["fee"], "at": x["at"], "kind": x["kind"],
             "to": x["to"], "to_tag": tag, "inscription": x["note"]["inscription"], "confirmations": conf,
             "height": conf.filter(|c| *c > 0).map(|c| tip + 1 - c)}));
@@ -565,7 +572,7 @@ fn password(app: &App, p: &Pub, r: &Req, pk: &str) -> Out {
 fn messages(app: &App, r: &Req) -> Out {
     let from: usize = r.query.split('&').find_map(|q| q.strip_prefix("from=")).and_then(|v| v.parse().ok()).unwrap_or(0);
     let m = app.msgs.lock().unwrap();
-    let tags = app.index.lock().unwrap().by_addr.clone();
+    let tags = crate::names::all_by_addr(app);
     let items: Vec<Value> = m.items.iter().enumerate().skip(from).filter(|(_, i)| i.p.get(5) == Some(&1)).take(5000)
         .map(|(n, i)| json!({"i": n, "h": i.h, "txid": i.txid, "p": hex::encode(&i.p)})).collect();
     let next = items.last().and_then(|x| x["i"].as_u64()).map(|n| n as usize + 1).unwrap_or(m.items.len().max(from));
@@ -602,12 +609,12 @@ mod amount_tests {
 
 fn key_of(app: &App, to: &str) -> Value {
     let to = to.trim().trim_start_matches('@');
-    let (addr, tag) = if utxo::key_of(to).is_some() {
-        (to.to_string(), app.index.lock().unwrap().by_addr.get(to).cloned())
+    let (addr, tag) = if crate::home::key_hash(to).is_some() {
+        (crate::home::norm(to), crate::names::tag_of(app, to))
     } else {
         let t = to.to_lowercase();
-        match app.index.lock().unwrap().tags.get(&t) {
-            Some(e) => (e.0.clone(), Some(t)),
+        match crate::names::holder(app, &t) {
+            Some(e) => (e.address, Some(t)),
             None => return json!({"error": format!("@{t} does not exist")}),
         }
     };
@@ -632,7 +639,7 @@ fn announce(app: &App, p: &Pub, pk: &str, b: &Value) -> Out {
         return bad(400, "key missing");
     };
     let k = utxo::key_of(&addr).unwrap_or([0; 21]);
-    let held = app.index.lock().unwrap().by_addr.get(&addr).cloned();
+    let held = crate::names::tag_of(app, &addr);
     let out = msgs::announce_output(&key, &k[1..], held.as_deref().or(Some(tag.as_str())).filter(|t| !t.is_empty()));
     match fund(app, &addr, vec![(0, out)], "#Messenger key") {
         Ok(v) => ok(v),
@@ -659,6 +666,22 @@ fn message(app: &App, p: &Pub, pk: &str, b: &Value) -> Out {
         Ok(v) => ok(v),
         Err((c, e)) => bad(c, e),
     }
+}
+
+/// Gespeicherte Konto-Adressen in die Form der Heimat (derselbe Schluessel); Anzahl der geaenderten
+fn home_addresses(accounts: &mut Value) -> usize {
+    let mut n = 0;
+    if let Some(m) = accounts.as_object_mut() {
+        for a in m.values_mut() {
+            let Some(old) = a["address"].as_str().map(String::from) else { continue };
+            let new = crate::home::norm(&old);
+            if new != old {
+                a["address"] = json!(new);
+                n += 1;
+            }
+        }
+    }
+    n
 }
 
 /// Die Box speichert keine Kopien gesendeter Nachrichten (User 2026-12-01): Gesendetes zeigt die eigene Kopie in der
@@ -711,6 +734,8 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
         }
         // die Apps, die der Betreiber eingeschaltet hat (oeffentlich, ohne Anmeldung)
         ("GET", "/api/apps") => ok(crate::apps::public_list(app)),
+        // die Heimat-Chain (crypto.js setHome: Adressform, Signatur-Praefix), oeffentlich
+        ("GET", "/api/home") => ok(crate::home::describe()),
         ("GET", "/api/name") => {
             let q = r.query.split('&').find_map(|kv| kv.strip_prefix("tag=")).unwrap_or("");
             // "gehoert dir" nur fuer das angemeldete Konto, nie fuer den Betreiber der Box

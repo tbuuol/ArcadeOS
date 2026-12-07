@@ -54,6 +54,7 @@ const savedVault = () => { try { return JSON.parse(localStorage.getItem(VAULT) |
 // ------------------------------------------------------------------ Ablauf
 async function refresh() {
   try { S = await api('/status'); } catch (e) { view.innerHTML = `<div class="box"><p class="msg err">Box nicht erreichbar: ${esc(e.message)}</p></div>`; return; }
+  C.setHome(S.home);   // Adressen und Signaturen in der Form der Heimat-Chain (Kotia: K…, "kotia Signed Message")
   $('#foot').textContent = `${S.version} · Knoten ${S.node_id ? S.node_id.slice(0, 12) + '…' : '?'} · Pepecoin-Testnet Block ${S.chain ? S.chain.blocks : '?'}`;
   render();
 }

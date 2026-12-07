@@ -372,7 +372,7 @@ fn tag_of(x: &Ctx, a: &str) -> Option<String> {
     if !x.home() {
         return None;
     }
-    x.app.index.lock().unwrap().by_addr.get(a).cloned()
+    crate::names::tag_of(x.app, a)
 }
 
 fn tx(x: &Ctx, id: &str) -> R {
@@ -518,7 +518,7 @@ fn search(x: &Ctx, q: &str) -> R {
     }
     if let Some(t) = q.strip_prefix('@') {
         let t = t.to_ascii_lowercase();
-        if let Some((a, ..)) = x.app.index.lock().unwrap().tags.get(&t).cloned() {
+        if let Some(a) = crate::names::holder(x.app, &t).map(|h| h.address) {
             if x.home() {
                 return hit("address", a);
             }

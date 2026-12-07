@@ -79,7 +79,7 @@ pub fn status(app: &App) -> Value {
         .iter()
         .map(|b| json!({"id": b.id, "name": b.name, "url": b.url, "about": b.about, "builtin": true, "on": is_on(&v, b.id, b.default_on)}))
         .collect();
-    let names = app.index.lock().unwrap().by_addr.clone();
+    let names = crate::names::all_by_addr(app);
     for (net, c, id) in inscribed() {
         let g = &c.game;
         // @name nur auf Pepecoin Testnet (der Namens-Index liest dort)
@@ -118,7 +118,7 @@ pub fn public_list(app: &App) -> Value {
     let v = settings(app);
     let mut list: Vec<Value> = BUILTIN.iter().filter(|b| is_on(&v, b.id, b.default_on)).map(|b| json!({"id": b.id, "name": b.name, "url": b.url, "about": b.about, "cover": b.image, "icon": b.image})).collect();
     // eingeschriebene, die der Betreiber eingeschaltet hat: Karte und die Seite, die Spielen oeffnet (play, sonst die Karte)
-    let names = app.index.lock().unwrap().by_addr.clone();
+    let names = crate::names::all_by_addr(app);
     for (net, c, id) in inscribed() {
         let g = &c.game;
         if !is_on(&v, &id, false) {

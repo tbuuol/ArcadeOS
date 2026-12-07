@@ -113,6 +113,11 @@ pub fn key_hash(addr: &str) -> Option<[u8; 20]> {
     [home().pkh, TEST.pkh, KOT.pkh, crate::arc::params().p2pkh_version].contains(&v).then_some(h)
 }
 
+/// Gehoeren zwei Adressen (gleich auf welcher bekannten Chain) demselben Schluessel?
+pub fn same_key(a: &str, b: &str) -> bool {
+    key_hash(a).is_some() && key_hash(a) == key_hash(b)
+}
+
 /// Die P2PKH-Adresse der Heimat zu einem hash160
 pub fn address(h: &[u8; 20]) -> String {
     b58check(home().pkh, h)

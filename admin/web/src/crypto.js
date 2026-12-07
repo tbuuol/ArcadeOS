@@ -24,7 +24,17 @@ import { sha512 } from '@noble/hashes/sha2.js';
 import { ed25519, x25519 } from '@noble/curves/ed25519.js';
 
 export const NETWORK = { name: 'test', pubkeyhash: 113, path: "m/44'/1'/0'/0/0" };
-export const MAGIC = 'Pepecoin Signed Message:\n';
+export let MAGIC = 'Pepecoin Signed Message:\n';
+
+/** Die Heimat-Chain der Arcade (GET /api/home: {net, pkh, sig_magic}): Adressen in ihrer Form, Nachrichten mit ihrem
+ *  Praefix. Der Schluessel bleibt derselbe (NETWORK.path), nur die Schreibweise der Adresse und das Praefix wechseln:
+ *  ein Schluessel = eine Person auf allen Chains. Ohne Aufruf: Pepecoin Testnet wie bisher. */
+export function setHome(h) {
+  if (!h || !Number.isInteger(h.pkh) || typeof h.sig_magic !== 'string') return;
+  NETWORK.name = String(h.net || NETWORK.name);
+  NETWORK.pubkeyhash = h.pkh;
+  MAGIC = h.sig_magic;
+}
 
 const b58 = b58c(sha256);
 const dsha = (b) => sha256(sha256(b));
@@ -70,7 +80,8 @@ export function verifyMessage(sigB64, message, addr) {
   const h = dsha(concatBytes(varint(m.length), m, varint(t.length), t));
   const pub = secp256k1.recoverPublicKey(concatBytes(Uint8Array.of(recid), raw.subarray(1)), h, { prehash: false });
   const p = secp256k1.Point.fromBytes(pub).toBytes(compressed);
-  return address(p) === addr;
+  // dieselbe Schluessel-Kennung, gleich in welcher Chain-Schreibweise die Adresse kommt
+  try { return bytesToHex(b58.decode(addr).subarray(1)) === bytesToHex(hash160(p)); } catch { return false; }
 }
 
 // ------------------------------------------------------------------ Woerter mit Passwort verschluesseln

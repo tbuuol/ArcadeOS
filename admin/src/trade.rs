@@ -439,7 +439,7 @@ pub fn api(app: &App, me: &str, tag: Option<&str>, coinpub: Option<Vec<u8>>, op:
         return Err((403, "this app is not enabled on this arcade".into()));
     }
     let peer = b["with"].as_str().unwrap_or("").trim().to_string();
-    if !app.index.lock().unwrap().by_addr.contains_key(&peer) {
+    if !crate::names::tag_of(app, &peer).is_some() {
         return Err((403, "the other player has no @name: guests cannot trade".into()));
     }
     let i_sign_first = op == "build";

@@ -999,6 +999,21 @@ pub fn tag_of_address(a: &str) -> Option<String> {
     tag_of(&mut led().lock().unwrap(), a)
 }
 
+/// Wer den @tag auf ARCADE haelt: (ARCADE-Adresse, Hoehe des Claims); fuer names.rs (Kotia -> ARCADE)
+pub fn tag_holder(tag: &str) -> Option<(String, u32)> {
+    tag_row(&mut led().lock().unwrap(), tag).map(|r| (r.address, r.block_height))
+}
+
+/// Alle @tags auf ARCADE: (tag, ARCADE-Adresse) - fuer Listen, die viele Namen auf einmal brauchen
+pub fn all_tags() -> Vec<(String, String)> {
+    let l = led().lock().unwrap();
+    let pre = k();
+    l.scan(TAG, &pre).into_iter().filter_map(|(key, v)| {
+        let v: Value = serde_json::from_slice(&v).ok()?;
+        Some((String::from_utf8_lossy(key.get(pre.len()..)?).into_owned(), v["a"].as_str()?.to_string()))
+    }).collect()
+}
+
 /// Ein Repository: (Manifest als hex, Maintainer); None, wenn es keins gibt
 pub fn repo_info(full: &str) -> Option<(String, Vec<String>)> {
     let l = led().lock().unwrap();

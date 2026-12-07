@@ -6,10 +6,13 @@
 // die Seite scrollt nie, nur die Panels. v10 (Plan /state/log/user-ui-plan-v10-2026-11-30.md, 2026-12-01): je Bereich
 // das Wichtigste in die Mitte; eigene Bestaetigungs-Karte, Meldungen oben rechts, Werteleiste ueberall, Statuslaempchen,
 // leere Zustaende fuehren weiter; Nachrichten wie ein Messenger; Handy: Panel-Reiter unten.
-import * as C from './crypto.js?v=12';
-import * as W from './wallet.js?v=8';
+import * as C from './crypto.js?v=13';
+import * as W from './wallet.js?v=9';
 import * as O from './omni.js?v=5';
 import { qrSvg } from './qr.js?v=1';
+// Die Heimat-Chain dieser Arcade (Kotia): Konto-Adressen in ihrer Form, Nachrichten mit ihrem Signatur-Praefix
+const HOME = await fetch('/api/home', { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+C.setHome(HOME);
 
 const $ = (s) => document.querySelector(s);
 const P = { L: $('#L'), M: $('#M'), R: $('#R') };   // Inhalte der drei Panels

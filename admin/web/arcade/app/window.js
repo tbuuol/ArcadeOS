@@ -16,6 +16,12 @@ async function get(url) {
   if (!r.ok) throw Object.assign(new Error(`HTTP ${r.status}`), { status: r.status });
   return r.json();
 }
+// Krypto erst bei Bedarf, dann auf die Heimat-Chain der Arcade gestellt (Adressform, Signatur-Praefix: crypto.js setHome)
+async function loadC() {
+  const c = await import('../crypto.js?v=13');
+  c.setHome(await get('/api/home').catch(() => null));
+  return c;
+}
 async function post(url, body) {
   const r = await fetch(url, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   const j = await r.json().catch(() => ({}));
@@ -447,7 +453,7 @@ async function playerCert() {
     const a = acct || await certCard(h.who);
     if (!a) { asGuest = true; return null; }
     if (a.address !== h.who.address) return null;
-    C = C || await import('../crypto.js?v=7');
+    C = C || await loadC();
     cert = { address: a.address, expires: h.sign.expires, sig: C.signMessage(a.priv, h.sign.message) };
     return cert;
   })();
@@ -457,7 +463,7 @@ const pep = (s) => (s / 1e8).toFixed(8).replace(/0+$/, '').replace(/\.$/, '');
 
 async function unlockWith(pw) {
   if (acct) return acct;
-  C = C || await import('../crypto.js?v=7');
+  C = C || await loadC();
   const me = await get('/api/me');
   if (!me.tag) throw new Error('This account has no @name yet: please sign in on the Arcade page.');
   const w = await get(`/signin/${encodeURIComponent(me.tag)}`);
