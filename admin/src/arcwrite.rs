@@ -185,9 +185,9 @@ fn reserved_by_others(id: &str) -> HashSet<String> {
 // ------------------------------------------------------------------ Adressen und Pruefen
 
 /// Die ARCADE-Adresse zum Pepecoin-Testnet-Konto: derselbe Schluessel (Pfad m/44'/1'/0'/0/0), andere Versionsnummer
-pub fn arc_address(pep_test: &str) -> Option<String> {
-    let k = crate::utxo::key_of(pep_test).filter(|k| k[0] == 0)?;
-    Some(crate::arcl::address::base58check(crate::arc::params().p2pkh_version, &k[1..21]))
+pub fn arc_address(account: &str) -> Option<String> {
+    // jede bekannte P2PKH-Form desselben Schluessels (Kotia, Pepecoin Testnet, ARCADE)
+    crate::home::arc_address(account)
 }
 
 fn p2pkh_of(address: &str) -> Option<Vec<u8>> {
@@ -475,7 +475,7 @@ fn files(app: &App, id: &str, n: usize) -> Result<Vec<(Vec<u8>, String)>, String
 }
 
 /// OP_RETURN mit den Daten, kuerzeste Schreibweise
-fn op_return(d: &[u8]) -> Vec<u8> {
+pub(crate) fn op_return(d: &[u8]) -> Vec<u8> {
     let mut s = vec![0x6a];
     match d.len() {
         0..=75 => s.push(d.len() as u8),
@@ -797,7 +797,7 @@ fn send_blobs(items: &[(Vec<u8>, String)]) -> Result<usize, String> {
     Ok(reached)
 }
 
-fn broadcast(hexs: &str) -> Result<String, String> {
+pub(crate) fn broadcast(hexs: &str) -> Result<String, String> {
     let (_, a) = crate::borrow::call(crate::arc::NET, &[("sendrawtransaction".into(), json!([hexs]))])?;
     let r = a.first().ok_or("no answer")?;
     if let Some(e) = r.get("e").filter(|e| !e.is_null()) {

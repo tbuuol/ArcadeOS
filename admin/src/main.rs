@@ -42,6 +42,7 @@ mod wallets;
 mod omni;
 mod arc;
 mod appnets;
+mod arcpay;
 mod arcblob;
 mod arcgit;
 mod arcl;
@@ -800,6 +801,13 @@ fn send_offer(app: &App, addr: &str, b: &Value) -> Result<(String, String), (u16
     let Some((tag, tx, owner)) = app.offers.lock().unwrap().get(id).cloned() else { return Err((404, "offer unknown (build it again)".into())) };
     if owner != addr {
         return Err((403, "This offer belongs to another account.".into()));
+    }
+    // Nachrichten und Ankuendigungen gehen auf ARCADE (arcpay.rs): dort pruefen und einreichen
+    if tx["chain"].as_str() == Some(crate::arc::NET) {
+        let txid = arcpay::send(&tx, hexs)?;
+        app.offers.lock().unwrap().remove(id);
+        log(&format!("{tag} auf ARCADE gesendet: {txid}"));
+        return Ok((txid, tag));
     }
     let got = read_raw(&app.cfg, hexs).map_err(|e| (400, format!("transaction unreadable: {e}")))?;
     if !is_offered(&tx, &got) {

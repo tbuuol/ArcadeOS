@@ -164,7 +164,8 @@ pub(crate) fn borrow_on(net: &str) -> bool {
 fn chain_of(net: &str) -> Result<(&'static ChainParams, Src), String> {
     let p = params(net).ok_or("unknown chain")?;
     if net == "test" {
-        return Ok((p, Src::Test));
+        // "test" ist das Konto der Arcade: auf der Heimat (Kotia: dieselbe Schluessel-Kennung, Adresse K…)
+        return Ok((crate::home::home().params.unwrap_or(p), Src::Test));
     }
     if let Some(o) = OWN.iter().find(|o| o.0 == net) {
         return Ok((p, Src::Own(o.3)));
@@ -173,6 +174,11 @@ fn chain_of(net: &str) -> Result<(&'static ChainParams, Src), String> {
         return Ok((p, Src::Borrowed));
     }
     Err("this chain is neither an own node nor borrowed here".into())
+}
+
+/// Name des Konto-Eintrags ("test"): die Heimat-Chain der Arcade
+fn account_name() -> &'static str {
+    if crate::home::is_kot() { "Kotia (Arcade account)" } else { "Pepecoin Testnet" }
 }
 
 /// Die Ketten, die die Seite zeigt, mit allem, was sie zum Ableiten der Adressen braucht
@@ -187,12 +193,11 @@ pub fn chain_params() -> Value {
         }
     }
     let list: Vec<Value> = nets.iter().filter(|n| !n.is_empty()).filter_map(|net| {
-        let p = params(net)?;
-        let (_, src) = chain_of(net).ok()?;
+        let (p, src) = chain_of(net).ok()?;
         let segwit = p.format.segwit && p.bech32_hrp.is_some();
-        Some(json!({"chain": net, "name": OWN.iter().find(|o| o.0 == *net).map(|o| o.1).unwrap_or(if *net == "test" { "Pepecoin Testnet" } else { p.name }),
-            "unit": unit(net), "pkh": p.p2pkh_version, "p2sh": p.p2sh_version, "hrp": p.bech32_hrp, "segwit": segwit,
-            "testnet": TESTNETS.contains(net), "source": match src { Src::Test => if chain::borrowed().is_some() { "borrowed" } else { "own" }, Src::Own(_) => "own", Src::Borrowed => "borrowed" },
+        Some(json!({"chain": net, "name": OWN.iter().find(|o| o.0 == *net).map(|o| o.1).unwrap_or(if *net == "test" { account_name() } else { p.name }),
+            "unit": if *net == "test" { crate::home::home().unit } else { unit(net) }, "pkh": p.p2pkh_version, "p2sh": p.p2sh_version, "hrp": p.bech32_hrp, "segwit": segwit,
+            "testnet": if *net == "test" { !crate::home::home().mainnet } else { TESTNETS.contains(net) }, "account": *net == "test", "source": match src { Src::Test => if crate::home::home().port.is_none() && chain::borrowed().is_some() { "borrowed" } else { "own" }, Src::Own(_) => "own", Src::Borrowed => "borrowed" },
             "send": true}))
     }).collect();
     let mut offered = Vec::new();
@@ -506,7 +511,7 @@ pub fn list(app: &App, account: &str, addrs: &Value) -> Value {
         match src {
             Src::Test => {
                 for (t, a, _) in &ns {
-                    match utxo::coins(app, a) {
+                    match crate::utxos(app, a) {
                         Ok(cs) => {
                             let sum = |conf: bool| cs.iter().filter(|x| (x["confirmations"].as_u64().unwrap_or(0) > 0) == conf).map(|x| x["sats"].as_u64().unwrap_or(0)).sum::<u64>();
                             items.push(json!({"type": t, "address": a, "ready": true, "confirmed": sum(true), "unconfirmed": sum(false), "coins": cs.len()}));
@@ -659,7 +664,7 @@ pub fn coins_on(app: &App, net: &str, address: &str) -> Result<Vec<Value>, Strin
     let script = hex::decode(script_to(p, address)?).unwrap_or_default();
     kind_of(&script).ok_or("This address type is not kept here.")?;
     match src {
-        Src::Test => Ok(utxo::coins(app, address)?.into_iter().map(|c| json!({"txid": c["txid"], "vout": c["vout"], "sats": c["sats"],
+        Src::Test => Ok(crate::utxos(app, address)?.into_iter().map(|c| json!({"txid": c["txid"], "vout": c["vout"], "sats": c["sats"],
             "confirmations": c["confirmations"], "height": Value::Null, "coinbase": false})).collect()),
         Src::Own(port) => match own_stage(port)? {
             Ok(()) => own_coins(port, address),

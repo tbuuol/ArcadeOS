@@ -374,9 +374,14 @@ fn me(app: &App, p: &Pub, pk: &str) -> Out {
         ),
         Err(_) => (0, 0),
     };
+    // Kotia als Heimat: Nachrichten kosten tARC auf der ARCADE-Adresse desselben Schluessels (arcpay.rs)
+    let arc = crate::home::is_kot().then(|| crate::home::arc_address(&addr)).flatten().map(|a| {
+        let script = crate::home::key_hash(&addr).map(|h| hex::decode(crate::p2pkh_script(&h)).unwrap_or_default()).unwrap_or_default();
+        json!({"address": a, "confirmed": crate::arcgit::coins_of(&script).iter().map(|c| c.2).sum::<u64>(), "unit": "tARC"})
+    });
     ok(json!({"pubkey": pk, "tag": a["tag"], "held": held, "address": addr, "confirmed": conf, "unconfirmed": unconf,
         "faucet": a["faucet"], "pending": a["pending"], "source": a["source"],
-        "faucet_amount": if crate::home::home().port.is_some() { 0.0 } else { p.faucet_amount }, "msgkey": app.msgs.lock().unwrap().keys.get(&addr).map(|k| json!({"pubkey": k.0, "height": k.1})), "names_ready": crate::names::ready(app)}))
+        "faucet_amount": if crate::home::home().port.is_some() { 0.0 } else { p.faucet_amount }, "msgkey": app.msgs.lock().unwrap().keys.get(&addr).map(|k| json!({"pubkey": k.0, "height": k.1})), "names_ready": crate::names::ready(app), "arc": arc, "home": crate::home::describe()}))
 }
 
 fn faucet(app: &App, p: &Pub, r: &Req, pk: &str) -> Out {
@@ -649,9 +654,17 @@ fn announce(app: &App, p: &Pub, pk: &str, b: &Value) -> Out {
     let Some(key) = b["pubkey"].as_str().and_then(|h| hex::decode(h).ok()).and_then(|v| <[u8; 32]>::try_from(v).ok()) else {
         return bad(400, "key missing");
     };
-    let k = utxo::key_of(&addr).unwrap_or([0; 21]);
+    let h160 = crate::home::key_hash(&addr).unwrap_or([0; 20]);
     let held = crate::names::tag_of(app, &addr);
-    let out = msgs::announce_output(&key, &k[1..], held.as_deref().or(Some(tag.as_str())).filter(|t| !t.is_empty()));
+    let name = held.as_deref().or(Some(tag.as_str())).filter(|t| !t.is_empty());
+    // Kotia als Heimat: Nachrichten und Schluessel stehen auf ARCADE (Plan Schritt 7, arcpay.rs)
+    if crate::home::is_kot() {
+        return match crate::arcpay::fund(app, &addr, &msgs::announce_data(&key, &h160, name, 1024), "#Messenger key") {
+            Ok(v) => ok(v),
+            Err((c, e)) => bad(c, e),
+        };
+    }
+    let out = msgs::announce_output(&key, &h160, name);
     match fund(app, &addr, vec![(0, out)], "#Messenger key") {
         Ok(v) => ok(v),
         Err((c, e)) => bad(c, e),
@@ -668,6 +681,12 @@ fn message(app: &App, p: &Pub, pk: &str, b: &Value) -> Out {
     if p.accounts.lock().unwrap()[pk]["coinpub"].is_null() {
         p.accounts.lock().unwrap()[pk]["coinpub"] = json!(hex::encode(&cp));
         p.save(app);
+    }
+    if crate::home::is_kot() {
+        return match crate::arcpay::fund(app, &addr, &msgs::anydata_bytes(&payload), "#Message") {
+            Ok(v) => ok(v),
+            Err((c, e)) => bad(c, e),
+        };
     }
     let outs = match msgs::class_b_outputs(&addr, &cp, &payload) {
         Ok(o) => o,
