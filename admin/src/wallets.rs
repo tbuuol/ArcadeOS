@@ -27,7 +27,7 @@ use std::collections::HashSet;
 use std::sync::OnceLock;
 
 /// Ketten mit eigenem Knoten: (Netz, Name, Einheit, Lese-Port von chaind-ng)
-const OWN: &[(&str, &str, &str, &str)] = &[
+pub(crate) const OWN: &[(&str, &str, &str, &str)] = &[
     ("kot", "Kotia", "KOT", "127.0.0.1:44884"),
     ("ltc", "Litecoin", "LTC", "127.0.0.1:9334"),
     ("ltctest", "Litecoin Testnet", "tLTC", "127.0.0.1:19334"),
@@ -55,7 +55,7 @@ fn now() -> u64 {
 fn unit(net: &str) -> &'static str {
     UNITS.iter().find(|u| u.0 == net).map(|u| u.1).unwrap_or("?")
 }
-fn params(net: &str) -> Option<&'static ChainParams> {
+pub(crate) fn params(net: &str) -> Option<&'static ChainParams> {
     // Bitcoin testnet4 (2026-12-01): nur als eigener Knoten (chaind-ng btctest), nicht leihbar, daher nicht in lendable()
     if net == "btctest" {
         return Some(&arcade_chain::params::BITCOIN_TEST4);
@@ -157,7 +157,7 @@ enum Src {
     Borrowed,
 }
 
-fn borrow_on(net: &str) -> bool {
+pub(crate) fn borrow_on(net: &str) -> bool {
     crate::borrow::status()["chains"].as_array().is_some_and(|a| a.iter().any(|c| c["net"] == net && c["borrow"] == true))
 }
 

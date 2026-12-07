@@ -59,14 +59,24 @@ fn last_push(sig: &[u8]) -> Option<&[u8]> {
     last
 }
 
+/// Versionsbytes der Adressen einer Chain (P2PKH, P2SH); die Verschleierung von Class B haengt an der Adresse als Text
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ver {
+    pub pkh: u8,
+    pub p2sh: u8,
+}
+
+/// Pepecoin Testnet (der bisherige Index)
+pub const TEST_VER: Ver = Ver { pkh: PKH, p2sh: P2SH };
+
 /// Absender wie die Arcades: Adresse des ersten Inputs
-fn sender(tx: &Tx) -> Option<String> {
+fn sender_on(tx: &Tx, v: &Ver) -> Option<String> {
     let i = tx.ins.first()?;
     if i.prev.0 == [0; 32] {
         return None;
     }
     let push = last_push(i.sig)?;
-    Some(if push.len() == 33 || push.len() == 65 { b58check(PKH, &hash160(push)) } else { b58check(P2SH, &hash160(push)) })
+    Some(if push.len() == 33 || push.len() == 65 { b58check(v.pkh, &hash160(push)) } else { b58check(v.p2sh, &hash160(push)) })
 }
 
 /// Pubkeys eines Multisig-Outputs (OP_m <pk>... OP_n OP_CHECKMULTISIG)
@@ -133,6 +143,11 @@ pub fn marker() -> Vec<u8> {
 /// Die AnyData-Nutzlast einer Transaktion (Class C "arcd" oder Class B mit Marker), mit Absender, was immer sie
 /// traegt (arcm, INSC ...); bei Class B mit dem Polster am Ende
 pub fn anydata(tx: &Tx, marker: &[u8]) -> Option<(String, Vec<u8>)> {
+    anydata_on(tx, marker, &TEST_VER)
+}
+
+/// Wie `anydata`, mit den Adressen der Chain `v`
+pub fn anydata_on(tx: &Tx, marker: &[u8], v: &Ver) -> Option<(String, Vec<u8>)> {
     let mut payload = None;
     for (_, spk) in &tx.outs {
         if let Some(d) = op_return_data(spk) {
@@ -142,7 +157,7 @@ pub fn anydata(tx: &Tx, marker: &[u8]) -> Option<(String, Vec<u8>)> {
             }
         }
     }
-    let from = sender(tx)?;
+    let from = sender_on(tx, v)?;
     if payload.is_none() && tx.outs.iter().any(|(_, s)| *s == marker) {
         payload = decode_class_b(&from, &tx.outs);
     }
@@ -390,11 +405,15 @@ mod tests {
 
 /// Die Adresse, die ein Input (laut scriptSig) ausgibt: P2PKH aus dem Pubkey, sonst P2SH aus dem letzten Push
 pub fn input_addr(i: &super::utxo::TxIn) -> Option<String> {
+    input_addr_on(i, &TEST_VER)
+}
+
+pub fn input_addr_on(i: &super::utxo::TxIn, v: &Ver) -> Option<String> {
     if i.prev.0 == [0; 32] {
         return None;
     }
     let push = last_push(i.sig)?;
-    Some(if push.len() == 33 || push.len() == 65 { b58check(PKH, &hash160(push)) } else { b58check(P2SH, &hash160(push)) })
+    Some(if push.len() == 33 || push.len() == 65 { b58check(v.pkh, &hash160(push)) } else { b58check(v.p2sh, &hash160(push)) })
 }
 
 /// Hat die Transaktion eine Class-C-Nutzlast ("arcd" im OP_RETURN)?

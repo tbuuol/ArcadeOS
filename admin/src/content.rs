@@ -33,7 +33,10 @@ pub fn get(app: &App, txid: &str) -> Result<(String, Vec<u8>), (u16, String)> {
     if txid.len() != 64 || !txid.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()) {
         return Err((400, "not an inscription id".into()));
     }
-    let ins = crate::appindex::inscription(txid).ok_or((404, "no such inscription".to_string()))?;
+    let Some(ins) = crate::appindex::inscription(txid) else {
+        // eine Inschrift einer anderen Chain (appnets.rs): ihr Inhalt liegt schon geprueft als Datei
+        return crate::appnets::content(txid).map(|(i, b)| (i.ctype, b)).ok_or((404, "no such inscription".to_string()));
+    };
     let file = cache_dir(app).join(txid);
     if let Ok(b) = std::fs::read(&file) {
         if <[u8; 32]>::from(Sha256::digest(&b)) == ins.sha {

@@ -376,10 +376,19 @@ async function appsView() {
   const flags = (x) => [x.wallet && 'nutzt die Wallet', x.media && 'Kamera/Mikrofon', x.multiplayer && 'Mehrspieler'].filter(Boolean).join(' · ');
   const row = (x) => `<div class="chain"><div class="name">${esc(x.name)}${x.version ? ` <span class="pill">${esc(x.version)}</span>` : ''}${x.builtin ? '<span class="pill">von dieser Box</span>' : ''}</div>${sw(`ap-${x.id}`, x.on)}
       <div class="info">${x.builtin ? '' : `von ${x.tag ? '@' + esc(x.tag) : esc(x.creator)}${x.genre ? ' · ' + esc(x.genre) : ''}${flags(x) ? ' · ' + flags(x) : ''}<br>`}${esc(x.about || '')}</div></div>`;
+  // je Chain ein Kasten: Stand des Index (eigener Knoten / geliehen, bis Block, Fehler) und ihre Apps
+  const chains = a.chains || [];
+  const chainBox = (c) => {
+    const list = chain.filter((x) => (x.chain || 'test') === c.chain);
+    const behind = c.tip != null && c.height < c.tip ? ` von ${nf(c.tip)}` : '';
+    return `<div class="box"><h2>${esc(c.name)} <span class="pill">${list.length}</span> <span class="pill">${c.source === 'own' ? 'eigener Knoten' : 'geliehen'}</span></h2>
+      <p class="muted">Gelesen bis Block ${nf(c.height)}${behind}, ${nf(c.inscriptions)} Inschriften.${c.error ? ` <span class="msg err">${esc(c.error)}</span>` : ''}</p>
+      ${list.length ? list.map(row).join('') : '<p class="muted">Noch keine Apps gefunden.</p>'}</div>`;
+  };
   view.innerHTML = `<div class="box"><h2>Apps dieser Box</h2>${own.map(row).join('')}</div>
     <div class="box"><h2>Eingeschriebene Apps <span class="pill">${chain.length}</span></h2>
-      <p class="muted">Aus der Pepecoin-Testnet-Chain gelesen (bis Block ${nf(a.index.height)}, ${nf(a.index.inscriptions)} Inschriften). Jede ist zuerst aus. ${esc(a.inscribed_note)}</p>
-      ${chain.length ? chain.map(row).join('') : '<p class="muted">Noch keine gefunden – der Index liest die Chain gerade.</p>'}</div>
+      <p class="muted">Aus allen Chains gelesen: eigene Knoten und jede Chain, deren Leihen unter „Chains“ an ist. Jede App ist zuerst aus.</p></div>
+    ${chains.map(chainBox).join('')}
     <div class="box"><div class="row" style="margin-top:0"><button id="save">Speichern</button><button class="alt" id="reload">Neu laden</button></div>
       <p class="muted">Speichern signiert die Schalter mit deinem Admin-Konto.</p></div>`;
   $('#reload').onclick = () => appsView();

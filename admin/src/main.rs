@@ -41,6 +41,7 @@ mod chain;
 mod wallets;
 mod omni;
 mod arc;
+mod appnets;
 use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
 use ripemd::Ripemd160;
 use serde_json::{json, Value};
@@ -202,6 +203,8 @@ fn op_return_data(spk: &[u8]) -> Option<Vec<u8>> {
     let (n, at) = match spk[1] {
         n @ 1..=75 => (n as usize, 2),
         0x4c => (*spk.get(2)? as usize, 3),
+        // OP_PUSHDATA2: Kotia leitet OP_RETURN bis 15.000 Byte weiter (App-Index ueber alle Chains, 2026-12-07)
+        0x4d => (u16::from_le_bytes(spk.get(2..4)?.try_into().ok()?) as usize, 4),
         _ => return None,
     };
     spk.get(at..at + n).map(|s| s.to_vec())
@@ -888,6 +891,9 @@ fn main() {
         // App-Index aus der Chain (welche Apps es gibt; was Nutzer sehen, schaltet der Betreiber: apps.rs)
         let a = app.clone();
         std::thread::spawn(move || appindex::run(a));
+        // ... und aus allen anderen Chains, eigenen und geliehenen (appnets.rs, 2026-12-07)
+        let a = app.clone();
+        std::thread::spawn(move || appnets::run(a));
         // Inschriften ausliefern (Sandbox; Caddy: /content/* der Arcade-Seite)
         let a = app.clone();
         let cl = env("ADMIN_CONTENT_LISTEN", "127.0.0.1:8098");
