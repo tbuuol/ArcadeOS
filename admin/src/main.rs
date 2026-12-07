@@ -46,24 +46,37 @@ mod arcblob;
 mod arcgit;
 mod arcl;
 mod arcwrite;
+mod home;
 use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
 use ripemd::Ripemd160;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 // ------------------------------------------------------------------ Pepecoin-Testnet und Arcade-Regeln
-const PKH: u8 = 113; // Pepecoin-Testnet P2PKH
-const P2SH: u8 = 196;
-const ACTIVATION: u64 = 1_496_133; // dogecoin-arcade config.py TESTNET.activation_height
+/// Adress-Versionen, Signier-Praefix, Gebuehr der Heimat-Chain (home.rs; bisher feste Pepecoin-Testnet-Konstanten)
+fn pkh() -> u8 {
+    home::home().pkh
+}
+fn p2sh() -> u8 {
+    home::home().p2sh
+}
+/// Pepecoin Testnet: ab hier lesen die Arcade-Indexe (dogecoin-arcade config.py TESTNET.activation_height)
+const ACTIVATION: u64 = 1_496_133;
 const MARKER: &[u8] = b"arcd"; // config.py MARKER (Class C: OP_RETURN marker || payload)
 const ANYDATA: u16 = 200; // payload.py AnyData (Omni-Kopf: version u16 BE, type u16 BE)
 const INSC: &[u8] = b"INSC"; // inscriptions.py MAGIC, VERSION 1
 const KIND_CLAIM: u8 = 3;
 const KIND_TRANSFER: u8 = 4;
 const COIN: u64 = 100_000_000;
-const MIN_FEE_PER_KB: u64 = COIN / 100; // fees.py MIN_FEE_PER_KB
-const DUST: u64 = COIN / 100; // fees.py DUST_LIMIT
-const SIG_MAGIC: &str = "Pepecoin Signed Message:\n";
+fn min_fee_per_kb() -> u64 {
+    home::home().fee_per_kb
+}
+fn dust() -> u64 {
+    home::home().dust
+}
+fn sig_magic() -> &'static str {
+    home::home().sig_magic
+}
 const OWNER_MOST_DAYS: u64 = 400; // owner.py MOST_DAYS
 const RESERVED: &[&str] = &[
     "admin", "administrator", "arcade", "dogecoinarcade", "support", "help", "official", "system", "root",
@@ -114,10 +127,10 @@ fn p2pkh_script(h: &[u8; 20]) -> String {
 /// Adresse aus einem Ausgabe-Skript (nur P2PKH und P2SH, wie die Arcades als Absender zulassen)
 fn script_address(spk: &[u8]) -> Option<String> {
     if spk.len() == 25 && spk[0] == 0x76 && spk[1] == 0xa9 && spk[2] == 0x14 && spk[23] == 0x88 && spk[24] == 0xac {
-        return Some(b58check(PKH, &spk[3..23]));
+        return Some(b58check(pkh(), &spk[3..23]));
     }
     if spk.len() == 23 && spk[0] == 0xa9 && spk[1] == 0x14 && spk[22] == 0x87 {
-        return Some(b58check(P2SH, &spk[2..22]));
+        return Some(b58check(p2sh(), &spk[2..22]));
     }
     None
 }
@@ -145,13 +158,13 @@ fn verify_message(sig_b64: &str, message: &str, address: &str) -> bool {
         sig = n;
         recid = RecoveryId::new(!recid.is_y_odd(), recid.is_x_reduced());
     }
-    let mut m = varint(SIG_MAGIC.len());
-    m.extend_from_slice(SIG_MAGIC.as_bytes());
+    let mut m = varint(sig_magic().len());
+    m.extend_from_slice(sig_magic().as_bytes());
     m.extend(varint(message.len()));
     m.extend_from_slice(message.as_bytes());
     let Ok(key) = VerifyingKey::recover_from_prehash(&dsha(&m), &sig, recid) else { return false };
     let pt = key.to_encoded_point(compressed);
-    b58check(PKH, &hash160(pt.as_bytes())) == address
+    b58check(pkh(), &hash160(pt.as_bytes())) == address
 }
 
 // ------------------------------------------------------------------ @name-Regeln (tags.py)
@@ -539,7 +552,7 @@ fn setup(app: &App, b: &Value) -> Resp {
         return err(400, "pubkey, address, nonce, sig fehlen");
     };
     let Ok(pk) = hex::decode(pubkey) else { return err(400, "pubkey ist kein hex") };
-    if pk.len() != 33 || b58check(PKH, &hash160(&pk)) != address {
+    if pk.len() != 33 || b58check(pkh(), &hash160(&pk)) != address {
         return err(400, "Adresse passt nicht zum Schluessel");
     }
     if app.nonces.lock().unwrap().remove(nonce).is_none() {
@@ -653,17 +666,17 @@ fn fund(app: &App, addr: &str, outs: Vec<(u64, String)>, label: &str) -> Result<
         inputs.push(json!({"txid": c["txid"], "vout": c["vout"], "script": mine, "amount": c["sats"].as_u64().unwrap_or(0)}));
         total += c["sats"].as_u64().unwrap_or(0);
         let size = 10 + inputs.len() as u64 * 148 + out_size + 34;
-        fee = size.div_ceil(1000) * MIN_FEE_PER_KB;
-        if total >= need + fee + DUST {
+        fee = size.div_ceil(1000) * min_fee_per_kb();
+        if total >= need + fee + dust() {
             break;
         }
     }
     if inputs.is_empty() || total < need + fee {
-        return Err((400, format!("Not enough testnet PEP on {addr}: {} PEP needed.", fmt_pep((need + fee).max(MIN_FEE_PER_KB)))));
+        return Err((400, format!("Not enough testnet PEP on {addr}: {} PEP needed.", fmt_pep((need + fee).max(min_fee_per_kb())))));
     }
     let change = total - need - fee;
     let mut outputs: Vec<Value> = outs.iter().map(|(v, s)| json!({"value": v, "script": s})).collect();
-    if change >= DUST {
+    if change >= dust() {
         outputs.push(json!({"value": change, "script": mine}));
     }
     let tx = json!({"version": 1, "locktime": 0, "inputs": inputs, "outputs": outputs, "fee": total - outputs.iter().map(|o| o["value"].as_u64().unwrap_or(0)).sum::<u64>()});
@@ -872,6 +885,8 @@ fn main() {
     std::fs::create_dir_all(&cfg.state).ok();
     // Kettenquelle: lokaler Knoten oder geliehen (CHAIN=borrow:<net> in <state>/config)
     chain::init(&cfg.state);
+    // Heimat-Chain (home.rs): HOME=kot|test in <state>/config
+    home::init(&cfg.state);
     let admin = std::fs::read_to_string(cfg.state.join("admin.json"))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -951,7 +966,7 @@ fn main() {
 /// Selbsttest gegen die Werte, die Browser-Code und pepecoind bestaetigt haben
 fn selftest() {
     let pk = hex::decode("02a7451395735369f2ecdfc829c0f774e88ef1303dfe5b2f04dbaab30a535dfdd6").unwrap();
-    let addr = b58check(PKH, &hash160(&pk));
+    let addr = b58check(pkh(), &hash160(&pk));
     assert_eq!(addr, "nZVmfmUtKPmskB9Ds4P9GUJy9eYFqPKHqH");
     let msg = format!("arcade-owner\ntest\n44872a94f3b2ed417c01089d156e31ad4c15888624c56f6c294954b94e8c6cdc\n{addr}\n1800000000");
     let sig = "IJZ1UWHPqyQapX3kfh13ywN0LnwUUKaZaYcAA+wgJvVIbwe/DkqJ92wBCKNAqGydfUebdHF8BWEWOqWigtPN5UA=";

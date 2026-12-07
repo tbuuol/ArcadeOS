@@ -171,8 +171,8 @@ pub fn key_of(addr: &str) -> Option<Key> {
     }
     let mut k = [0u8; 21];
     k[0] = match a[0] {
-        PKH => 0,
-        P2SH => 1,
+        v if v == crate::home::TEST.pkh => 0,
+        v if v == crate::home::TEST.p2sh => 1,
         _ => return None,
     };
     k[1..].copy_from_slice(&a[1..21]);
@@ -515,11 +515,11 @@ mod tests {
     #[test]
     fn keys() {
         let h = [7u8; 20];
-        let a = b58check(PKH, &h);
+        let a = b58check(crate::home::TEST.pkh, &h);
         let k = key_of(&a).unwrap();
         assert_eq!(k[0], 0);
         assert_eq!(out_key(&hex::decode(script_of(&k)).unwrap()), Some(k));
-        let s = b58check(P2SH, &h);
+        let s = b58check(crate::home::TEST.p2sh, &h);
         let k = key_of(&s).unwrap();
         assert_eq!(out_key(&hex::decode(script_of(&k)).unwrap()), Some(k));
     }

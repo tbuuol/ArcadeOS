@@ -695,8 +695,8 @@ mod transfer_tests {
     #[test]
     fn built_transfer_moves_the_inscription_to_the_recipient() {
         let pk = [2u8; 33];
-        let sender = crate::b58check(crate::PKH, &crate::hash160(&pk));
-        let to = crate::b58check(crate::PKH, &[9u8; 20]);
+        let sender = crate::b58check(crate::home::TEST.pkh, &crate::hash160(&pk));
+        let to = crate::b58check(crate::home::TEST.pkh, &[9u8; 20]);
         let piece = format!("{}{}", "ab".repeat(31), "01");
         let marker = crate::msgs::marker();
         let own = crate::p2pkh_script(&crate::hash160(&pk));
@@ -879,7 +879,7 @@ mod swap_tests {
     fn key(n: u8) -> ([u8; 33], String) {
         let pk = k256::SecretKey::from_slice(&[n; 32]).unwrap().public_key();
         let b: [u8; 33] = k256::elliptic_curve::sec1::ToEncodedPoint::to_encoded_point(&pk, true).as_bytes().try_into().unwrap();
-        let a = crate::b58check(crate::PKH, &crate::hash160(&b));
+        let a = crate::b58check(crate::home::TEST.pkh, &crate::hash160(&b));
         (b, a)
     }
 

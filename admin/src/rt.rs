@@ -428,9 +428,9 @@ mod tests {
     fn sign(secret: &[u8; 32], msg: &str) -> (String, String) {
         let sk = k256::ecdsa::SigningKey::from_slice(secret).unwrap();
         let pk = sk.verifying_key().to_encoded_point(true).as_bytes().to_vec();
-        let addr = crate::b58check(crate::PKH, &crate::hash160(&pk));
-        let mut d = crate::varint(crate::SIG_MAGIC.len());
-        d.extend_from_slice(crate::SIG_MAGIC.as_bytes());
+        let addr = crate::b58check(crate::pkh(), &crate::hash160(&pk));
+        let mut d = crate::varint(crate::sig_magic().len());
+        d.extend_from_slice(crate::sig_magic().as_bytes());
         d.extend(crate::varint(msg.len()));
         d.extend_from_slice(msg.as_bytes());
         let (sig, rec) = sk.sign_prehash_recoverable(&crate::dsha(&d)).unwrap();

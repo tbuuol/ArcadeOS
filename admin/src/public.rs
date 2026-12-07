@@ -249,9 +249,11 @@ fn signup(app: &App, p: &Pub, r: &Req) -> Out {
         return bad(400, "account or wallet not in the expected format");
     }
     let Ok(cp) = hex::decode(coinpub) else { return bad(400, "coinpub") };
-    if cp.len() != 33 || b58check(PKH, &hash160(&cp)) != addr {
+    if cp.len() != 33 || crate::home::key_hash(addr) != Some(hash160(&cp)) {
         return bad(400, "address does not match the key");
     }
+    // das Konto fuehrt die Adresse der Heimat-Chain (derselbe Schluessel, home.rs)
+    let addr = &crate::home::address(&hash160(&cp));
     if !take_nonce(app, nonce) || !ed_verify(pk, &login_message(p, nonce), sig) {
         return bad(400, "sign-in signature does not match (reload the page)");
     }
@@ -319,9 +321,10 @@ fn recover(app: &App, p: &Pub, r: &Req) -> Out {
         return bad(400, "account or wallet not in the expected format");
     }
     let Ok(cp) = hex::decode(coinpub) else { return bad(400, "coinpub") };
-    if cp.len() != 33 || b58check(PKH, &hash160(&cp)) != addr {
+    if cp.len() != 33 || crate::home::key_hash(addr) != Some(hash160(&cp)) {
         return bad(400, "address does not match the key");
     }
+    let addr = &crate::home::address(&hash160(&cp));
     let m = login_message(p, nonce);
     if !take_nonce(app, nonce) || !ed_verify(pk, &m, sig) || !verify_message(coinsig, &m, addr) {
         return bad(400, "signature does not match (reload the page)");
@@ -452,8 +455,8 @@ fn pay(app: &App, p: &Pub, pk: &str, b: &Value) -> Out {
     let insc = b["inscription"].as_str().unwrap_or("").to_ascii_lowercase();
     let (kind, sats, label) = if insc.is_empty() {
         match crate::sendreq::parse_amount(&b["amount"]) {
-            Some(s) if s >= DUST => ("coins", s, "#Sent"),
-            _ => return bad(400, format!("Amount missing or smaller than {} PEP.", fmt_pep(DUST))),
+            Some(s) if s >= dust() => ("coins", s, "#Sent"),
+            _ => return bad(400, format!("Amount missing or smaller than {} {}.", fmt_pep(dust()), crate::home::home().unit)),
         }
     } else {
         if crate::appindex::inscription(&insc).is_none_or(|i| i.owner != addr) {
@@ -617,7 +620,7 @@ fn key_of(app: &App, to: &str) -> Value {
 fn coinpub_of(p: &Pub, pk: &str, b: &Value, addr: &str) -> Option<Vec<u8>> {
     let stored = p.accounts.lock().unwrap()[pk]["coinpub"].as_str().map(String::from);
     let cp = hex::decode(stored.or_else(|| b["coinpub"].as_str().map(String::from))?).ok()?;
-    (cp.len() == 33 && b58check(PKH, &hash160(&cp)) == addr).then_some(cp)
+    (cp.len() == 33 && crate::home::key_hash(addr) == Some(hash160(&cp))).then_some(cp)
 }
 
 fn announce(app: &App, p: &Pub, pk: &str, b: &Value) -> Out {

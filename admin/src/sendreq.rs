@@ -20,7 +20,7 @@ use std::sync::Mutex;
 
 use serde_json::{json, Value};
 
-use crate::{now, App, ANYDATA, COIN, DUST, INSC, MARKER};
+use crate::{dust, now, App, ANYDATA, COIN, INSC, MARKER};
 
 const ASK_FOR: u64 = 3600; // eine unbeantwortete Bitte verfaellt
 const KEEP_FOR: u64 = 6 * 3600;
@@ -164,7 +164,7 @@ pub fn outputs(kind: &str, to_address: &str, sats: u64, inscription: &str) -> Re
     let to = crate::utxo::script_of(&k);
     match kind {
         "coins" => Ok(vec![(sats, to)]),
-        "inscription" => Ok(vec![(0, crate::op_return_script(&transfer_data(inscription).ok_or("not an inscription id")?)), (DUST, to)]),
+        "inscription" => Ok(vec![(0, crate::op_return_script(&transfer_data(inscription).ok_or("not an inscription id")?)), (dust(), to)]),
         _ => Err("a page may ask for coins or an inscription".into()),
     }
 }
@@ -219,7 +219,7 @@ pub fn file(app: &App, t: &crate::viewer::Ticket, b: &Value) -> (u16, Value) {
     let (mut amount, mut sats, mut inscription, mut name) = ("1".to_string(), 0u64, String::new(), String::new());
     if kind == "coins" {
         let Some(s) = parse_amount(&b["amount"]) else { return (400, json!({"error": "say who to pay and how much (amount in coins, e.g. \"1.5\")"})) };
-        if s < DUST {
+        if s < dust() {
             return (400, json!({"error": "at least 0.01 coins"}));
         }
         sats = s;
@@ -407,7 +407,7 @@ mod tests {
         let main = crate::b58check(56, &[7u8; 20]);
         assert!(outputs("coins", &main, 100, "").is_err());
         assert!(outputs("coins", "1BoatSLRHtKNngkdXEeobR76b53LETtpyT", 100, "").is_err());
-        let test = crate::b58check(crate::PKH, &[7u8; 20]);
+        let test = crate::b58check(crate::home::TEST.pkh, &[7u8; 20]);
         assert_eq!(outputs("coins", &test, 100, "").unwrap().len(), 1);
     }
 }

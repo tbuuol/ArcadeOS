@@ -27,10 +27,13 @@ use serde_json::{json, Value};
 
 use crate::appindex::{bundle_data, parse_bundle, swap_data, Bundle, Leg, BUNDLE_MOST};
 use crate::utxo::{shown, Txid};
-use crate::{App, ANYDATA, DUST, MARKER, MIN_FEE_PER_KB};
+use crate::{dust, min_fee_per_kb, App, ANYDATA, MARKER};
 
 const MOST_INPUTS: usize = 20; // je Seite
-const MOST_FEE: u64 = 50 * MIN_FEE_PER_KB; // 0,5 PEP: mehr Gebuehr nimmt keine Pruefung hin
+/// mehr Gebuehr nimmt keine Pruefung hin (50 x die kleinste je kB: 0,5 tPEP, 0,005 KOT)
+fn most_fee() -> u64 {
+    50 * min_fee_per_kb()
+}
 const SEQ: u32 = 0xffff_ffff;
 
 /// Die Absprache aus Sicht der Chain: A signiert zuerst und steht vorn
@@ -71,8 +74,8 @@ pub fn leg_of(v: &Value) -> Result<Leg, String> {
     }
     if !v["coins"].is_null() {
         let n = crate::sendreq::parse_amount(&v["coins"]).filter(|n| *n > 0).ok_or("coins is an amount like \"1.5\"")?;
-        if n < DUST {
-            return Err(format!("a coin side is at least {} coins", pep(DUST)));
+        if n < dust() {
+            return Err(format!("a coin side is at least {} coins", pep(dust())));
         }
         return Ok(Leg::Coins(n));
     }
@@ -157,7 +160,7 @@ fn payload(t: &Terms, a_pub: Option<&[u8]>) -> Result<Vec<(u64, String)>, String
 }
 
 fn fee_for(inputs: usize, out_bytes: u64) -> u64 {
-    (10 + inputs as u64 * 148 + out_bytes).div_ceil(1000) * MIN_FEE_PER_KB
+    (10 + inputs as u64 * 148 + out_bytes).div_ceil(1000) * min_fee_per_kb()
 }
 
 /// Die UNSIGNIERTE Transaktion: Inputs von A (vorn), dann von B; Nutzlast, Wechselgeld A, Wechselgeld B.
@@ -187,19 +190,19 @@ pub fn assemble(t: &Terms, a_pub: Option<&[u8]>, a_coins: &[Coin], b_coins: &[Co
         let fee = fee_for(na + nb, out_bytes);
         let need_a = ca + if bpays { 0 } else { fee + dust_out };
         let need_b = cb + if bpays { fee + dust_out } else { 0 };
-        let (oka, okb) = (sum(&ua, na) >= need_a + DUST, sum(&ub, nb) >= need_b + DUST);
+        let (oka, okb) = (sum(&ua, na) >= need_a + dust(), sum(&ub, nb) >= need_b + dust());
         if oka && okb {
             break fee;
         }
         if !oka {
             if na == ua.len() {
-                return Err(format!("not enough testnet PEP at {}: {} needed", t.a, pep(need_a + DUST)));
+                return Err(format!("not enough {} at {}: {} needed", crate::home::home().unit, t.a, pep(need_a + dust())));
             }
             na += 1;
         }
         if !okb {
             if nb == ub.len() {
-                return Err(format!("not enough testnet PEP at {}: {} needed", t.b, pep(need_b + DUST)));
+                return Err(format!("not enough {} at {}: {} needed", crate::home::home().unit, t.b, pep(need_b + dust())));
             }
             nb += 1;
         }
@@ -334,12 +337,12 @@ pub fn verify(t: &Terms, raw: &[u8], a_coins: &[Coin], b_coins: &[Coin], owners:
         outputs.push(json!({"value": v, "script": hx}));
     }
     let fee = (a_in + b_in).checked_sub(total_out).ok_or("it pays out more than it spends")?;
-    if fee > MOST_FEE {
+    if fee > most_fee() {
         return Err(format!("its fee of {} PEP is more than this arcade allows", pep(fee)));
     }
     let (a_net, b_net) = (a_out as i128 - a_in as i128, b_out as i128 - b_in as i128);
     let (ca, cb) = (coins_of(&t.a_gives) as i128, coins_of(&t.b_gives) as i128);
-    let slack = |pays: bool| if pays { MOST_FEE as i128 } else { 0 };
+    let slack = |pays: bool| if pays { most_fee() as i128 } else { 0 };
     if b_net < ca - cb - slack(b_pays_fee(t)) {
         return Err(format!("{} would pay more than agreed", t.b));
     }
@@ -452,7 +455,7 @@ pub fn api(app: &App, me: &str, tag: Option<&str>, coinpub: Option<Vec<u8>>, op:
     let fee_by = |mine_pays: bool| if mine_pays { "you" } else { "them" };
     match op {
         "build" => {
-            let pk = coinpub.filter(|k| k.len() == 33 && crate::b58check(crate::PKH, &crate::hash160(k)) == me);
+            let pk = coinpub.filter(|k| k.len() == 33 && crate::b58check(crate::pkh(), &crate::hash160(k)) == me);
             let tx = assemble(&t, pk.as_deref(), &a_coins, &b_coins).map_err(|e| (400, e))?;
             let net = net_of(&tx, &crate::utxo::script_of(&crate::utxo::key_of(me).unwrap()));
             Ok(json!({"ok": true, "tx": tx, "fee": tx["fee"], "fee_by": fee_by(!b_pays_fee(&t)), "net": net.to_string(), "kind": if t.bundle { "bundle" } else { "swap" }}))
@@ -503,7 +506,7 @@ mod tests {
     fn who(n: u8) -> Who {
         let sk = SigningKey::from_slice(&[n; 32]).unwrap();
         let pk = sk.verifying_key().to_encoded_point(true).as_bytes().to_vec();
-        let addr = crate::b58check(crate::PKH, &crate::hash160(&pk));
+        let addr = crate::b58check(crate::pkh(), &crate::hash160(&pk));
         Who { sk, pk, addr }
     }
     fn coin(w: &Who, n: u8, sats: u64) -> Coin {
@@ -579,7 +582,7 @@ mod tests {
     fn swap_piece_for_piece() {
         let (a, b) = (who(1), who(2));
         let t = terms(&a.addr, &b.addr, &json!({"inscription": X}), &json!({"inscription": Y})).unwrap();
-        let (ac, bc) = (vec![coin(&a, 1, C)], vec![coin(&b, 2, DUST)]);
+        let (ac, bc) = (vec![coin(&a, 1, C)], vec![coin(&b, 2, dust())]);
         let tx = assemble(&t, None, &ac, &bc).unwrap();
         assert_eq!(net_of(&tx, &script_of(&b.addr)), 0);
         let own = owners(&[(X, &a.addr), (Y, &b.addr)]);

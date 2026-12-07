@@ -67,7 +67,7 @@ pub struct Ver {
 }
 
 /// Pepecoin Testnet (der bisherige Index)
-pub const TEST_VER: Ver = Ver { pkh: PKH, p2sh: P2SH };
+pub const TEST_VER: Ver = Ver { pkh: crate::home::TEST.pkh, p2sh: crate::home::TEST.p2sh };
 
 /// Absender wie die Arcades: Adresse des ersten Inputs
 fn sender_on(tx: &Tx, v: &Ver) -> Option<String> {
@@ -174,7 +174,7 @@ fn announcement(p: &[u8]) -> Option<(String, Option<String>, String)> {
     let h = p.get(39..59)?;
     let n = *p.get(59)? as usize;
     let name = p.get(60..60 + n).map(|s| String::from_utf8_lossy(s).chars().filter(|c| !c.is_control()).take(64).collect()).unwrap_or_default();
-    Some((hex::encode(key), Some(b58check(PKH, h)), name))
+    Some((hex::encode(key), Some(b58check(crate::home::TEST.pkh, h)), name))
 }
 
 impl Msgs {
@@ -336,7 +336,7 @@ pub fn class_b_outputs(from: &str, pubkey: &[u8], arcm: &[u8]) -> Result<Vec<(u6
         let obf: Vec<u8> = plain.iter().zip(&hashes[i][..PACKET]).map(|(a, b)| a ^ b).collect();
         fakes.push(fake_pubkey(&obf).ok_or("no valid point")?);
     }
-    let mut outs = vec![(DUST, hex::encode(marker_script()))];
+    let mut outs = vec![(crate::dust(), hex::encode(marker_script()))];
     for pair in fakes.chunks(2) {
         let mut s = vec![0x51, 33];
         s.extend_from_slice(pubkey);
@@ -346,7 +346,7 @@ pub fn class_b_outputs(from: &str, pubkey: &[u8], arcm: &[u8]) -> Result<Vec<(u6
         }
         s.push(0x51 + pair.len() as u8);
         s.push(0xae);
-        outs.push((DUST, hex::encode(s)));
+        outs.push((crate::dust(), hex::encode(s)));
     }
     Ok(outs)
 }
@@ -381,7 +381,7 @@ mod tests {
         let msg: Vec<u8> = b"arcm\x01\x01\x00\x05hello, this is a message that spans several packets of thirty bytes".to_vec();
         let outs = class_b_outputs(from, &pkb, &msg).unwrap();
         let scripts: Vec<Vec<u8>> = outs.iter().map(|o| hex::decode(&o.1).unwrap()).collect();
-        let pairs: Vec<(u64, &[u8])> = scripts.iter().map(|s| (DUST, s.as_slice())).collect();
+        let pairs: Vec<(u64, &[u8])> = scripts.iter().map(|s| (crate::dust(), s.as_slice())).collect();
         let data = decode_class_b(from, &pairs).unwrap();
         assert_eq!(&data[..4], &ANYDATA_HEAD);
         assert_eq!(&data[4..4 + msg.len()], &msg[..]);
