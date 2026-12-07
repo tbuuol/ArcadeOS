@@ -61,8 +61,8 @@ fn list(app: &App, query: &str, owner: Option<&str>, default_limit: i64) -> Valu
 /// _wallet_answer). Der Betrachter ist allein das Konto, das das Ticket der Seite nennt, und nur solange es dieser
 /// App zugestimmt hat und die App freigeschaltet ist. Sonst "off", nie die Wallet des Betreibers.
 /// Der Betrachter dieser Anfrage, wenn er der App die Wallet zeigt und die App freigeschaltet ist; sonst 403 "off"
-fn allowed_viewer(app: &App, query: &str, referer: &str) -> Result<crate::viewer::Ticket, (u16, Value)> {
-    let Some(t) = crate::viewer::viewer_of(app, query, referer) else {
+fn allowed_viewer(app: &App, query: &str, pass: &str, origin: Option<&str>) -> Result<crate::viewer::Ticket, (u16, Value)> {
+    let Some(t) = crate::viewer::viewer_of(app, query, pass, origin) else {
         return Err((403, json!({"wallet": "off", "error": "nobody signed in is looking at this page"})));
     };
     if crate::viewer::enabled_app(app, &t.card).is_none_or(|(_, page)| page != t.page) {
@@ -74,19 +74,37 @@ fn allowed_viewer(app: &App, query: &str, referer: &str) -> Result<crate::viewer
     Ok(t)
 }
 
-/// POST /r/send (sendreq.rs): eine Bitte, nie eine Aktion
-pub fn post(app: &App, path: &str, query: &str, referer: &str, body: &Value) -> Option<(u16, Value)> {
+/// Der angemeldete Betrachter einer freigeschalteten App, OHNE Wallet-Zustimmung: fuer Arcade Git (arcwrite.rs), wo
+/// jede Schreibaktion ohnehin einzeln im Fenster bestaetigt und im Browser signiert wird (wie arcade-v1 reposvc)
+fn signed_in_viewer(app: &App, query: &str, pass: &str, origin: Option<&str>) -> Result<crate::viewer::Ticket, (u16, Value)> {
+    let Some(t) = crate::viewer::viewer_of(app, query, pass, origin) else {
+        return Err((403, json!({"tag": null, "error": "nobody signed in is looking at this page"})));
+    };
+    if crate::viewer::enabled_app(app, &t.card).is_none_or(|(_, page)| page != t.page) {
+        return Err((403, json!({"tag": null, "error": "this app is not enabled on this arcade"})));
+    }
+    Ok(t)
+}
+
+/// POST /r/send (sendreq.rs), POST /r/repo/<op> (arcwrite.rs): eine Bitte, nie eine Aktion
+pub fn post(app: &App, path: &str, query: &str, pass: &str, origin: Option<&str>, body: &Value) -> Option<(u16, Value)> {
+    if let Some(op) = path.strip_prefix("/r/repo/") {
+        return Some(match signed_in_viewer(app, query, pass, origin) {
+            Ok(t) => crate::arcwrite::file(app, &t, op, body),
+            Err(e) => e,
+        });
+    }
     if path != "/r/send" {
         return None;
     }
-    Some(match allowed_viewer(app, query, referer) {
+    Some(match allowed_viewer(app, query, pass, origin) {
         Ok(t) => crate::sendreq::file(app, &t, body),
         Err(e) => e,
     })
 }
 
-fn wallet(app: &App, query: &str, referer: &str) -> (u16, Value) {
-    let t = match allowed_viewer(app, query, referer) {
+fn wallet(app: &App, query: &str, pass: &str, origin: Option<&str>) -> (u16, Value) {
+    let t = match allowed_viewer(app, query, pass, origin) {
         Ok(t) => t,
         Err(e) => return e,
     };
@@ -104,7 +122,7 @@ fn wallet(app: &App, query: &str, referer: &str) -> (u16, Value) {
 }
 
 /// (HTTP-Status, Antwort) fuer GET /r/...; None: keine dieser Schnittstellen
-pub fn handle(app: &App, path: &str, query: &str, referer: &str) -> Option<(u16, Value)> {
+pub fn handle(app: &App, path: &str, query: &str, pass: &str, origin: Option<&str>) -> Option<(u16, Value)> {
     // Repositories der ARCADE-Chain (arcgit.rs: /r/git/repos, repo, items)
     if let Some(r) = crate::arcgit::page_read(path, query) {
         return Some(r);
@@ -148,8 +166,17 @@ pub fn handle(app: &App, path: &str, query: &str, referer: &str) -> Option<(u16,
                 None => (404, json!({"error": "nobody holds that tag on this chain"})),
             }
         }
-        ["wallet"] => wallet(app, query, referer),
+        ["wallet"] => wallet(app, query, pass, origin),
         ["send", id] => crate::sendreq::status(app, id),
+        // Arcade Git schreiben (arcwrite.rs): der eigene @tag auf ARCADE, der Stand einer Bitte
+        ["repo", "me"] => match signed_in_viewer(app, query, pass, origin) {
+            Ok(t) => crate::arcwrite::me(&t),
+            Err(e) => e,
+        },
+        ["repo", "req", id] => {
+            let page = crate::viewer::viewer_of(app, query, pass, origin).map(|t| t.page);
+            crate::arcwrite::status(app, page.as_deref(), id)
+        }
         // Ist eine Transaktion im Block? (fuer Tausche: settled erst nach dem Block)
         ["tx", txid] if txid.len() == 64 && txid.bytes().all(|c| c.is_ascii_hexdigit()) => {
             match rpc(&app.cfg, "getrawtransaction", json!([txid.to_ascii_lowercase(), 1])) {

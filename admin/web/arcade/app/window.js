@@ -536,6 +536,80 @@ async function sendRequests() {
   } finally { sendBusy = false; }
 }
 
+// ------------------------------------------------------------------ Arcade Git schreiben (POST /r/repo/<op>, arcwrite.rs)
+// Wie Senden: die App bittet nur. Die Box baut die Schritte UNSIGNIERT (zuerst die Blobs - Packs oder Text -, dann
+// den Datensatz, der das Wechselgeld davon ausgibt). Nach dem Ja signiert der Browser jeden Schritt (crypto.js signTx,
+// derselbe Schluessel wie das Konto, ARCADE-Testnet), die Box prueft ihn und baut erst dann den naechsten.
+let repoBusy = false;
+const tarc = (s) => (s / 1e8).toFixed(8).replace(/0+$/, '').replace(/\.$/, '');
+
+function repoCard(r, first) {
+  return new Promise((done) => {
+    const name = (appInfo && appInfo.name) || 'This app';
+    const box = document.createElement('div'); box.className = 'ask';
+    const c = document.createElement('div'); c.className = 'card';
+    const add = (tag, text) => { const e = document.createElement(tag); e.textContent = text; c.append(e); return e; };
+    add('h2', `${name} wants to write on the ARCADE chain`);
+    add('p', `${r.what.charAt(0).toUpperCase()}${r.what.slice(1)}.`);
+    add('p', `As @${r.tag} (${r.address}), ARCADE testnet.`);
+    if (first) add('p', `Fee: about ${tarc(first.total_fee)} tARC${first.steps > 1 ? ` in ${first.steps} transactions` : ''}.`);
+    const why = add('p', first ? '' : `Not possible: ${r.buildError}`);
+    let pw = null;
+    if (first && !acct) {
+      pw = document.createElement('input');
+      pw.type = 'password'; pw.placeholder = 'Your password to sign'; pw.autocomplete = 'current-password';
+      pw.className = 'pw';
+      c.append(pw);
+    }
+    const row = document.createElement('div'); row.className = 'row';
+    const bn = document.createElement('button'); bn.type = 'button'; bn.textContent = 'No';
+    const by = document.createElement('button'); by.type = 'button'; by.className = 'yes'; by.textContent = 'Yes, sign';
+    row.append(bn); if (first) row.append(by);
+    c.append(row); box.append(c);
+    const end = (v) => { box.remove(); done(v); };
+    bn.onclick = () => end(false);
+    const go = async () => {
+      by.disabled = bn.disabled = true;
+      try {
+        why.textContent = 'Signing …';
+        const a = await unlockWith(pw ? pw.value : '');
+        let step = first;
+        for (;;) {
+          const hex = C.signTx(step.tx, a);
+          const res = await post(`/api/repoasks/${r.id}/next`, { step: step.step, hex });
+          if (res.done) break;
+          step = res;
+          why.textContent = `Signing ${step.step + 1} of ${step.steps} …`;
+        }
+        end(true);
+      } catch (e) {
+        why.textContent = String(e.message || e);
+        by.disabled = bn.disabled = false;
+      }
+    };
+    by.onclick = go;
+    if (pw) pw.onkeydown = (e) => { if (e.key === 'Enter') go(); };
+    $('#stage').append(box);
+    (pw || by).focus();
+  });
+}
+
+async function repoRequests() {
+  if (!account || repoBusy) return;
+  let list;
+  try { list = (await get(`/api/repoasks?card=${id}`)).requests || []; } catch { return; }
+  if (!list.length) return;
+  repoBusy = true;
+  try {
+    for (const r of list) {
+      let first = null;
+      try { first = await post(`/api/repoasks/${r.id}/build`, {}); } catch (e) { r.buildError = e.message; }
+      const sent = await repoCard(r, first);
+      if (!sent) await post(`/api/repoasks/${r.id}/deny`, {}).catch(() => {});
+    }
+  } finally { repoBusy = false; }
+}
+
 // ------------------------------------------------------------------ Tausch (arcade.swap.trade, trade.rs)
 // Wie die Arcades: Angebot, Ja und Quittung laufen als versteckte Raum-Nachrichten ("\u001farcade-trade:" + JSON,
 // {t: propose|propose-part|accept|decline|cancel|failed|leg|done, id, to}) in dem Raum, in dem beide Spieler sind.
@@ -908,6 +982,7 @@ async function start() {
     try { ticket = (await post('/api/viewer', { card: id })).ticket || ''; } catch { ticket = ''; }
     showWallet();
     setInterval(sendRequests, 2500);               // Bitten der App zu senden (nur mit Wallet-Zugriff)
+    setInterval(repoRequests, 2500);               // Arcade Git: jede Schreibaktion einzeln bestaetigt
     $('#revoke').onclick = async () => {
       try { await post(`/api/access/${id}`, { wallet: false }); walletOn = false; showWallet(); }
       catch (e) { alert(`Revoking failed: ${e.message}`); }

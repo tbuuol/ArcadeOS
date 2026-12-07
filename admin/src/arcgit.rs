@@ -916,6 +916,114 @@ pub fn page_read(path: &str, query: &str) -> Option<(u16, Value)> {
     })
 }
 
+// ------------------------------------------------------------------ git clone (Gits einfaches HTTP-Protokoll)
+
+/// Die Bytes eines Blobs, ungepackt: hier gespeichert oder von den verbundenen Arcades geholt; eine Datei aus mehreren
+/// Blobs (Datei-Manifest {"arcade": "file", "parts": [[id, Laenge], ...]}, arcade-v1 arcblob.rs) zusammengesetzt
+fn blob_bytes(id: &str, depth: u8) -> Result<Vec<u8>, String> {
+    let get = || crate::appnets::blob(id);
+    let (_, enc, bytes) = get().or_else(|| crate::arcblob::fetch(id).ok().and_then(|_| get())).ok_or_else(|| format!("blob {id} isn't here nor at the arcades linked to this one"))?;
+    if enc != 0 {
+        return Err(format!("blob {id} is compressed, which this arcade can't serve to git yet"));
+    }
+    if depth == 0 && bytes.first() == Some(&b'{') {
+        if let Ok(m) = serde_json::from_slice::<Value>(&bytes) {
+            if m["arcade"] == "file" {
+                let mut out = Vec::new();
+                for p in m["parts"].as_array().into_iter().flatten() {
+                    out.extend(blob_bytes(p[0].as_str().unwrap_or(""), 1)?);
+                    if out.len() > 256 << 20 {
+                        return Err("file too large".into());
+                    }
+                }
+                return Ok(out);
+            }
+        }
+    }
+    Ok(bytes)
+}
+
+/// GET /git/@owner/name/<info/refs | HEAD | objects/info/packs | objects/pack/pack-<sha>.(pack|idx)>:
+/// (Status, Typ, Bytes). Wie arcade-v1 arcgit.rs: jedes git klont damit, ohne etwas auf der Arcade ausser Dateien.
+pub fn git_http(path: &str) -> Option<(u16, &'static str, Vec<u8>)> {
+    let rest = path.strip_prefix("/git/@")?;
+    let mut it = rest.splitn(3, '/');
+    let (owner, name, file) = (it.next()?, it.next()?, it.next().unwrap_or(""));
+    let text = |code: u16, s: String| Some((code, "text/plain; charset=utf-8", s.into_bytes()));
+    let Ok(full) = repo_full(&format!("{owner}/{name}")) else { return text(404, "no such repository\n".into()) };
+    let Some((mid, _)) = repo_info(&full) else { return text(404, format!("no repository @{full} on the ARCADE chain\n")) };
+    let m: Value = match blob_bytes(&mid, 1).and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|e| e.to_string())) {
+        Ok(m) if m["git"] == "manifest" => m,
+        Ok(_) => return text(502, "the repository's manifest isn't a git manifest\n".into()),
+        Err(e) => return text(502, format!("{e}\n")),
+    };
+    match file {
+        "info/refs" => {
+            let mut out = String::new();
+            let refs = m["refs"].as_object().cloned().unwrap_or_default();
+            for (r, sha) in refs.iter().filter(|(r, _)| r.as_str() != "HEAD") {
+                out.push_str(&format!("{}\t{r}\n", sha.as_str().unwrap_or("")));
+            }
+            text(200, out)
+        }
+        "HEAD" => text(200, format!("ref: {}\n", m["head"].as_str().unwrap_or("refs/heads/main"))),
+        "objects/info/packs" => {
+            let mut out = String::new();
+            for p in m["packs"].as_array().into_iter().flatten() {
+                out.push_str(&format!("P pack-{}.pack\n", p["name"].as_str().unwrap_or("")));
+            }
+            out.push('\n');
+            text(200, out)
+        }
+        f => {
+            let Some(p) = f.strip_prefix("objects/pack/pack-") else { return text(404, "not found\n".into()) };
+            let (sha, kind) = if let Some(s) = p.strip_suffix(".pack") { (s, "pack") } else if let Some(s) = p.strip_suffix(".idx") { (s, "idx") } else { return text(404, "not found\n".into()) };
+            let Some(entry) = m["packs"].as_array().into_iter().flatten().find(|x| x["name"].as_str() == Some(sha)) else { return text(404, "not found\n".into()) };
+            match blob_bytes(entry[kind].as_str().unwrap_or(""), 0) {
+                Ok(b) => Some((200, "application/octet-stream", b)),
+                Err(e) => text(502, format!("{e}\n")),
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ fuer das Schreiben (arcwrite.rs)
+
+/// Hoehe des zuletzt verarbeiteten Blocks (None: noch keiner)
+pub fn height() -> Option<u32> {
+    led().lock().unwrap().height
+}
+
+/// Der @tag einer ARCADE-Adresse
+pub fn tag_of_address(a: &str) -> Option<String> {
+    tag_of(&mut led().lock().unwrap(), a)
+}
+
+/// Ein Repository: (Manifest als hex, Maintainer); None, wenn es keins gibt
+pub fn repo_info(full: &str) -> Option<(String, Vec<String>)> {
+    let l = led().lock().unwrap();
+    let row = l.jget(REPO, &Led::tkey(full))?;
+    let pre = repo_pre(full);
+    let maint = l.scan(REPO_MAINT, &pre).into_iter().map(|(key, _)| String::from_utf8_lossy(&key[pre.len()..]).into_owned()).collect();
+    Some((row["m"].as_str().unwrap_or("").to_string(), maint))
+}
+
+/// Die unverbrauchten Ausgaben mit genau diesem Skript, aus den selbst geprueften Bloecken: (txid wie angezeigt, vout, Wert)
+pub fn coins_of(script: &[u8]) -> Vec<(String, u32, u64)> {
+    let l = led().lock().unwrap();
+    l.scan(UTXO, &[]).into_iter().filter(|(key, v)| key.len() == 36 && v.len() >= 8 && &v[8..] == script).map(|(key, v)| {
+        let mut t = [0u8; 32];
+        t.copy_from_slice(&key[..32]);
+        (arcade_chain::Hash256(t).to_hex(), u32::from_be_bytes(key[32..36].try_into().unwrap()), be_u64(&v, 0))
+    }).collect()
+}
+
+/// Ist diese Ausgabe in einem Block und noch unverbraucht? (txid wie angezeigt)
+pub fn unspent(txid: &str, vout: u32) -> bool {
+    let Ok(h) = arcade_chain::Hash256::from_hex(txid) else { return false };
+    led().lock().unwrap().get(UTXO, &utxo_key(&h.0, vout)).is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

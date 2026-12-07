@@ -6,9 +6,9 @@
 //!   zuruecknehmen. Gaeste haben keine Wallet.
 //! * BETRACHTER-TICKET wie bei den Arcades (dogecoin-arcade app.py _viewer_of): die Seite laeuft in einer Sandbox
 //!   ohne Ursprung und schickt kein Cookie mit; das Fenster holt (mit Cookie) ein Ticket, gebunden an Konto und Seite,
-//!   und rahmt /content/<Seite>?v=<Ticket>. Die fetch-Aufrufe der Seite tragen diese Adresse als Referer
-//!   (Referrer-Policy: unsafe-url auf /content; connect-src erlaubt nur diese Arcade, das Ticket geht nirgends sonst
-//!   hin). Eine Seite darf v= auch selbst anhaengen. Ein Ticket gilt 12 Stunden und verlaengert sich beim Gebrauch;
+//!   und rahmt /content/<Seite>?v=<Ticket>. content.rs setzt das Ticket als Seiten-Pass in die Seite (shims/page.js),
+//!   ihre Aufrufe an /r/ tragen es als Kopfzeile X-Arcade-Page (wie arcade-v1, nie mehr ueber den Referer).
+//!   connect-src erlaubt nur diese Arcade, das Ticket geht nirgends sonst hin. Eine Seite darf v= auch selbst anhaengen. Ein Ticket gilt 12 Stunden und verlaengert sich beim Gebrauch;
 //!   gespeichert wird nur sha256(Ticket) (<state>/viewer-tickets.json), damit ein Neustart offene Seiten nicht trennt.
 //!
 //! Das Ticket allein oeffnet nichts: /r/wallet (r.rs) prueft bei JEDER Frage die Zustimmung und ob die App noch
@@ -105,50 +105,40 @@ pub fn mint(app: &App, account: &str, address: &str, card: &str, page: &str) -> 
     (tok, exp)
 }
 
-/// Ticket und Seite einer Anfrage: das Ticket aus ?v= oder aus dem Referer; die Seite aus dem Referer, wenn er
-/// eine /content/<txid>-Adresse ist (sonst leer)
-pub fn from_request(query: &str, referer: &str) -> (String, String) {
-    let v_of = |q: &str| q.split('&').find_map(|kv| kv.strip_prefix("v=")).unwrap_or("").to_string();
-    let mut ticket = v_of(query);
-    let mut page = String::new();
-    if !referer.is_empty() {
-        let rest = referer.split_once("://").map(|x| x.1).unwrap_or(referer);
-        let path_q = rest.find('/').map(|i| &rest[i..]).unwrap_or("");
-        let path_q = path_q.split('#').next().unwrap_or("");
-        let (path, q) = path_q.split_once('?').unwrap_or((path_q, ""));
-        if ticket.is_empty() {
-            ticket = v_of(q);
-        }
-        if let Some(p) = path.strip_prefix("/content/") {
-            // /content/<txid>, /content/<txid>/..., /content/<txid>i0
-            page = p.split('/').next().unwrap_or("").split('i').next().unwrap_or("").to_ascii_lowercase();
-        }
-    }
-    (ticket, page)
+/// Kann das ein Ticket sein (wie mint sie macht: base64url)? Nur solche kommen in eine Seite (with_pass).
+fn ticket_like(tok: &str) -> bool {
+    !tok.is_empty() && tok.len() <= 64 && tok.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
 }
 
-/// Die reine Pruefung: gibt es das Ticket, ist es nicht abgelaufen, und passt die Seite im Referer (wenn einer eine
-/// nennt) zur Seite des Tickets? Ein Ticket gilt fuer eine Seite, nicht fuer jede.
-pub fn check(tickets: &HashMap<String, Ticket>, ticket: &str, referer_page: &str, t: u64) -> Option<Ticket> {
-    if ticket.is_empty() || ticket.len() > 64 {
+/// Das Ticket einer Anfrage: aus der Kopfzeile X-Arcade-Page (der Seiten-Pass, shims/page.js) - die zaehlt nur mit
+/// einer Origin-Kopfzeile, wie sie die Aufrufe einer App-Seite tragen ("null" aus der Sandbox) -, sonst aus ?v=,
+/// das eine Seite selbst anhaengen darf. Wie arcade-v1 (http.rs page_of) NIE aus dem Referer: den kuerzen Browser
+/// (Firefox, Brave) bei Aufrufen aus der Sandbox, und jede Website kann ihn erfinden. Die Seite nennt das Ticket selbst.
+pub fn from_request(query: &str, pass: &str, origin: Option<&str>) -> String {
+    if !pass.is_empty() && origin.is_some() {
+        return pass.trim().to_string();
+    }
+    query.split('&').find_map(|kv| kv.strip_prefix("v=")).unwrap_or("").to_string()
+}
+
+/// Die reine Pruefung: gibt es das Ticket, und ist es nicht abgelaufen? (Fuer eine Seite gilt es durch t.page.)
+pub fn check(tickets: &HashMap<String, Ticket>, ticket: &str, t: u64) -> Option<Ticket> {
+    if !ticket_like(ticket) {
         return None;
     }
     let held = tickets.get(&hashed(ticket))?;
     if held.exp <= t {
         return None;
     }
-    if !referer_page.is_empty() && referer_page != held.page {
-        return None;
-    }
     Some(held.clone())
 }
 
 /// Wer schaut diese Seite an? Verlaengert das Ticket, wenn es zur Haelfte verbraucht ist.
-pub fn viewer_of(app: &App, query: &str, referer: &str) -> Option<Ticket> {
-    let (tok, page) = from_request(query, referer);
+pub fn viewer_of(app: &App, query: &str, pass: &str, origin: Option<&str>) -> Option<Ticket> {
+    let tok = from_request(query, pass, origin);
     with_store(app, |s| {
         let t = now();
-        let held = check(&s.tickets, &tok, &page, t)?;
+        let held = check(&s.tickets, &tok, t)?;
         if held.exp - t < TICKET_SECS / 2 {
             if let Some(x) = s.tickets.get_mut(&hashed(&tok)) {
                 x.exp = t + TICKET_SECS;
@@ -157,6 +147,33 @@ pub fn viewer_of(app: &App, query: &str, referer: &str) -> Option<Ticket> {
         }
         Some(held)
     })
+}
+
+/// Gilt dieses Ticket fuer diese Seite (txid)? Nur dann bekommt die Seite es als Pass (content.rs).
+pub fn ticket_for_page(app: &App, ticket: &str, page: &str) -> bool {
+    with_store(app, |s| check(&s.tickets, ticket, now()).is_some_and(|t| t.page == page))
+}
+
+/// Eine HTML-Seite mit ihrem Pass: das Skript shims/page.js gleich nach dem <!doctype ...> (sonst ganz vorn), damit
+/// es vor jedem Skript der Seite laeuft (wie arcade-v1 http.rs with_pass)
+pub fn with_pass(html: &[u8], pass: &str) -> Vec<u8> {
+    if !ticket_like(pass) {
+        return html.to_vec();
+    }
+    let script = format!("<script>{}</script>", include_str!("../web/shims/page.js").replace("__PASS__", pass));
+    let head = &html[..html.len().min(512)];
+    let lower: Vec<u8> = head.to_ascii_lowercase();
+    let skip = lower.iter().position(|c| !c.is_ascii_whitespace() && *c != 0xef && *c != 0xbb && *c != 0xbf).unwrap_or(0);
+    let at = if lower[skip..].starts_with(b"<!doctype") {
+        lower[skip..].iter().position(|&c| c == b'>').map(|i| skip + i + 1).unwrap_or(0)
+    } else {
+        0
+    };
+    let mut out = Vec::with_capacity(html.len() + script.len());
+    out.extend_from_slice(&html[..at]);
+    out.extend_from_slice(script.as_bytes());
+    out.extend_from_slice(&html[at..]);
+    out
 }
 
 // ------------------------------------------------------------------ Zustimmungen
@@ -221,7 +238,6 @@ mod tests {
     use super::*;
 
     const PAGE: &str = "aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11";
-    const OTHER: &str = "bb22bb22bb22bb22bb22bb22bb22bb22bb22bb22bb22bb22bb22bb22bb22bb22";
 
     fn store(tok: &str, exp: u64) -> HashMap<String, Ticket> {
         let mut m = HashMap::new();
@@ -230,40 +246,39 @@ mod tests {
     }
 
     #[test]
-    fn ticket_from_query_or_referer() {
-        assert_eq!(from_request("v=abc&x=1", ""), ("abc".into(), "".into()));
-        let r = format!("https://arcade.liteworlds.quest/content/{PAGE}?v=xyz");
-        assert_eq!(from_request("", &r), ("xyz".into(), PAGE.into()));
-        // ?v= der Anfrage gewinnt, die Seite kommt trotzdem aus dem Referer
-        assert_eq!(from_request("v=own", &r), ("own".into(), PAGE.into()));
-        // /content/<txid>i0 und Unterpfade
-        let r = format!("https://h/content/{PAGE}i0/x.js?a=1&v=q#frag");
-        assert_eq!(from_request("", &r), ("q".into(), PAGE.into()));
-        // anderer Pfad: keine Seite
-        assert_eq!(from_request("", "https://h/app/?id=1&v=t"), ("t".into(), "".into()));
-        assert_eq!(from_request("", "https://h"), ("".into(), "".into()));
+    fn ticket_from_pass_header_or_query() {
+        assert_eq!(from_request("v=abc&x=1", "", None), "abc");
+        // der Pass zaehlt nur mit Origin (Aufruf einer App-Seite, aus der Sandbox "null")
+        assert_eq!(from_request("", "pp", Some("null")), "pp");
+        assert_eq!(from_request("v=q", "pp", Some("null")), "pp");
+        assert_eq!(from_request("", "pp", None), "");
+        assert_eq!(from_request("v=q", "pp", None), "q");
+        assert_eq!(from_request("", "", Some("null")), "");
     }
 
     #[test]
     fn ticket_check() {
         let m = store("good", 1000);
-        assert_eq!(check(&m, "good", PAGE, 999).map(|t| t.address), Some("nAddr".into()));
-        assert!(check(&m, "good", "", 999).is_some()); // ohne Seite im Referer (Seite haengt v= selbst an)
-        assert!(check(&m, "good", OTHER, 999).is_none()); // Ticket einer anderen Seite
-        assert!(check(&m, "good", PAGE, 1000).is_none()); // abgelaufen
-        assert!(check(&m, "bad", PAGE, 1).is_none()); // unbekannt
-        assert!(check(&m, "", PAGE, 1).is_none());
-        assert!(check(&m, &"g".repeat(65), PAGE, 1).is_none());
+        assert_eq!(check(&m, "good", 999).map(|t| t.address), Some("nAddr".into()));
+        assert!(check(&m, "good", 1000).is_none()); // abgelaufen
+        assert!(check(&m, "bad", 1).is_none()); // unbekannt
+        assert!(check(&m, "", 1).is_none());
+        assert!(check(&m, &"g".repeat(65), 1).is_none());
+        assert!(check(&m, "go'od", 1).is_none());
     }
 
     #[test]
-    fn referer_page_must_match() {
-        let m = store("t1", u64::MAX);
-        let (tok, page) = from_request("", &format!("https://h/content/{OTHER}?v=t1"));
-        assert!(check(&m, &tok, &page, 1).is_none());
-        let (tok, page) = from_request("v=t1", &format!("https://h/content/{OTHER}"));
-        assert!(check(&m, &tok, &page, 1).is_none());
-        let (tok, page) = from_request("", &format!("https://h/content/{PAGE}?v=t1"));
-        assert!(check(&m, &tok, &page, 1).is_some());
+    fn the_pass_goes_first_after_the_doctype() {
+        let s = String::from_utf8(with_pass(b"<!DOCTYPE html>\n<html><script>x()</script>", "Ab-_9")).unwrap();
+        assert!(s.starts_with("<!DOCTYPE html><script>"));
+        assert!(s.contains("var pass = 'Ab-_9'"));
+        assert!(s.find("X-Arcade-Page").unwrap() < s.find("x()").unwrap());
+        let s = String::from_utf8(with_pass(b"<html>hi", "t")).unwrap();
+        assert!(s.starts_with("<script>") && s.ends_with("<html>hi"));
+        let s = String::from_utf8(with_pass(b"\xef\xbb\xbf  <!doctype html><p>", "t")).unwrap();
+        assert!(s.starts_with("\u{feff}  <!doctype html><script>"));
+        // nichts, was kein Ticket sein kann, kommt in die Seite
+        assert_eq!(with_pass(b"<p>", "a'b"), b"<p>".to_vec());
+        assert_eq!(with_pass(b"<p>", ""), b"<p>".to_vec());
     }
 }

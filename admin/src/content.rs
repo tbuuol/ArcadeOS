@@ -76,6 +76,10 @@ fn safe_type(ct: &str) -> String {
     if ct.is_empty() { "application/octet-stream".into() } else { ct }
 }
 
+fn header_of(req: &tiny_http::Request, name: &'static str) -> Option<String> {
+    req.headers().iter().find(|x| x.field.equiv(name)).map(|x| x.value.as_str().to_string())
+}
+
 pub fn serve(app: Arc<App>, listen: String) {
     if !listen.starts_with("127.0.0.1:") {
         return log("content: nur auf 127.0.0.1");
@@ -108,22 +112,27 @@ pub fn serve(app: Arc<App>, listen: String) {
                     .with_header(h("Cache-Control: public, max-age=3600")));
                 continue;
             }
-            // Bitten der Apps (POST /r/send, sendreq.rs): jede Seite darf fragen (CORS *), die Sandbox schickt vorher OPTIONS
-            if path == "/r/send" && req.method().as_str() == "OPTIONS" {
+            // Aufrufe der Apps an /r/: jede Seite darf fragen (CORS *). Die Sandbox schickt vorher OPTIONS - fuer jede
+            // Bitte (POST) und fuer jedes GET mit dem Seiten-Pass (Kopfzeile X-Arcade-Page, shims/page.js)
+            if path.starts_with("/r/") && req.method().as_str() == "OPTIONS" {
                 let _ = req.respond(tiny_http::Response::empty(204)
                     .with_header(h("Access-Control-Allow-Origin: *"))
                     .with_header(h("Access-Control-Allow-Methods: POST, GET, OPTIONS"))
-                    .with_header(h("Access-Control-Allow-Headers: Content-Type"))
+                    .with_header(h("Access-Control-Allow-Headers: Content-Type, X-Arcade-Page"))
                     .with_header(h("Access-Control-Max-Age: 600")));
                 continue;
             }
+            // der Seiten-Pass (viewer.rs from_request): zaehlt nur zusammen mit einer Origin-Kopfzeile
+            let pass = header_of(&req, "X-Arcade-Page").unwrap_or_default();
+            let origin = header_of(&req, "Origin");
             if req.method().as_str() == "POST" && path.starts_with("/r/") {
                 let query = url.split_once('?').map(|x| x.1).unwrap_or("").to_string();
-                let referer = req.headers().iter().find(|x| x.field.equiv("Referer")).map(|x| x.value.as_str().to_string()).unwrap_or_default();
                 let mut body = String::new();
-                let _ = std::io::Read::read_to_string(&mut std::io::Read::take(req.as_reader(), 16 * 1024), &mut body);
+                // ein Push aus Arcade Git bringt Packs mit (base64, bis 3,8 MB: arcwrite.rs MAX_PUSH); alles andere ist klein
+                let most = if path == "/r/repo/push" { (crate::arcwrite::MAX_PUSH as u64 * 4 / 3) + 64 * 1024 } else { 16 * 1024 };
+                let _ = std::io::Read::read_to_string(&mut std::io::Read::take(req.as_reader(), most), &mut body);
                 let body: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
-                let (code, v) = crate::r::post(&app, path, &query, &referer, &body).unwrap_or((404, serde_json::json!({"error": "not answered by this arcade yet"})));
+                let (code, v) = crate::r::post(&app, path, &query, &pass, origin.as_deref(), &body).unwrap_or((404, serde_json::json!({"error": "not answered by this arcade yet"})));
                 let _ = req.respond(tiny_http::Response::from_string(v.to_string()).with_status_code(code)
                     .with_header(h("Content-Type: application/json; charset=utf-8"))
                     .with_header(h("Access-Control-Allow-Origin: *"))
@@ -160,11 +169,24 @@ pub fn serve(app: Arc<App>, listen: String) {
                 });
                 continue;
             }
+            // git clone https://<arcade>/git/@owner/name (arcgit.rs git_http): in einem eigenen Faden, Blobs koennen
+            // erst von den verbundenen Arcades kommen
+            if path.starts_with("/git/@") && matches!(req.method().as_str(), "GET" | "HEAD") {
+                let path = path.to_string();
+                std::thread::spawn(move || {
+                    let h = |s: &str| s.parse::<tiny_http::Header>().unwrap();
+                    let (code, ct, bytes) = crate::arcgit::git_http(&path).unwrap_or((404, "text/plain; charset=utf-8", b"not found\n".to_vec()));
+                    let _ = req.respond(tiny_http::Response::from_data(bytes).with_status_code(code)
+                        .with_header(h(&format!("Content-Type: {ct}")))
+                        .with_header(h("Access-Control-Allow-Origin: *"))
+                        .with_header(h("Cache-Control: no-store")));
+                });
+                continue;
+            }
             // Lese-Schnittstellen fuer Apps (r.rs)
             if req.method().as_str() == "GET" {
                 let query = url.split_once('?').map(|x| x.1).unwrap_or("");
-                let referer = req.headers().iter().find(|x| x.field.equiv("Referer")).map(|x| x.value.as_str().to_string()).unwrap_or_default();
-                if let Some((code, v)) = crate::r::handle(&app, path, query, &referer) {
+                if let Some((code, v)) = crate::r::handle(&app, path, query, &pass, origin.as_deref()) {
                     let _ = req.respond(tiny_http::Response::from_string(v.to_string()).with_status_code(code)
                         .with_header(h("Content-Type: application/json; charset=utf-8"))
                         .with_header(h("Access-Control-Allow-Origin: *"))
@@ -174,20 +196,28 @@ pub fn serve(app: Arc<App>, listen: String) {
             }
             let resp = match (req.method().as_str(), path.strip_prefix("/content/")) {
                 ("GET", Some(t)) | ("HEAD", Some(t)) => match get(&app, t) {
-                    Ok((ct, b)) => tiny_http::Response::from_data(b)
+                    Ok((ct, b)) => {
+                    // mit Betrachter-Ticket (?v=, viewer.rs) gerahmt: eine HTML-Seite bekommt es als Seiten-Pass, aber
+                    // nur wenn das Ticket fuer genau diese Seite gilt
+                    let ticket = crate::viewer::from_request(url.split_once('?').map(|x| x.1).unwrap_or(""), "", None);
+                    let b = if !ticket.is_empty() && safe_type(&ct).to_ascii_lowercase().starts_with("text/html") && crate::viewer::ticket_for_page(&app, &ticket, t) {
+                        crate::viewer::with_pass(&b, &ticket)
+                    } else {
+                        b
+                    };
+                    tiny_http::Response::from_data(b)
                         .with_header(h(&format!("Content-Type: {}", safe_type(&ct))))
                         .with_header(h(&format!("Content-Security-Policy: {CSP}")))
                         .with_header(h("X-Content-Type-Options: nosniff"))
-                        // das Ticket (?v=, viewer.rs) muss als Referer mit den fetch-Aufrufen der Seite zurueckkommen; die
-                        // Sandbox macht jeden Aufruf ursprungsfremd, sonst bliebe nur der blanke Ursprung. Hinaus geht
-                        // dabei nichts: connect-src und alle anderen Quellen sind nur diese Arcade.
-                        .with_header(h("Referrer-Policy: unsafe-url"))
+                        // das Ticket steht in der Adresse der Seite: es geht als Pass-Kopfzeile mit, nie als Referer
+                        .with_header(h("Referrer-Policy: no-referrer"))
                         .with_header(h("Access-Control-Allow-Origin: *"))
-                        .with_header(h(if crate::viewer::from_request(url.split_once('?').map(|x| x.1).unwrap_or(""), "").0.is_empty() {
+                        .with_header(h(if ticket.is_empty() {
                             "Cache-Control: public, max-age=31536000, immutable"
                         } else {
                             "Cache-Control: private, no-store" // das Ticket eines Betrachters gehoert in keinen Cache
-                        })),
+                        }))
+                    }
                     Err((code, e)) => tiny_http::Response::from_data(e.into_bytes()).with_status_code(code)
                         .with_header(h("Content-Type: text/plain; charset=utf-8")).with_header(h("Cache-Control: no-store")),
                 },

@@ -784,6 +784,27 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                     Err((c, e)) => bad(c, e),
                 };
             }
+            // Arcade Git schreiben (arcwrite.rs): das Fenster sieht die Bitten, laesst Schritt fuer Schritt bauen, schickt
+            // jeden im Browser signierten Schritt zurueck, oder sagt nein
+            if path == "/api/repoasks" && r.method == "GET" {
+                let card = r.query.split('&').find_map(|kv| kv.strip_prefix("card=")).unwrap_or("").to_ascii_lowercase();
+                return ok(crate::arcwrite::waiting(app, &pk, &card));
+            }
+            if let Some(rest) = path.strip_prefix("/api/repoasks/") {
+                if r.method != "POST" {
+                    return bad(405, "POST");
+                }
+                let res = match rest.split_once('/') {
+                    Some((id, "build")) => crate::arcwrite::build(app, &pk, id),
+                    Some((id, "next")) => crate::arcwrite::next(app, &pk, id, r.body),
+                    Some((id, "deny")) => crate::arcwrite::deny(app, &pk, id),
+                    _ => Err((404, "unknown".to_string())),
+                };
+                return match res {
+                    Ok(v) => ok(v),
+                    Err((c, e)) => bad(c, e),
+                };
+            }
             // Tausch zwischen Spielern (trade.rs): bauen, pruefen, die beiden im Browser signierten Haelften senden
             if let Some(op) = path.strip_prefix("/api/trades/") {
                 if r.method != "POST" {

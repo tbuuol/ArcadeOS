@@ -271,7 +271,7 @@ pub fn on_rtt(peer: &str, rtt_ms: Option<f64>) {
 }
 
 /// Die Teiler einer Chain in der Reihenfolge, in der sie gefragt werden
-fn sharers(net: &str) -> Vec<String> {
+pub(crate) fn sharers(net: &str) -> Vec<String> {
     let g = st().lock().unwrap();
     // ARCADE: nur Teiler mit unserem Block 0 (eine lokale Test-Chain nennt im Angebot einen anderen, "g")
     let zero = (net == crate::arc::NET).then(crate::arc::block0_hex);
