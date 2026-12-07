@@ -72,6 +72,8 @@ enum Msg {
 }
 
 pub struct Chain {
+    /// itself, for the answers of our outbound connections (`serving`)
+    me: std::sync::Weak<Chain>,
     pub name: String,
     pub params: &'static ChainParams,
     pub store: Arc<ChainStore>,
@@ -221,7 +223,8 @@ impl Chain {
         if kept > 0 {
             log(name, &format!("{kept} good peers from the last run"));
         }
-        Ok(Arc::new(Chain {
+        Ok(Arc::new_cyclic(|me| Chain {
+            me: me.clone(),
             name: name.to_string(),
             params,
             store,
@@ -362,7 +365,7 @@ impl Chain {
             }
             // only a peer with room (per_peer), and not one that is resting
             let Some(mut lease) = self.book.take_addr(a) else { continue };
-            let Ok(mut p) = Peer::connect_with(self.params, a, Duration::from_secs(5), false) else {
+            let Ok(mut p) = self.connect_peer(a, Duration::from_secs(5), false) else {
                 lease.failed();
                 continue;
             };
@@ -676,6 +679,18 @@ impl Chain {
 
     // ---- peers ----
 
+    /// An outbound connection as a node that serves its chain (2026-12-07): it announces what the listener announces
+    /// (NODE_NETWORK and the chain's witness/MWEB bits) and our height, and answers the peer's getheaders, getblocks,
+    /// getdata and getaddr as an incoming peer's (listen::answer). Before, it said services 0 and answered nothing.
+    pub fn connect_peer(&self, addr: &str, timeout: Duration, relay: bool) -> Result<Peer, arcade_chain::p2p::P2pError> {
+        let me = self.me.clone();
+        let answer: arcade_chain::p2p::Answer = Arc::new(move |cmd: &str, p: &[u8]| match me.upgrade() {
+            Some(c) => crate::listen::answer(&c, cmd, p, c.stored()),
+            None => Err("chain stopped".into()),
+        });
+        Peer::connect_serving(self.params, addr, timeout, relay, crate::listen::services(self.params), self.stored() as i32, answer)
+    }
+
     /// A connection to a peer with room (at most per_peer each, resting peers skipped), from position `start` on, with
     /// its lease. None: no peer free now (the caller waits) or stopping.
     fn connect(&self, start: usize) -> Option<(Peer, Lease)> {
@@ -685,7 +700,7 @@ impl Chain {
             }
             let mut lease = self.book.take(start + i)?;
             // 5 s: many addresses from addr are dead, and a thread waiting 20 s on each stalls the sync (Lauf 4)
-            match Peer::connect_with(self.params, lease.addr(), Duration::from_secs(5), false) {
+            match self.connect_peer(lease.addr(), Duration::from_secs(5), false) {
                 Ok(p) if self.is_us(&p) => {}
                 Ok(p) => {
                     lease.connected();

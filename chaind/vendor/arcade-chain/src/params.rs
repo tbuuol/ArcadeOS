@@ -1763,6 +1763,10 @@ impl ChainParams {
             // Junkcoin Core 4 (net_processing.cpp) drops a peer whose user agent holds neither "JKC:3.1.1" nor
             // "JunkcoinCore:4." (it shares Litecoin's magic and keeps Litecoin nodes out); a BIP14 comment says it.
             "jkc" => "/arcade:1.0.0(JunkcoinCore:4.0.3 compatible)/",
+            // die Core-Version, nach der die Kette gebaut ist (BIP14-Kommentar, Nutzer 2026-12-07)
+            "kot" => "/arcade:1.0.0(Kotia:1.1.0 compatible)/",
+            "ltc" | "ltctest" => "/arcade:1.0.0(LitecoinCore:0.21.5 compatible)/",
+            "btc" | "btctest" => "/arcade:1.0.0(Satoshi:28.0.0 compatible)/",
             _ => "/arcade:1.0.0/",
         }
     }

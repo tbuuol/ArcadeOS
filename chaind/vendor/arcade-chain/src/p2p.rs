@@ -137,9 +137,23 @@ pub fn node_nonce() -> u64 {
 }
 
 pub fn version_payload(params: &ChainParams, peer: Option<SocketAddr>, start_height: i32, relay: bool) -> Vec<u8> {
+    version_payload_with(params, peer, start_height, relay, 0)
+}
+
+fn resolve(addr: &str) -> Result<SocketAddr> {
+    addr.to_socket_addrs()?.next().ok_or_else(|| P2pError::Protocol(format!("cannot resolve {addr}")))
+}
+
+fn version_payload_with_addr(params: &ChainParams, addr: &str, height: i32, relay: bool, services: u64) -> Result<Vec<u8>> {
+    Ok(version_payload_with(params, Some(resolve(addr)?), height, relay, services))
+}
+
+/// The version message with the services this side offers: a connection that announces NODE_NETWORK must answer
+/// getheaders/getdata (see `Peer::connect_serving`); a plain client (probes, tools) says 0.
+pub fn version_payload_with(params: &ChainParams, peer: Option<SocketAddr>, start_height: i32, relay: bool, services: u64) -> Vec<u8> {
     let mut p = Vec::new();
     p.extend_from_slice(&params.protocol_version.to_le_bytes());
-    p.extend_from_slice(&0u64.to_le_bytes()); // our services: none (we don't serve blocks yet)
+    p.extend_from_slice(&services.to_le_bytes());
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
     p.extend_from_slice(&now.to_le_bytes());
     net_addr(&mut p, peer);
@@ -228,6 +242,13 @@ pub fn getdata_payload(kind: u32, hashes: &[Hash256]) -> Vec<u8> {
     p
 }
 
+/// How a serving connection answers the peer's own requests (getheaders, getblocks, getdata, getaddr): the messages to
+/// send back, (command, payload); an Err ends the connection.
+pub type Answer = std::sync::Arc<dyn Fn(&str, &[u8]) -> std::result::Result<Vec<(&'static str, Vec<u8>)>, String> + Send + Sync>;
+
+/// The requests a serving connection answers on the way (`Peer::recv`)
+pub const SERVED_REQUESTS: [&str; 4] = ["getheaders", "getblocks", "getdata", "getaddr"];
+
 /// A connected, handshaken peer.
 pub struct Peer {
     stream: TcpStream,
@@ -238,25 +259,37 @@ pub struct Peer {
     pub format: Format,
     /// addresses the peer told on the way (addr messages read while waiting for something else): collected, not lost
     addrs_seen: Vec<(SocketAddr, u32)>,
+    /// set for a connection that announced services: answers the peer's requests in `recv`
+    answer: Option<Answer>,
 }
 
 impl Peer {
+    /// Connect as a node that serves its chain: announce `services` and our height, and answer the peer's requests
+    /// (getheaders, getblocks, getdata, getaddr) with `answer` while the connection lives. Core gives an inbound peer that
+    /// says NODE_NETWORK more trust than a bare client, and asks it for headers right after the handshake.
+    pub fn connect_serving(params: &ChainParams, addr: &str, timeout: Duration, relay: bool, services: u64, height: i32, answer: Answer) -> Result<Peer> {
+        let mut p = Self::open(params, addr, timeout, &version_payload_with_addr(params, addr, height, relay, services)?)?;
+        p.answer = Some(answer);
+        Ok(p)
+    }
+
     pub fn connect(params: &ChainParams, addr: &str, timeout: Duration) -> Result<Peer> {
         Self::connect_with(params, addr, timeout, false)
     }
 
     /// Connect; with `relay` the peer announces unconfirmed transactions (mempool).
     pub fn connect_with(params: &ChainParams, addr: &str, timeout: Duration, relay: bool) -> Result<Peer> {
-        let sa = addr
-            .to_socket_addrs()?
-            .next()
-            .ok_or_else(|| P2pError::Protocol(format!("cannot resolve {addr}")))?;
+        Self::open(params, addr, timeout, &version_payload_with_addr(params, addr, 0, relay, 0)?)
+    }
+
+    fn open(params: &ChainParams, addr: &str, timeout: Duration, version: &[u8]) -> Result<Peer> {
+        let sa = resolve(addr)?;
         let mut stream = TcpStream::connect_timeout(&sa, timeout)?;
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
         stream.set_nodelay(true)?;
         let magic = params.magic;
-        stream.write_all(&encode_message(magic, "version", &version_payload(params, Some(sa), 0, relay)))?;
+        stream.write_all(&encode_message(magic, "version", version))?;
 
         let mut version = None;
         let mut got_verack = false;
@@ -273,7 +306,7 @@ impl Peer {
         }
         let version = version.unwrap();
         let protocol_version = version.version.min(params.protocol_version);
-        Ok(Peer { stream, magic, addr: sa, version, protocol_version, format: params.format, addrs_seen: Vec::new() })
+        Ok(Peer { stream, magic, addr: sa, version, protocol_version, format: params.format, addrs_seen: Vec::new(), answer: None })
     }
 
     pub fn send(&mut self, command: &str, payload: &[u8]) -> Result<()> {
@@ -298,6 +331,14 @@ impl Peer {
             if m.command == "ping" {
                 self.send("pong", &m.payload)?;
                 continue;
+            }
+            if let Some(answer) = self.answer.clone() {
+                if SERVED_REQUESTS.contains(&m.command.as_str()) {
+                    for (cmd, payload) in answer(&m.command, &m.payload).map_err(P2pError::Protocol)? {
+                        self.send(cmd, &payload)?;
+                    }
+                    continue;
+                }
             }
             return Ok(m);
         }
@@ -472,5 +513,47 @@ mod tests {
         assert_eq!(v.version, 70016);
         assert_eq!(v.user_agent, "/arcade:1.0.0/");
         assert_eq!(v.start_height, 7);
+    }
+
+    #[test]
+    fn a_serving_connection_announces_its_services_and_answers_the_peers_requests() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let magic = PEPECOIN_TEST.magic;
+        // the "Core node": reads our version, handshakes, asks getheaders, then tells an inv
+        let node = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let v = read_message(&mut s, magic).unwrap();
+            let ours = parse_version(&v.payload).unwrap();
+            s.write_all(&encode_message(magic, "version", &version_payload(&PEPECOIN_TEST, None, 9, false))).unwrap();
+            s.write_all(&encode_message(magic, "verack", &[])).unwrap();
+            assert_eq!(read_message(&mut s, magic).unwrap().command, "verack");
+            s.write_all(&encode_message(magic, "getheaders", &[1, 2, 3])).unwrap();
+            let answer = read_message(&mut s, magic).unwrap();
+            s.write_all(&encode_message(magic, "inv", &[0])).unwrap();
+            (ours, answer)
+        });
+        let answer: Answer = std::sync::Arc::new(|cmd: &str, p: &[u8]| {
+            assert_eq!((cmd, p), ("getheaders", &[1u8, 2, 3][..]));
+            Ok(vec![("headers", vec![0])])
+        });
+        let mut peer = Peer::connect_serving(&PEPECOIN_TEST, &addr, Duration::from_secs(5), false, 0x1000009, 77, answer).unwrap();
+        // the getheaders was answered on the way; recv hands on the next message
+        assert_eq!(peer.recv().unwrap().command, "inv");
+        let (ours, answer) = node.join().unwrap();
+        assert_eq!((ours.services, ours.start_height), (0x1000009, 77));
+        assert_eq!((answer.command.as_str(), answer.payload.as_slice()), ("headers", &[0u8][..]));
+        // a plain client still says 0
+        assert_eq!(parse_version(&version_payload(&PEPECOIN_TEST, None, 0, false)).unwrap().services, 0);
+    }
+
+    #[test]
+    fn kotia_litecoin_and_bitcoin_name_their_core_version() {
+        use crate::params::{BITCOIN_MAIN, BITCOIN_TEST4, KOTIA_MAIN, LITECOIN_MAIN, LITECOIN_TEST};
+        assert_eq!(KOTIA_MAIN.user_agent(), "/arcade:1.0.0(Kotia:1.1.0 compatible)/");
+        assert_eq!(LITECOIN_MAIN.user_agent(), "/arcade:1.0.0(LitecoinCore:0.21.5 compatible)/");
+        assert_eq!(LITECOIN_TEST.user_agent(), "/arcade:1.0.0(LitecoinCore:0.21.5 compatible)/");
+        assert_eq!(BITCOIN_MAIN.user_agent(), "/arcade:1.0.0(Satoshi:28.0.0 compatible)/");
+        assert_eq!(BITCOIN_TEST4.user_agent(), "/arcade:1.0.0(Satoshi:28.0.0 compatible)/");
     }
 }

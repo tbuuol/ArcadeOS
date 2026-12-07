@@ -7,8 +7,13 @@
 //!
 //! - at most `per_peer` connections to one peer at a time (all threads of the chain together: headers, downloads,
 //!   relay); a thread that finds no free peer waits;
-//! - a peer that could not be reached, or sent something wrong, rests for `pause`; one that only DROPPED a working
-//!   connection does not (Core does that to every newcomer when its slots are full): a new connection may go there at once;
+//! - a peer that could not be reached, or sent something wrong, rests for `pause`;
+//! - an address is tried again only RETRY_AFTER (10 min) after the last attempt, as Core does (net.cpp
+//!   ThreadOpenConnections: "only consider very recently tried nodes after 30 failed attempts"); only when no other
+//!   address is free, the one tried longest ago goes (Core's fallback after 30 draws). Without it a node whose slots are
+//!   full evicted us, we came back at once as its youngest connection and were evicted again by the next newcomer
+//!   (Litecoin testnet 2026-12-07: 160 connects, 149 drops in 5 min, every node full; Core evicts the youngest
+//!   unprotected inbound, node/eviction.cpp);
 //! - more peers than the DNS seeds give: what peers tell in `addr` (public IPv4, the chain's port), up to `max`, collected on
 //!   every connection on the way (Core answers getaddr on its own schedule, on average after 30 s).
 //!
@@ -42,7 +47,11 @@ struct Inner {
     /// block requests in a row a peer answered with nothing at all (it closed the connection or let the request run
     /// out): it rests longer each time (pause, 2x, 4x .. EMPTY_MAX); one block that comes clears it
     empty: HashMap<String, u32>,
+    /// when a connection to an address was last attempted (Core: CAddrInfo::m_last_try)
+    last_try: HashMap<String, Instant>,
 }
+/// an address is taken again this long after its last attempt (Core: 10 min), unless no other is free
+pub const RETRY_AFTER: Duration = Duration::from_secs(600);
 /// the longest rest of a peer that keeps answering block requests with nothing
 pub const EMPTY_MAX: Duration = Duration::from_secs(600);
 /// how often fixed peers that left the book are taken in again
@@ -92,8 +101,8 @@ impl Lease {
         self.book.inner.lock().unwrap().connects += 1;
     }
     /// The connection failed: if it never came up, the peer (unreachable) rests when the lease is given back; if it was up,
-    /// the peer dropped us (Core evicts the youngest connection when its slots are full, nothing personal): no rest, a new
-    /// connection may go there at once.
+    /// the peer dropped us (Core evicts the youngest connection when its slots are full, nothing personal): no rest, but
+    /// like every address it is taken again only RETRY_AFTER its last attempt while another is free.
     pub fn failed(&mut self) {
         self.failed = true;
     }
@@ -185,6 +194,7 @@ impl PeerBook {
 
     fn lease(self: &Arc<Self>, g: &mut Inner, a: String) -> Lease {
         *g.conns.entry(a.clone()).or_insert(0) += 1;
+        g.last_try.insert(a.clone(), Instant::now());
         Lease { book: self.clone(), addr: a, failed: false, up: std::cell::Cell::new(false), bad: false, empty: false, delivered: false }
     }
 
@@ -202,8 +212,10 @@ impl PeerBook {
         }
     }
 
-    /// A peer with room, looking from position `start` on (threads start at different places): one that has worked
-    /// before first, then one never tried, then the others; None: none free now.
+    /// A peer with room, looking from position `start` on (threads start at different places). Only addresses not
+    /// attempted for RETRY_AFTER (Core's rule; a peer with a live connection counts as not re-attempted): one that has worked before first, then one never tried, then the others.
+    /// If every free address was attempted more recently, the one attempted longest ago (Core's fallback). None: none
+    /// free now.
     pub fn take(self: &Arc<Self>, start: usize) -> Option<Lease> {
         let mut g = self.inner.lock().unwrap();
         let now = Instant::now();
@@ -211,8 +223,22 @@ impl PeerBook {
         let n = g.addrs.len();
         let order: Vec<String> = (0..n).map(|i| g.addrs[(start + i) % n].clone()).filter(|a| self.free(&g, a, now)).collect();
         let tier = |a: &String| if g.good.contains(a) { 0 } else if !g.misses.contains_key(a) { 1 } else { 2 };
-        let a = order.iter().min_by_key(|a| tier(a)).cloned()?;
+        // a peer with a live connection now is no re-attempt (Core never opens a second one; chaind's per_peer may)
+        let recent = |a: &String| {
+            g.conns.get(a).copied().unwrap_or(0) == 0 && g.last_try.get(a).is_some_and(|t| now.duration_since(*t) < RETRY_AFTER)
+        };
+        let a = match order.iter().filter(|a| !recent(a)).min_by_key(|a| tier(a)) {
+            Some(a) => a.clone(),
+            None => order.iter().min_by_key(|a| (g.last_try.get(*a).copied(), tier(a))).cloned()?,
+        };
         Some(self.lease(&mut g, a))
+    }
+
+    /// Tests: the last attempt at `a` was `ago` earlier
+    #[cfg(test)]
+    fn tried_ago(&self, a: &str, ago: Duration) {
+        let mut g = self.inner.lock().unwrap();
+        g.last_try.insert(a.to_string(), Instant::now() - ago);
     }
 
     /// This peer, if it has room.
@@ -350,9 +376,39 @@ mod tests {
         l.connected();
         l.failed(); // Core evicted us: nothing personal
         drop(l);
-        assert!(b.take(0).is_some()); // a new connection may go there at once
+        assert!(b.take(0).is_some()); // the only address: Core's fallback takes it again
         let s = b.stats();
         assert_eq!((s.connects, s.drops, s.paused), (1, 1, 0));
+    }
+
+    #[test]
+    fn a_dropped_peer_is_tried_again_only_after_ten_minutes_while_others_are_free() {
+        let b = PeerBook::new(vec!["1.1.1.1:1".into(), "2.2.2.2:1".into()], 1, 10, Duration::ZERO);
+        let mut l = b.take_addr("1.1.1.1:1").unwrap();
+        l.connected();
+        l.failed(); // evicted
+        drop(l);
+        // 1 was attempted just now: the next connection goes to 2, wherever the thread starts
+        let l2 = b.take(0).unwrap();
+        assert_eq!(l2.addr(), "2.2.2.2:1");
+        drop(l2);
+        // both attempted just now: the one attempted longest ago (Core's fallback after 30 draws)
+        b.tried_ago("1.1.1.1:1", Duration::from_secs(5));
+        assert_eq!(b.take(1).unwrap().addr(), "1.1.1.1:1");
+        // ten minutes after its last attempt 1 is an ordinary candidate again (and as the proven one goes first)
+        b.tried_ago("1.1.1.1:1", RETRY_AFTER);
+        b.tried_ago("2.2.2.2:1", Duration::from_secs(1));
+        assert_eq!(b.take(1).unwrap().addr(), "1.1.1.1:1");
+    }
+
+    #[test]
+    fn a_second_connection_to_a_live_peer_is_no_re_attempt() {
+        // per_peer 2 (Kotia downloads): while the first connection lives, a second may go to the same peer at once
+        let b = PeerBook::new(vec!["1.1.1.1:1".into(), "2.2.2.2:1".into()], 2, 10, Duration::ZERO);
+        let l1 = b.take_addr("1.1.1.1:1").unwrap();
+        l1.connected();
+        b.tried_ago("2.2.2.2:1", Duration::from_secs(1)); // 2 was just dropped
+        assert_eq!(b.take(1).unwrap().addr(), "1.1.1.1:1");
     }
 
     #[test]
@@ -386,6 +442,9 @@ mod tests {
         let mut l = b.take_addr("1.1.1.1:1").unwrap();
         l.failed();
         drop(l);
+        // both attempts were long ago (RETRY_AFTER): the order of the tiers decides
+        b.tried_ago("3.3.3.3:1", RETRY_AFTER);
+        b.tried_ago("1.1.1.1:1", RETRY_AFTER);
         let l1 = b.take(0).unwrap();
         assert_eq!(l1.addr(), "3.3.3.3:1"); // the proven one, wherever the thread starts
         let l3 = b.take(0).unwrap(); // 3 is busy now (per_peer 1): next is the untried 2, not the failed 1

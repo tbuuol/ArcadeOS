@@ -322,6 +322,74 @@ fn headers_answer(c: &Chain, loc: &[Hash256], stop: &Hash256, tip: u32) -> Vec<u
     out
 }
 
+/// A peer's request for our chain, answered as an incoming peer's (getheaders: headers, getblocks: inv, getdata: the
+/// blocks as stored or notfound, getaddr: the peers of our book): the messages to send back. The same for our outbound
+/// connections, which announce NODE_NETWORK (`services`) and so must serve as well. `tip`: what is on disk in order.
+pub(crate) fn answer(c: &Chain, cmd: &str, p: &[u8], tip: u32) -> Result<Vec<(&'static str, Vec<u8>)>, String> {
+    let mut msgs = Vec::new();
+    match cmd {
+        "getheaders" => {
+            let (loc, stop) = parse_locator(p).ok_or("bad getheaders")?;
+            msgs.push(("headers", headers_answer(c, &loc, &stop, tip)));
+        }
+        "getblocks" => {
+            let (loc, stop) = parse_locator(p).ok_or("bad getblocks")?;
+            let mut ids = Vec::new();
+            let mut h = fork_point(c, &loc, tip);
+            while h <= tip && (ids.len() as u32) < MAX_INV {
+                let Some(bid) = c.store.id_at(h) else { break };
+                ids.push(bid);
+                if bid == stop {
+                    break;
+                }
+                h += 1;
+            }
+            if !ids.is_empty() {
+                msgs.push(("inv", inv(&ids)));
+            }
+        }
+        "getdata" => {
+            let mut r = Rd { b: p, i: 0 };
+            let n = r.varint().ok_or("bad getdata")?;
+            if n as usize > MAX_GETDATA {
+                return Err(format!("getdata of {n} items"));
+            }
+            let mut missing = Vec::new();
+            for _ in 0..n {
+                let kind = u32::from_le_bytes(r.take(4).ok_or("bad getdata")?.try_into().unwrap());
+                let h = r.hash().ok_or("bad getdata")?;
+                // blocks only (MSG_BLOCK; the witness flag bit ignored), and only those of our chain on disk
+                let raw = (kind & 0xffff == MSG_BLOCK).then(|| on_chain(c, &h, tip)).flatten().and_then(|height| c.store.block(height));
+                match raw.map(|r| without_mweb_unless_asked(&c.params.format, kind, r)) {
+                    Some(raw) => msgs.push(("block", raw)),
+                    None => missing.push((kind, h)),
+                }
+            }
+            if !missing.is_empty() {
+                let mut out = Vec::new();
+                write_varint(&mut out, missing.len() as u64);
+                for (k, h) in missing {
+                    out.extend_from_slice(&k.to_le_bytes());
+                    out.extend_from_slice(&h.0);
+                }
+                msgs.push(("notfound", out));
+            }
+        }
+        "getaddr" => {
+            let ps: Vec<SocketAddr> = c.book().addrs().iter().filter_map(|a| a.parse().ok()).collect();
+            let mut out = Vec::new();
+            write_varint(&mut out, ps.len() as u64);
+            for a in ps {
+                out.extend_from_slice(&(now() as u32).to_le_bytes());
+                net_addr(&mut out, Some(a), NODE_NETWORK);
+            }
+            msgs.push(("addr", out));
+        }
+        _ => {}
+    }
+    Ok(msgs)
+}
+
 fn serve(c: &Chain, l: &Listen, relay: Option<&Relay>, mut s: TcpStream, addr: SocketAddr, ip: IpAddr, id: u64) -> Result<(), String> {
     let magic = c.params.magic;
     s.set_read_timeout(Some(HANDSHAKE)).ok();
@@ -358,66 +426,13 @@ fn serve(c: &Chain, l: &Listen, relay: Option<&Relay>, mut s: TcpStream, addr: S
         let tip = c.stored();
         match cmd.as_str() {
             "ping" => send(&w, magic, "pong", &p)?,
-            "getheaders" => {
-                let (loc, stop) = parse_locator(&p).ok_or("bad getheaders")?;
-                send(&w, magic, "headers", &headers_answer(c, &loc, &stop, tip))?;
-            }
-            "getblocks" => {
-                let (loc, stop) = parse_locator(&p).ok_or("bad getblocks")?;
-                let mut ids = Vec::new();
-                let mut h = fork_point(c, &loc, tip);
-                while h <= tip && (ids.len() as u32) < MAX_INV {
-                    let Some(bid) = c.store.id_at(h) else { break };
-                    ids.push(bid);
-                    if bid == stop {
-                        break;
-                    }
-                    h += 1;
-                }
-                if !ids.is_empty() {
-                    send(&w, magic, "inv", &inv(&ids))?;
-                }
-            }
-            "getdata" => {
-                let mut r = Rd { b: &p, i: 0 };
-                let n = r.varint().ok_or("bad getdata")?;
-                if n as usize > MAX_GETDATA {
-                    return Err(format!("getdata of {n} items"));
-                }
-                let mut missing = Vec::new();
-                for _ in 0..n {
-                    let kind = u32::from_le_bytes(r.take(4).ok_or("bad getdata")?.try_into().unwrap());
-                    let h = r.hash().ok_or("bad getdata")?;
-                    // blocks only (MSG_BLOCK; the witness flag bit ignored), and only those of our chain on disk
-                    let raw = (kind & 0xffff == MSG_BLOCK).then(|| on_chain(c, &h, tip)).flatten().and_then(|height| c.store.block(height));
-                    let raw = raw.map(|r| without_mweb_unless_asked(&c.params.format, kind, r));
-                    match raw {
-                        Some(raw) => {
-                            send(&w, magic, "block", &raw)?;
-                            l.served.fetch_add(1, Ordering::Relaxed);
-                        }
-                        None => missing.push((kind, h)),
+            "getheaders" | "getblocks" | "getdata" | "getaddr" => {
+                for (cmd, out) in answer(c, &cmd, &p, tip)? {
+                    send(&w, magic, cmd, &out)?;
+                    if cmd == "block" {
+                        l.served.fetch_add(1, Ordering::Relaxed);
                     }
                 }
-                if !missing.is_empty() {
-                    let mut out = Vec::new();
-                    write_varint(&mut out, missing.len() as u64);
-                    for (k, h) in missing {
-                        out.extend_from_slice(&k.to_le_bytes());
-                        out.extend_from_slice(&h.0);
-                    }
-                    send(&w, magic, "notfound", &out)?;
-                }
-            }
-            "getaddr" => {
-                let ps: Vec<SocketAddr> = c.book().addrs().iter().filter_map(|a| a.parse().ok()).collect();
-                let mut out = Vec::new();
-                write_varint(&mut out, ps.len() as u64);
-                for a in ps {
-                    out.extend_from_slice(&(now() as u32).to_le_bytes());
-                    net_addr(&mut out, Some(a), NODE_NETWORK);
-                }
-                send(&w, magic, "addr", &out)?;
             }
             "inv" => {
                 let mut want = Vec::new();

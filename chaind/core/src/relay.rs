@@ -9,7 +9,7 @@ use crate::log::log;
 use crate::mempool::{CoinSource, Mempool};
 use crate::module::Stage;
 use crate::sync::Chain;
-use arcade_chain::p2p::{encode_message, parse_addr, parse_version, read_message, version_payload, MSG_BLOCK, MSG_TX};
+use arcade_chain::p2p::{encode_message, parse_addr, parse_version, read_message, version_payload_with, MSG_BLOCK, MSG_TX};
 use arcade_chain::Hash256;
 use std::io::Write;
 use std::collections::HashMap;
@@ -183,13 +183,12 @@ impl Relay {
     /// takes an unasked `tx`); the number of peers it went to.
     fn push_tx(&self, raw: &[u8], id: Hash256) -> usize {
         const SEND_TX_PEERS: usize = 8;
-        let params = self.chain.params;
         let mut n = 0;
         for i in 0..SEND_TX_PEERS {
             let Some(mut lease) = self.chain.book().take(3000 + i) else { break };
-            let (raw, name, book) = (raw.to_vec(), self.chain.name.clone(), self.chain.book().clone());
+            let (raw, name, book, chain) = (raw.to_vec(), self.chain.name.clone(), self.chain.book().clone(), self.chain.clone());
             n += 1;
-            std::thread::spawn(move || match arcade_chain::p2p::Peer::connect_with(params, lease.addr(), Duration::from_secs(8), false) {
+            std::thread::spawn(move || match chain.connect_peer(lease.addr(), Duration::from_secs(8), false) {
                 // this node itself (its own address, 2026-12-04): nothing to send, the address is forgotten
                 Ok(p) if p.version.is_self() => book.forget(lease.addr()),
                 Ok(mut p) => {
@@ -220,9 +219,9 @@ impl Relay {
         let mut n = ws.iter().filter(|w| send(w, params.magic, "block", raw)).count();
         for i in 0..SEND_BLOCK_PEERS {
             let Some(mut lease) = self.chain.book().take(2000 + i) else { break };
-            let (raw, name, book) = (raw.to_vec(), self.chain.name.clone(), self.chain.book().clone());
+            let (raw, name, book, chain) = (raw.to_vec(), self.chain.name.clone(), self.chain.book().clone(), self.chain.clone());
             n += 1;
-            std::thread::spawn(move || match arcade_chain::p2p::Peer::connect_with(params, lease.addr(), Duration::from_secs(8), false) {
+            std::thread::spawn(move || match chain.connect_peer(lease.addr(), Duration::from_secs(8), false) {
                 // this node itself (its own address, 2026-12-04): nothing to send, the address is forgotten
                 Ok(p) if p.version.is_self() => book.forget(lease.addr()),
                 Ok(mut p) => {
@@ -341,7 +340,9 @@ impl Relay {
         let sa = addr.to_socket_addrs().map_err(|e| e.to_string())?.next().ok_or("no address")?;
         let mut s = TcpStream::connect_timeout(&sa, Duration::from_secs(5)).map_err(|e| e.to_string())?;
         s.set_read_timeout(Some(Duration::from_secs(600))).ok();
-        s.write_all(&encode_message(magic, "version", &version_payload(params, Some(sa), self.chain.stored() as i32, true))).map_err(|e| e.to_string())?;
+        // as a node that serves its chain (the listener's services; the requests are answered below, listen::answer)
+        let v = version_payload_with(params, Some(sa), self.chain.stored() as i32, true, crate::listen::services(params));
+        s.write_all(&encode_message(magic, "version", &v)).map_err(|e| e.to_string())?;
         let (mut got_v, mut got_ack, mut services) = (false, false, 0u64);
         let mut us = None;
         while !got_v || !got_ack {
@@ -422,13 +423,33 @@ impl Relay {
                         }
                     }
                     "getdata" => {
+                        // transactions from our mempool; everything else (blocks) as an incoming peer's getdata
+                        let mut rest = Vec::new();
                         for (kind, id) in parse_inv(&m.payload) {
                             if kind == MSG_TX {
                                 let raw = self.mempool.lock().unwrap().txs.get(&id).map(|t| t.tx.raw.clone());
                                 if let Some(raw) = raw {
                                     send(&w, magic, "tx", &raw);
                                 }
+                            } else {
+                                rest.push((kind, id));
                             }
+                        }
+                        if !rest.is_empty() {
+                            let mut p = Vec::new();
+                            arcade_chain::encode::write_varint(&mut p, rest.len() as u64);
+                            for (k, h) in rest {
+                                p.extend_from_slice(&k.to_le_bytes());
+                                p.extend_from_slice(&h.0);
+                            }
+                            for (cmd, out) in crate::listen::answer(&self.chain, "getdata", &p, self.chain.stored())? {
+                                send(&w, magic, cmd, &out);
+                            }
+                        }
+                    }
+                    "getheaders" | "getblocks" | "getaddr" => {
+                        for (cmd, out) in crate::listen::answer(&self.chain, &m.command, &m.payload, self.chain.stored())? {
+                            send(&w, magic, cmd, &out);
                         }
                     }
                     "headers" | "block" => self.chain.hint_block(),
