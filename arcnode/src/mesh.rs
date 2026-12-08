@@ -71,6 +71,9 @@ struct Peer {
     strikes: VecDeque<Instant>,
     ignored_until: Option<Instant>,
     told_height: Option<(u64, Instant)>,
+    /// Wann sie zuletzt einen Block schickte, der die Regeln bricht (z.B. eine Arcade auf alten Regeln): solange
+    /// (TOLD_FOR) zaehlen ihr Kopf und ihre Hoehe nicht fuer "synchron"
+    off_rules: Option<Instant>,
     /// Wann sie zuletzt einen ac-Rahmen unserer Kette schickte
     spoke: Option<Instant>,
 }
@@ -296,8 +299,10 @@ pub fn summary() -> (bool, usize, usize, Option<u64>) {
 /// Hoehe deutlich ueber seiner, und eine hat gesprochen.
 pub fn caught_up(ours: u64) -> bool {
     let m = mesh();
-    let behind = m.peers.iter().any(|(k, p)| m.linked.contains(k) && p.wants.is_some())
-        || m.peers.values().filter_map(|p| p.told_height).any(|(h, t)| t.elapsed() < TOLD_FOR && h > ours + 3);
+    let now = Instant::now();
+    let counts = |p: &&Peer| p.ignored_until.is_none_or(|t| now >= t) && p.off_rules.is_none_or(|t| t.elapsed() >= TOLD_FOR);
+    let behind = m.peers.iter().filter(|(_, p)| counts(p)).any(|(k, p)| m.linked.contains(k) && p.wants.is_some())
+        || m.peers.values().filter(counts).filter_map(|p| p.told_height).any(|(h, t)| t.elapsed() < TOLD_FOR && h > ours + 3);
     !behind && m.peers.values().any(|p| p.heard)
 }
 
@@ -471,7 +476,7 @@ fn on_answer(peer: &str, f: &Value, blob: &[u8]) {
         }
         p.parts.take().expect("just used").1
     };
-    let (mut gained, mut reached, mut refused) = (false, None, false);
+    let (mut gained, mut reached, mut refused, mut broke) = (false, None, false, false);
     for raw in split_blocks(&data).unwrap_or_default() {
         let block = match Block::decode(&raw) {
             Ok(b) => b,
@@ -493,6 +498,7 @@ fn on_answer(peer: &str, f: &Value, blob: &[u8]) {
                 let tip = node::st().chain.tip().height;
                 eprintln!("arcnode: a block from {} wasn't taken: {e} (its height {bh}, our tip {tip})", short(peer));
                 if node::broke_rules(&e) {
+                    broke = true;
                     strike(peer);
                 }
                 break;
@@ -510,6 +516,11 @@ fn on_answer(peer: &str, f: &Value, blob: &[u8]) {
         // Kopf, wird wieder gefragt
         if got_want || refused {
             p.wants = None;
+        }
+        if broke {
+            p.off_rules = Some(Instant::now());
+        } else if gained {
+            p.off_rules = None;
         }
         let moved = reached.is_some_and(|r| p.reached != Some(r));
         if reached.is_some() {
