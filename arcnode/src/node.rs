@@ -14,7 +14,8 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
 use arcade_arc::block::{Block, BlockError};
-use arcade_arc::chain::{Accepted, Chain, ChainError};
+use arcade_arc::chain::{Accepted, Chain, ChainError, Storage};
+use arcade_arc::time::TimeProofs;
 use arcade_arc::coins::{self, TxError};
 use arcade_arc::pool::{Pool, PoolError};
 use arcade_arc::registry::Registry;
@@ -73,20 +74,39 @@ pub fn start(dir: &Path) -> Result<(), String> {
         let blocks: Vec<Block> = blocks.iter().map(crate::blobs::attach).collect();
         arcade_arc::log::replay(&mut chain, blocks)
     };
-    let mut index = Index::default();
-    for h in 1..=chain.tip().height {
-        if let Some(id) = chain.id_at(h) {
-            join_block(&chain, &mut index, &id);
-        }
-    }
+    let mut index = Index::open(&dir.join("index"))?;
+    let t1 = Instant::now();
+    let (back, added) = catch_up(&chain, &mut index)?;
+    eprintln!("arcnode: index on disk: {back} blocks taken back, {added} added in {:.1} s, {} transactions", t1.elapsed().as_secs_f64(), index.txs());
     eprintln!("arcnode: {held} stored blocks read back in {:.1} s ({refused} no longer taken), tip {} {}", t0.elapsed().as_secs_f64(), chain.tip().height, chain.tip().id.to_hex());
     let st = State { chain, pool: Pool::new(POOL_BYTES), refused: HashSet::new(), index, store, waiting: None, since: Instant::now() };
     ST.set(Mutex::new(st)).map_err(|_| "already started".to_string())
 }
 
+/// Den Index an den besten Zweig der Kette angleichen: steht er auf einem Block, den der Zweig nicht (mehr) hat
+/// (Umbau, abgeschnittener Schreibvorgang), zuruecknehmen, bis er passt; dann die fehlenden Bloecke dazu.
+/// (zurueckgenommen, dazugekommen)
+pub fn catch_up<T: TimeProofs, S: Storage>(chain: &Chain<T, S>, index: &mut Index) -> Result<(u64, u64), String> {
+    let mut back = 0u64;
+    while let Some((h, id)) = index.tip() {
+        if chain.id_at(h) == Some(id) {
+            break;
+        }
+        index.undo(id)?;
+        back += 1;
+    }
+    let from = index.tip().map(|x| x.0 + 1).unwrap_or(1);
+    for h in from..=chain.tip().height {
+        if let Some(id) = chain.id_at(h) {
+            join_block(chain, index, &id)?;
+        }
+    }
+    Ok((back, (chain.tip().height + 1).saturating_sub(from)))
+}
+
 /// Block `id` des besten Zweigs in den Index (die Skripte seiner Eingaenge aus den Bloecken davor)
-fn join_block(chain: &ArcChain, index: &mut Index, id: &Hash256) {
-    let Some(b) = chain.block(id) else { return };
+fn join_block<T: TimeProofs, S: Storage>(chain: &Chain<T, S>, index: &mut Index, id: &Hash256) -> Result<(), String> {
+    let Some(b) = chain.block(id) else { return Ok(()) };
     let mut prev: HashMap<(Hash256, u32), Vec<u8>> = HashMap::new();
     for t in b.txs.iter().filter(|t| !t.is_coinbase()) {
         for i in &t.inputs {
@@ -95,11 +115,11 @@ fn join_block(chain: &ArcChain, index: &mut Index, id: &Hash256) {
             }
         }
     }
-    index.join(*id, b.header.height, &b.txs, &|t, v| prev.get(&(*t, v)).cloned());
+    index.join(*id, b.header.height, b.header.prev, &b.txs, &|t, v| prev.get(&(*t, v)).cloned())
 }
 
 /// Das Skript einer Ausgabe einer Transaktion des besten Zweigs
-fn script_of(chain: &ArcChain, index: &Index, txid: &Hash256, vout: u32) -> Option<Vec<u8>> {
+fn script_of<T: TimeProofs, S: Storage>(chain: &Chain<T, S>, index: &Index, txid: &Hash256, vout: u32) -> Option<Vec<u8>> {
     let (_, block) = index.tx(txid)?;
     let b = chain.block(&block)?;
     b.txs.iter().find(|t| t.txid == *txid)?.outputs.get(vout as usize).map(|o| o.script_pubkey.clone())
@@ -155,13 +175,16 @@ fn new_tip(st: &mut State, undone: &[Hash256], joined: &[Hash256]) {
     st.since = Instant::now();
     st.waiting = None;
     let net = def().net;
+    // von oben nach unten (so nennt die Kette sie); der Index braucht dafuer nur seine eigenen Eintraege
     for id in undone {
-        if let Some(b) = st.chain.block(id) {
-            st.index.undo(*id, &b.txs);
+        if let Err(x) = st.index.undo(*id) {
+            eprintln!("arcnode: {x}");
         }
     }
     for id in joined {
-        join_block(&st.chain, &mut st.index, id);
+        if let Err(x) = join_block(&st.chain, &mut st.index, id) {
+            eprintln!("arcnode: {x}");
+        }
     }
     let back: Vec<Tx> = undone.iter().rev().filter_map(|id| st.chain.block(id)).flat_map(|b| b.txs.iter().skip(1).cloned()).collect();
     let (pool, chain) = (&mut st.pool, &st.chain);

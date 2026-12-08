@@ -9,6 +9,8 @@ publish = false
 [dependencies]
 serde_json = "1"
 tiny_http = "0.12"
+# Index auf der NVMe in LMDB, wie die Indizes von chaind
+heed = "0.20"
 hex = "0.4"
 bs58 = "0.5"
 # dieselben Regeln wie der Admin und arcade-v1 (crates/arcade-arc), mit Chias echtem Zeitbeweis
