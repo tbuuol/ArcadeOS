@@ -1,0 +1,23 @@
+[package]
+name = "arcnode"
+version = "0.1.0"
+edition = "2021"
+description = "ArcadeOS: eigener ARCADE-Knoten (arctest), folgt der Kette ueber das Mesh, prueft jeden Block voll"
+license = "MIT"
+publish = false
+
+[dependencies]
+serde_json = "1"
+tiny_http = "0.12"
+hex = "0.4"
+bs58 = "0.5"
+# dieselben Regeln wie der Admin und arcade-v1 (crates/arcade-arc), mit Chias echtem Zeitbeweis
+arcade-chain = { path = "../chaind/vendor/arcade-chain" }
+arcade-arc = { path = "../chaind/vendor/arcade-arc", features = ["vdf"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
