@@ -1182,18 +1182,10 @@ async function claim(tag, btn) {
 // die Box sieht nie, was drinsteht oder an wen. Gesendetes zeigt die eigene Kopie IN DER CHAIN (an den eigenen Schluessel,
 // wie arcade-v1); weder die Box noch der Browser speichern Kopien (User 2026-12-01). Alte Browser-Kopien werden geloescht.
 try { Object.keys(localStorage).filter((k) => k.startsWith('arcade-sent:')).forEach((k) => localStorage.removeItem(k)); } catch { /* egal */ }
-// Nur der Messenger-Schluessel wird im Browser gemerkt (Lesen ohne Passwort). Coins ausgeben braucht weiter das Passwort.
-const msgKeyName = (a) => `arcade-msgkey:${a}`;
-function msgKey(m) {
-  if (acct) {
-    try { localStorage.setItem(msgKeyName(m.address), JSON.stringify({ secret: C.bytesToHex(acct.msg.secret), pubkey: acct.msg.pubkey })); } catch { /* egal */ }
-    return acct.msg;
-  }
-  try {
-    const k = JSON.parse(localStorage.getItem(msgKeyName(m.address)) || 'null');
-    return k && { secret: C.hexToBytes(k.secret), pubkey: k.pubkey };
-  } catch { return null; }
-}
+// Der Messenger-Schluessel liegt nur im Speicher dieses Tabs (acct, User 2026-12-08: alles erst nach Unlock); nach dem
+// Neuladen braucht auch das Lesen wieder das Passwort. Frueher im Browser gemerkte Schluessel werden geloescht.
+try { Object.keys(localStorage).filter((k) => k.startsWith('arcade-msgkey:')).forEach((k) => localStorage.removeItem(k)); } catch { /* egal */ }
+function msgKey() { return acct ? acct.msg : null; }
 function forgetKeys() { try { Object.keys(localStorage).filter((k) => k.startsWith('arcade-msgkey:') || k.startsWith('arcade-main:') || k.startsWith('arcade-addrs:')).forEach((k) => localStorage.removeItem(k)); } catch { /* egal */ } }
 // Gerade Gesendetes, nur in diesem Tab und nur bis seine Ketten-Kopie im Block ist (nirgends gespeichert)
 const sentMem = [];
