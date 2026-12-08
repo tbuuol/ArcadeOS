@@ -247,6 +247,37 @@ mod tests {
         assert!(!StandIn.takes_time());
     }
 
+    /// One proof pinned byte for byte (made on Linux x86_64, chiavdf with GMP). Every build has to make the
+    /// same one and accept it: a proof made on Windows (MPIR, its own compiler) must hold on Linux and the
+    /// other way round, whatever the build does to go faster.
+    #[cfg(feature = "vdf")]
+    #[test]
+    fn a_proof_of_time_is_the_same_on_every_platform() {
+        const OUTPUT: &str = "00002f3f3a8845bc60b95b3583b04b2d16cbc3a6b273a1bfac8f6c06ace13f650ba6383bcdee4761815638ac6d027285ac0d10e7bcf5372e3823f9ab5db90054ca62b752db15f9eabf49b4cb0fce91be7bf344623c21baa41a929d495913704977660100";
+        const PROOF: &str = "03005badd670162d9e17e990370ce17bc61938fb938d336fc9083ce02922929b281f286441e2568141ca75122e3b49ff5efc09783edc06db2900d4ac034344a6241c633f9ca4abea698c041c9a168fcf190fde3062380ee3aecb5f2690a95918302b0100";
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        let unhex = |s: &str| (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect::<Vec<u8>>();
+        let c = block_challenge(&TESTNET, &Hash256([7; 32]));
+        let made = ChiaVdf.prove(&c, 50_000).unwrap();
+        assert_eq!((hex(&made.output).as_str(), hex(&made.proof).as_str()), (OUTPUT, PROOF));
+        assert!(ChiaVdf.verify(&c, 50_000, &TimeProof { output: unhex(OUTPUT), proof: unhex(PROOF) }));
+    }
+
+    /// The proof of time's speed on this machine, steps a second (ARCADE_VDF_STEPS, default 3,000,000):
+    /// `cargo test --release -p arcade-arc --features vdf -- --ignored --nocapture vdf_speed`.
+    #[cfg(feature = "vdf")]
+    #[test]
+    #[ignore]
+    fn vdf_speed() {
+        let steps = std::env::var("ARCADE_VDF_STEPS").ok().and_then(|s| s.parse().ok()).unwrap_or(3_000_000u64);
+        let c = block_challenge(&TESTNET, &Hash256([9; 32]));
+        let t = std::time::Instant::now();
+        let p = ChiaVdf.prove(&c, steps).unwrap();
+        let s = t.elapsed().as_secs_f64();
+        println!("vdf_speed: {steps} steps in {s:.2} s = {:.0} steps/s", steps as f64 / s);
+        assert!(ChiaVdf.verify(&c, steps, &p));
+    }
+
     #[cfg(feature = "vdf")]
     #[test]
     fn the_real_proof_of_time_holds_for_its_challenge_and_count_only() {

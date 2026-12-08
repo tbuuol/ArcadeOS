@@ -31,7 +31,7 @@ pub const FAMILY_ORD: u8 = 1;
 /// The families (2 to 8: the other indexes in the same layout, arcade_chaindb::journal: ledger,
 /// profiles, messages, names, tokens, maps, tags; 12 dogefeed from rules version 4) the catalog
 /// lists. Which of them it takes at a height: [`family_at`].
-pub const FAMILIES: &[u8] = &[FAMILY_BLOCKS, FAMILY_ORD, 2, 3, 4, 5, 6, 7, 8, FAMILY_COINS, FAMILY_BLOBS, FAMILY_DOGEFEED, FAMILY_BLOBS_TEMP];
+pub const FAMILIES: &[u8] = &[FAMILY_BLOCKS, FAMILY_ORD, 2, 3, 4, 5, 6, 7, 8, FAMILY_COINS, FAMILY_BLOBS, FAMILY_DOGEFEED, FAMILY_BLOBS_TEMP, FAMILY_DUNES];
 /// The coins each block spends (Martin 2026-11-12): with the blocks, everything the coin tables and the address index
 /// are rebuilt from. Per height: u32 count, then per input of every transaction but the coinbase, in block order: the
 /// coin's txid (32), vout (u32), value (u64), the height it was made at (u32), 1 if a coinbase made it else 0, its
@@ -52,12 +52,17 @@ pub const FAMILY_DOGEFEED: u8 = 12;
 /// family, so a Temporary blob's copies count for its floor; its keepers drop it after its time. From rules version 5
 /// on, [`FAMILY_BLOBS`] holds only Permanent and Release blobs, as before.
 pub const FAMILY_BLOBS_TEMP: u8 = 13;
+/// The dunes index's journals (arcade_chaindb::journal::DUNES, docs/DUNES.md), in the same layout as ord's: listed
+/// from rules version [`params::RULES_DUNES`] ([`params::dunes_listed`]: scheduled on no network yet); before that an
+/// arcade seals and keeps them, and the catalog refuses them as an unknown family.
+pub const FAMILY_DUNES: u8 = 14;
 
 /// Whether the catalog takes entries of `family` in the ARCADE block at `height`: one of [`FAMILIES`], and dogefeed
 /// only from rules version 4 ([`params::rules_v4`]), Temporary blobs only from rules version 5 ([`params::rules_v5`]);
 /// before that it is refused as an unknown family is.
 pub fn family_at(net: &params::Net, family: u8, height: u64) -> bool {
     FAMILIES.contains(&family) && (family != FAMILY_DOGEFEED || params::rules_v4(net, height)) && (family != FAMILY_BLOBS_TEMP || params::rules_v5(net, height))
+        && (family != FAMILY_DUNES || params::dunes_listed(net, height))
 }
 
 /// Bytes of one table row.
@@ -238,6 +243,17 @@ impl Run {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Dunes segments are listed on no network yet: rules version 9 (ord packs, testnet from 13,000) doesn't take them.
+    #[test]
+    fn dunes_are_not_listed_with_ord_packs() {
+        for net in [&params::TESTNET, &params::MAINNET] {
+            for h in [0, params::RULES_V9_HEIGHT, u64::MAX] {
+                assert!(!family_at(net, FAMILY_DUNES, h), "dunes listed at {h}");
+            }
+        }
+        assert!(family_at(&params::TESTNET, FAMILY_ORD, params::RULES_V9_HEIGHT));
+    }
 
     #[test]
     fn a_chain_is_cut_the_same_whatever_comes_after() {

@@ -16,6 +16,7 @@ pub mod registry;
 pub mod pool;
 pub mod script;
 pub mod segment;
+pub mod stamps;
 pub mod sloth;
 pub mod store;
 pub mod tagged;

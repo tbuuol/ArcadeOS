@@ -211,6 +211,13 @@ impl Catalog {
         if !segment::family_at(&self.net, e.family, height) {
             return Err(no("catalog entry: no such family"));
         }
+        // Packed ord rows (arcade_ledger::ordpack) are listed from rules version 9 only (params::rules_v9).
+        if e.family == segment::FAMILY_ORD
+            && !params::rules_v9(&self.net, height)
+            && arcade_chain::params::ord_packs_from(&e.chain).is_some_and(|h| e.last >= h as u64)
+        {
+            return Err(no("catalog entry: packed ord rows are listed from rules version 9"));
+        }
         if !segment::whole_ranges(e.first, e.last) {
             return Err(no("catalog entry: not whole ranges"));
         }
@@ -575,6 +582,84 @@ pub(crate) mod tests {
             assert_eq!(light_family(&NET4, f, 9), raw);
             assert!(light_family(&NET4, f, 10));
             assert!((0..1_000_000).step_by(997).all(|h| !light_family(&MAINNET, f, h) || raw));
+        }
+    }
+
+    #[test]
+    fn packed_ord_segments_are_listed_from_rules_version_9_only() {
+        const NET8: Net = Net { rules: &[(3, 0), (4, 1), (8, 5)], ..TESTNET };
+        const NET9: Net = Net { rules: &[(3, 0), (4, 1), (8, 5), (9, 10)], ..TESTNET };
+        let h = arcade_chain::params::ord_packs_from("doge").unwrap() as u64;
+        let ord = |net: &Net, chain: &str, range: u64| {
+            let mut e = entry_on(net, &secret(1), chain, range, range, just_full(1), 1);
+            e.family = segment::FAMILY_ORD;
+            e.sig = block::sign(&secret(1), &e.message(net));
+            e
+        };
+        let packed = || no("catalog entry: packed ord rows are listed from rules version 9");
+        let offer = |net: Net, e: &CatalogEntry, at: u64| Catalog::new(net, FULL).apply(&[Item::CatalogEntry(e.clone())], at, &held());
+        // Dogecoin's ord from the pack height: refused below version 9, taken from it.
+        let first_packed = h / RANGE;
+        assert_eq!(offer(NET8, &ord(&NET8, "doge", first_packed), 9), Err(packed()));
+        assert_eq!(offer(NET9, &ord(&NET9, "doge", first_packed), 9), Err(packed()));
+        // From it, and below the pack height or on a chain without packs, this rule refuses nothing (a lone entry this
+        // far up is still refused as not the chain's next segment; that rule is the catalog's own).
+        assert_ne!(offer(NET9, &ord(&NET9, "doge", first_packed), 10), Err(packed()));
+        assert_ne!(offer(NET8, &ord(&NET8, "doge", first_packed - 1), 9), Err(packed()));
+        assert_ne!(offer(NET8, &ord(&NET8, "pep", first_packed), 9), Err(packed()));
+        assert!(offer(NET8, &ord(&NET8, "doge", 0), 9).is_ok(), "the first segment below it is taken as before");
+        // A release before this one knows version 8 at most: it stops at version 9's first block.
+        assert_eq!(params::RULES_KNOWN, 9);
+    }
+
+    /// On the testnet's own schedule (second review of #91: the rule had no height anywhere, so arcades with it
+    /// refused blocks older ones took): the catalog refuses Dogecoin ord rows from the pack height up to block
+    /// 12,999 and takes them from 13,000; rows that end below the pack height are taken at any height, as before.
+    #[test]
+    fn the_testnet_lists_packed_ord_segments_from_block_13_000() {
+        let v9 = params::RULES_V9_HEIGHT;
+        assert_eq!(v9, 13_000);
+        let h = arcade_chain::params::ord_packs_from("doge").unwrap() as u64;
+        let last_plain = h / RANGE - 1;
+        // Dogecoin's ord rows from block 0 to the end of range `to`, as one entry: the chain's next segment, so
+        // nothing but the pack rule can refuse it.
+        let ord = |to: u64| {
+            let mut e = entry_on(&TESTNET, &secret(1), "doge", 0, to, just_full(to + 1), 1);
+            e.family = segment::FAMILY_ORD;
+            e.sig = block::sign(&secret(1), &e.message(&TESTNET));
+            e
+        };
+        let packed = || no("catalog entry: packed ord rows are listed from rules version 9");
+        let offer = |e: &CatalogEntry, at: u64| Catalog::new(TESTNET, FULL).apply(&[Item::CatalogEntry(e.clone())], at, &held()).map(|_| ());
+        let reaching = ord(last_plain + 1);
+        assert_eq!(reaching.last, h + RANGE - 1);
+        for at in [params::RULES_V7_HEIGHT, 12_500, v9 - 1] {
+            assert_eq!(offer(&reaching, at), Err(packed()), "at block {at}");
+        }
+        for at in [v9, v9 + 1, 1_000_000] {
+            assert_eq!(offer(&reaching, at), Ok(()), "at block {at}");
+        }
+        // Ending below the pack height: taken on either side of 13,000.
+        let below = ord(last_plain);
+        assert_eq!(below.last, h - 1);
+        for at in [params::RULES_V7_HEIGHT, v9 - 1, v9, v9 + 1] {
+            assert_eq!(offer(&below, at), Ok(()), "at block {at}");
+        }
+        // A chain without packs, and another family of Dogecoin's, are not this rule's business at any height.
+        let mut pep = entry_on(&TESTNET, &secret(1), "pep", 0, last_plain + 1, just_full(last_plain + 2), 1);
+        pep.family = segment::FAMILY_ORD;
+        pep.sig = block::sign(&secret(1), &pep.message(&TESTNET));
+        let blocks = entry_on(&TESTNET, &secret(1), "doge", 0, last_plain + 1, just_full(last_plain + 2), 1);
+        for at in [v9 - 1, v9] {
+            assert_eq!(offer(&pep, at), Ok(()));
+            assert_eq!(offer(&blocks, at), Ok(()));
+        }
+        // Mainnet has no version 9: it lists no packed ord rows at any height.
+        let mut main = entry_on(&MAINNET, &secret(1), "doge", 0, last_plain + 1, just_full(last_plain + 2), 1);
+        main.family = segment::FAMILY_ORD;
+        main.sig = block::sign(&secret(1), &main.message(&MAINNET));
+        for at in [1, v9, params::MAINNET_V8_HEIGHT, params::MAINNET_V8_HEIGHT + 1_000_000] {
+            assert_eq!(Catalog::new(MAINNET, FULL).apply(&[Item::CatalogEntry(main.clone())], at, &held()).map(|_| ()), Err(packed()), "mainnet at block {at}");
         }
     }
 

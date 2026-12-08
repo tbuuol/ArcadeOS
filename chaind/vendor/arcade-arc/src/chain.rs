@@ -378,8 +378,9 @@ pub fn seed_task(net: &Net, from: &Entry, branch: &impl Branch) -> (Hash, u64) {
 /// Whether `proof` shows the `steps` steps from `challenge` behind the draw seed of the epoch the block at `height`
 /// starts (§6.1): one run before rules version 4; from version 4 (#20) up to [`params::MAX_POT_RUNS`] runs one after
 /// another, as a block's own proof of time (§6.2), so it can be made in saved pieces. The squaring is the same however
-/// it is cut, so the output (and the draw seed made from it) is the one a single run gives.
-fn seed_proof_holds(net: &Net, proofs: &impl TimeProofs, challenge: &Hash, steps: u64, proof: &TimeProof, height: u64) -> bool {
+/// it is cut, so the output (and the draw seed made from it) is the one a single run gives. Public: an arcade checks a
+/// seed's proof another arcade made with it before using it (arcaded arcsvc.rs `on_seed`).
+pub fn seed_proof_holds(net: &Net, proofs: &impl TimeProofs, challenge: &Hash, steps: u64, proof: &TimeProof, height: u64) -> bool {
     if params::rules_v4(net, height) {
         proofs.verify_pot(challenge, steps, proof, params::seed_runs(net, height))
     } else {

@@ -1776,6 +1776,17 @@ pub fn by_net(net: &str) -> Option<&'static ChainParams> {
     ALL_CHAINS.iter().copied().find(|p| p.net == net)
 }
 
+/// CONSENSUS: the height (of that chain) each chain's ord index records packs from, by chain key (crate docs of
+/// `arcade_ledger::ordpack`, which reads it as `PACKS_FROM`). Here so the ARCADE network's catalog rules
+/// (`arcade_arc`) and the ord index name the same heights.
+/// (Taken from arcade-v1 44c31fae for arcade-arc rules version 9.)
+pub const ORD_PACKS_FROM: &[(&str, u32)] = &[("doge", 5_780_000)];
+
+/// The height chain `key`'s ord index records packs from, if scheduled ([`ORD_PACKS_FROM`]).
+pub fn ord_packs_from(key: &str) -> Option<u32> {
+    ORD_PACKS_FROM.iter().find(|(k, _)| *k == key).map(|(_, h)| *h)
+}
+
 /// A chain by its key, any capitalisation ("DOGE", "PEPtest"); the old mesh names
 /// ("test", "main") are accepted too, for settings saved before the rename.
 pub fn by_key(key: &str) -> Option<&'static ChainParams> {

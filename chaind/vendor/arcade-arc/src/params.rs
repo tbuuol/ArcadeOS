@@ -129,8 +129,9 @@ pub const BLOB_TEMPORARY: u64 = 90 * 24 * 3600;
 /// The newest rules version this arcade knows. Version 2 (time keepers, §6.2): a block's proof of time may come in
 /// up to [`MAX_POT_RUNS`] runs one after another. Version 3 (blobs, §15 step 1): blob records and a block's blob section.
 /// Version 4 (Martin 2026-11-16, ARCADE issues #6, #10, #11, #14, #20): see [`rules_v4`]. Version 5 (fog storage): see
-/// [`rules_v5`]. Version 6 (Martin 2026-11-19): see [`rules_v6`]. Version 7 (OP_SIZE): see [`rules_v7`].
-pub const RULES_KNOWN: u32 = 7;
+/// [`rules_v5`]. Version 6 (Martin 2026-11-19): see [`rules_v6`]. Version 7 (OP_SIZE): see [`rules_v7`]. Version 8 (work stamps): see
+/// [`rules_v8`]. Version 9 (ord packs): see [`rules_v9`].
+pub const RULES_KNOWN: u32 = 9;
 
 /// The testnet height rules version 6 starts at (CONSENSUS: set in the release that ships it, ahead of the tip; this is
 /// a placeholder until then). [`TESTNET`]'s schedule reads it.
@@ -140,6 +141,17 @@ pub const RULES_V6_HEIGHT: u64 = 2_725;
 /// (Martin, 2026-11-22: "20 to 30 blocks ahead"; most arcades update within 10 minutes). Never at a height ending 80
 /// to 99, next to an epoch's end. [`TESTNET`]'s schedule reads it; nothing else names the number.
 pub const RULES_V7_HEIGHT: u64 = 4_247;
+
+/// The testnet height rules version 9 (ord packs, [`rules_v9`]) starts at (CONSENSUS): set ahead of the tip, which was
+/// about 12,500 on 2026-12-06. The release that ships it must be out well before this height: an arcade that doesn't
+/// know version 9 stops at this block, and one that knows it refuses a catalog entry for packed ord rows until this
+/// block, as every older arcade does (before this height was set, version 9 was scheduled nowhere, so a release
+/// with the rule alone would have refused such entries forever while older arcades took them: a split; second review
+/// of #91). Not next to an epoch's end. [`TESTNET`]'s schedule reads it; nothing else names the number. Version 8 (work
+/// stamps) stays unscheduled on the testnet: 9 does not bring it ([`rules_v8`]). Mainnet's schedule is left as it
+/// is: it has no version 9, so mainnet lists no packed ord rows (a Dogecoin ord segment from the pack height is
+/// refused there at every height) until a release schedules it.
+pub const RULES_V9_HEIGHT: u64 = 13_000;
 
 /// Whether rules version 4 applies to the block at `height` (testnet only so far; the height is set in the release
 /// that ships it, about a day ahead): Shibacoin, Bellscoin, Luckycoin and Junkcoin listed and the
@@ -173,6 +185,55 @@ pub fn rules_v6(net: &Net, height: u64) -> bool {
 pub fn rules_v7(net: &Net, height: u64) -> bool {
     net.rules_at(height) >= 7
 }
+
+/// Whether rules version 8 applies to the block at `height` (work stamps, §14.27): blocks may carry stamps of Scrypt,
+/// SHA-256d and RandomX work on the branch's recent blocks, and each lane's pot, [`STAMP_LANE_REWARD`] a block minted on
+/// top of the 50, is shared by its stamps every epoch. Stamps don't touch the draw, the proof of time or fork choice.
+/// Mainnet: from [`MAINNET_V8_HEIGHT`], about ten years after genesis (a time capsule, §14.27). The testnet: when a
+/// release names its height. Only a network's own entry for 8 switches it on, never a later version. A local test chain sets it in its settings.
+pub fn rules_v8(net: &Net, height: u64) -> bool {
+    // Only where a network schedules version 8 itself: unlike the others, a later version doesn't switch it on (so
+    // version 9, ord packs, can start on the testnet without work stamps).
+    net.rules.iter().any(|(v, from)| *v == 8 && height >= *from)
+}
+
+/// Whether rules version 9 applies to the block at `height` (ord packs, arcade_ledger::ordpack): ord segments of a
+/// chain from the height its ord index records packs at (`arcade_chain::params::ORD_PACKS_FROM`) are listed from here
+/// only. Their rows are in a form releases before this one can't read (they would take a pack's anchor row for an
+/// inscription), and a release that doesn't know version 9 stops at its first block, so none of them ever takes such
+/// a segment. It does not switch on version 8 (work stamps: [`rules_v8`] needs 8 in the schedule itself). The testnet:
+/// from [`RULES_V9_HEIGHT`]. Mainnet: not scheduled, so no packed ord segment is listed there.
+pub fn rules_v9(net: &Net, height: u64) -> bool {
+    net.rules_at(height) >= 9
+}
+
+/// The rules version from which the catalog takes the dunes index's journals (docs/DUNES.md, dunes:
+/// segment::FAMILY_DUNES). Above every version a release knows (9 is ord packs), and scheduled on no network: until a
+/// release names its version and height, an arcade seals its dunes journals and keeps them, unlisted.
+pub const RULES_DUNES: u32 = 10;
+
+/// Whether the catalog takes dunes segments at `height` ([`RULES_DUNES`]): on no network yet.
+pub fn dunes_listed(net: &Net, height: u64) -> bool {
+    net.rules_at(height) >= RULES_DUNES
+}
+
+/// The mainnet height rules version 8 starts at (CONSENSUS): ten years of 150-second blocks after genesis (10 ×
+/// 210,384, rounded down to an epoch's start), so about 2037-01-01. Mining and its 5 ARCADE a block switch on there for
+/// everyone at once; it is told to the mesh with the rest of the schedule, so every arcade knows it from the start.
+pub const MAINNET_V8_HEIGHT: u64 = 2_103_800;
+
+/// Minted for each lane's pot by every block from rules version 8, on top of [`BLOCK_REWARD`]: 5 ARCADE a block for
+/// the three lanes together (the last unit of each third is not minted), about 1.05 million a year.
+pub const STAMP_LANE_REWARD: u64 = 5 * COIN / 3;
+/// Stamps a lane is set to take in an epoch: about 2 a block.
+pub const STAMPS_PER_EPOCH: u64 = 200;
+/// Most stamps of one lane in one block, so a burst of work can't fill blocks; a lane can at most quadruple its
+/// count against [`STAMPS_PER_EPOCH`].
+pub const MAX_STAMPS_PER_LANE: usize = 8;
+/// A stamp's block (its `prev`) must be one of this many blocks before the one that carries it.
+pub const STAMP_WINDOW: u64 = 6;
+/// A lane's target changes by at most this factor an epoch.
+pub const STAMP_RETARGET_CLAMP: u64 = 4;
 
 /// The first height where [`rules_v4`] holds, if any (a network's rules versions rise with height).
 pub fn rules_v4_from(net: &Net) -> Option<u64> {
@@ -220,9 +281,10 @@ pub fn seed_runs(net: &Net, height: u64) -> usize {
 /// from rules version 4 (#11, testnet only: it counts from the next block), [`DRAW_WEIGHT_WAIT`] before. Mainnet's
 /// schedule has no version 4, so mainnet keeps the 200-block wait and with it §6.3's guarantee (REORG_LIMIT <
 /// DRAW_WEIGHT_WAIT: nothing registered on a secret branch counts for the draw before the branch is too old to take).
-/// The testnet gives that guarantee up on purpose (Martin 2026-11-16).
+/// The testnet gives that guarantee up on purpose (Martin 2026-11-16). Rules versions add up, so mainnet's version 8
+/// (§14.27) brings version 4 with it: mainnet keeps the wait whatever version it is on.
 pub fn draw_weight_wait(net: &Net, height: u64) -> u64 {
-    if rules_v4(net, height) {
+    if rules_v4(net, height) && net.tag != MAINNET.tag {
         0
     } else {
         DRAW_WEIGHT_WAIT
@@ -266,7 +328,8 @@ pub const MAINNET: Net = Net {
     // testnet only, and mainnet has no version 4 height).
     listed_v4: &[],
     block_seconds: BLOCK_SECONDS,
-    rules: &[(2, 0)],
+    // Version 8 (work stamps) from [`MAINNET_V8_HEIGHT`], about ten years in (§14.27).
+    rules: &[(2, 0), (8, MAINNET_V8_HEIGHT)],
     audit_period: AUDIT_PERIOD_BLOCKS,
     blob_window: BLOB_WINDOW,
     blob_temporary: BLOB_TEMPORARY,
@@ -290,7 +353,11 @@ pub const TESTNET: Net = Net {
     // Version 4 from block 1,000 (Martin 2026-11-16, ARCADE issues #6, #10, #11, #14, #20; released in v0.1.106).
     // Version 5 (fog storage) from 2,150 (v0.1.133). Version 6 (Permanent floor 3, Temporary-to-Permanent upgrades)
     // from [`RULES_V6_HEIGHT`] (2,725). Version 7 (OP_SIZE) from [`RULES_V7_HEIGHT`].
-    rules: &[(3, 0), (4, 1_000), (5, 2_150), (6, RULES_V6_HEIGHT), (7, RULES_V7_HEIGHT)],
+    // Version 8 (work stamps) is not scheduled, and is not to be (the owner's decision, 2026-12-06): only an entry
+    // `(8, height)` here would start it (§14.27, [`rules_v8`]). An entry with no real height would be told to the mesh,
+    // and older arcades would read it as an update to make.
+    // Version 9 (ord packs in the catalog) from [`RULES_V9_HEIGHT`]: the schedule goes from 7 straight to 9.
+    rules: &[(3, 0), (4, 1_000), (5, 2_150), (6, RULES_V6_HEIGHT), (7, RULES_V7_HEIGHT), (9, RULES_V9_HEIGHT)],
     audit_period: AUDIT_PERIOD_BLOCKS,
     blob_window: BLOB_WINDOW,
     blob_temporary: BLOB_TEMPORARY,
@@ -312,7 +379,12 @@ mod tests {
         // Nothing registered on a secret branch can count before the branch is too old (§6.3). Mainnet has no rules
         // version 4, so this holds there at every height; the testnet drops the wait from version 4 (#11).
         assert!(REORG_LIMIT < DRAW_WEIGHT_WAIT);
-        assert!((0..1_000_000).step_by(997).all(|h| REORG_LIMIT < draw_weight_wait(&MAINNET, h)));
+        assert!((0..3_000_000).step_by(997).all(|h| REORG_LIMIT < draw_weight_wait(&MAINNET, h)));
+        // Work stamps on mainnet: about ten years after genesis, at an epoch's start, never before.
+        assert!(!rules_v8(&MAINNET, MAINNET_V8_HEIGHT - 1) && rules_v8(&MAINNET, MAINNET_V8_HEIGHT));
+        assert_eq!(MAINNET_V8_HEIGHT % EPOCH_BLOCKS, 0);
+        let years = (MAINNET_V8_HEIGHT * BLOCK_SECONDS) as f64 / (365.25 * 86_400.0);
+        assert!((9.99..10.0).contains(&years), "{years}");
         let v4 = Net { rules: &[(3, 0), (4, 500)], ..TESTNET };
         assert_eq!((draw_weight_wait(&v4, 499), draw_weight_wait(&v4, 500)), (DRAW_WEIGHT_WAIT, 0));
         // The draw seed's proof of time ends before the epoch it is for begins (§6.1).
@@ -333,12 +405,35 @@ mod tests {
         // Version 6 on the testnet from its constant, after version 5.
         assert_eq!(TESTNET.rules_at(RULES_V6_HEIGHT - 1), 5);
         assert!(!rules_v6(&TESTNET, RULES_V6_HEIGHT - 1) && rules_v6(&TESTNET, RULES_V6_HEIGHT));
-        assert!(!rules_v6(&MAINNET, u64::MAX));
+        // Mainnet: none of them until version 8's height, ten years in (rules versions add up, §14.27).
+        assert!(!rules_v6(&MAINNET, MAINNET_V8_HEIGHT - 1) && rules_v6(&MAINNET, MAINNET_V8_HEIGHT));
         // Version 7 after version 6, at a height not next to an epoch's end.
         assert!(RULES_V6_HEIGHT < RULES_V7_HEIGHT && !(80..100).contains(&(RULES_V7_HEIGHT % 100)));
         assert_eq!(TESTNET.rules_at(RULES_V7_HEIGHT - 1), 6);
         assert!(!rules_v7(&TESTNET, RULES_V7_HEIGHT - 1) && rules_v7(&TESTNET, RULES_V7_HEIGHT));
-        assert!(!rules_v7(&MAINNET, u64::MAX));
+        assert!(!rules_v7(&MAINNET, MAINNET_V8_HEIGHT - 1));
+        // Version 9 (ord packs) doesn't switch on version 8 (work stamps): only a schedule's own 8 does.
+        let v9 = Net { rules: &[(3, 0), (4, 1_000), (7, 2_000), (9, 3_000)], ..TESTNET };
+        assert!(rules_v9(&v9, 3_000) && !rules_v8(&v9, 3_000) && !rules_v8(&v9, 1_000_000));
+        let v8_9 = Net { rules: &[(3, 0), (8, 2_000), (9, 3_000)], ..TESTNET };
+        assert!(rules_v8(&v8_9, 2_000) && rules_v8(&v8_9, 3_000) && !rules_v9(&v8_9, 2_999));
+        // The testnet's own schedule: 9 from its constant, straight after 7, and never 8 (work stamps are not
+        // scheduled there); the versions before keep their heights.
+        assert_eq!(TESTNET.rules, &[(3, 0), (4, 1_000), (5, 2_150), (6, 2_725), (7, 4_247), (9, 13_000)]);
+        assert_eq!(RULES_V9_HEIGHT, 13_000);
+        assert!(RULES_V7_HEIGHT < RULES_V9_HEIGHT && !(80..100).contains(&(RULES_V9_HEIGHT % 100)));
+        assert_eq!((TESTNET.rules_at(RULES_V9_HEIGHT - 1), TESTNET.rules_at(RULES_V9_HEIGHT), TESTNET.rules_at(u64::MAX)), (7, 9, 9));
+        assert!(!rules_v9(&TESTNET, RULES_V9_HEIGHT - 1) && rules_v9(&TESTNET, RULES_V9_HEIGHT) && rules_v9(&TESTNET, u64::MAX));
+        assert!((0..2_000_000u64).step_by(7).chain([RULES_V9_HEIGHT - 1, RULES_V9_HEIGHT, RULES_V9_HEIGHT + 1, MAINNET_V8_HEIGHT, u64::MAX]).all(|h| !rules_v8(&TESTNET, h)));
+        for (v, from) in [(3u32, 0u64), (4, 1_000), (5, 2_150), (6, RULES_V6_HEIGHT), (7, RULES_V7_HEIGHT)] {
+            assert_eq!(TESTNET.rules_at(from), v);
+            assert!(from == 0 || TESTNET.rules_at(from - 1) == v - 1);
+        }
+        assert!(rules_v4(&TESTNET, 1_000) && !rules_v4(&TESTNET, 999) && rules_v5(&TESTNET, 2_150) && !rules_v5(&TESTNET, 2_149));
+        assert!([rules_v4, rules_v5, rules_v6, rules_v7].iter().all(|f| f(&TESTNET, RULES_V9_HEIGHT) && f(&TESTNET, RULES_V9_HEIGHT - 1)));
+        // Mainnet's schedule is as it was: no version 9 at any height, work stamps from their own height only.
+        assert_eq!(MAINNET.rules, &[(2, 0), (8, MAINNET_V8_HEIGHT)]);
+        assert!([0, RULES_V9_HEIGHT, MAINNET_V8_HEIGHT, u64::MAX].iter().all(|h| !rules_v9(&MAINNET, *h)));
         // Every version scheduled on the real networks is one this arcade knows.
         for n in [MAINNET, TESTNET] {
             assert!(n.rules.iter().all(|(v, _)| *v <= RULES_KNOWN));

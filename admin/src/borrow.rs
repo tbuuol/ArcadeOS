@@ -480,6 +480,12 @@ pub fn call_pick(net: &str, calls: &[(String, Value)], skip: &[String], prefer: 
                     });
                 }
                 if let Some(e) = bad {
+                    // ein ARCADE-Block nach neueren Regeln, als dieser Admin kennt: unser veralteter Stand, kein
+                    // Fehler des Teilers -> keine Strafe; die anderen Teiler wuerden dasselbe schicken
+                    if e.contains("newer rules") {
+                        newer_rules(&answers);
+                        return Err(format!("{}: {e}", l.name));
+                    }
                     fail(&peer, LIED);
                     st().lock().unwrap().refused += 1;
                     crate::log(&format!("leihen: falsche Antwort von {} auf {net}: {e}", &peer[..16]));
@@ -498,6 +504,24 @@ pub fn call_pick(net: &str, calls: &[(String, Value)], skip: &[String], prefer: 
         }
     }
     Err(if tried.is_empty() { format!("no linked arcade shares {}", l.name) } else { format!("no arcade sharing {} answered ({})", l.name, tried.join("; ")) })
+}
+
+/// Ein geliehener ARCADE-Block ist nach einer Regel-Version gemacht, die dieser Admin nicht kennt (arcade_arc
+/// RULES_KNOWN): eine Log-Zeile je Version (die Version steht in den ersten 4 Bytes des Blocks, little-endian).
+fn newer_rules(answers: &[Value]) {
+    static SEEN: OnceLock<Mutex<Vec<u32>>> = OnceLock::new();
+    let known = arcade_arc::params::RULES_KNOWN;
+    let v = answers
+        .iter()
+        .filter_map(|a| a["r"].as_str()?.get(..8).and_then(|s| hex::decode(s).ok()))
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .find(|v| *v > known)
+        .unwrap_or(0);
+    let mut seen = SEEN.get_or_init(Default::default).lock().unwrap();
+    if !seen.contains(&v) {
+        seen.push(v);
+        crate::log(&format!("ARCADE: Regel-Version {v} unbekannt (dieser Admin kennt bis {known}), Update noetig"));
+    }
 }
 
 /// Die Schwierigkeits-Regel der Arcades (MAX_EASIER, arcade-chain too_easy: mit den Ausnahmen fuer Testnetze und

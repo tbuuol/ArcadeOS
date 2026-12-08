@@ -42,6 +42,7 @@ use crate::merkle::{self, Hash};
 use crate::params::{self, Net};
 use crate::script;
 use crate::sloth;
+use crate::stamps::{self, Lane, Stamp};
 use crate::tagged;
 use arcade_chain::Hash256;
 use crate::vrf;
@@ -170,11 +171,13 @@ pub const STAMP_BITS: u32 = 20;
 /// How far back a commit's anchor block may be.
 pub const ANCHOR_AGE: u64 = 100;
 
-/// Who pay accrues to: a genesis holder's address, or an owner key.
+/// Who pay accrues to: a genesis holder's address, an owner key, or (rules version 8) the address work stamps paid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Earner {
     Genesis(Payout),
     Owner(Key),
+    /// A work stamp's payout address (§14.27): paid at its turn, as a genesis holder is, with no audit.
+    Work(Payout),
 }
 
 impl Earner {
@@ -182,6 +185,7 @@ impl Earner {
         match self {
             Earner::Genesis(p) => [&[0u8][..], p].concat(),
             Earner::Owner(k) => [&[1u8][..], k].concat(),
+            Earner::Work(p) => [&[2u8][..], p].concat(),
         }
     }
 }
@@ -434,12 +438,15 @@ pub struct Registry {
     silenced: BTreeMap<Key, u64>,
     /// Open reveal demands, by id.
     demands: BTreeMap<Hash, Demand>,
+    /// Work stamps (rules version 8, §14.27).
+    work: stamps::Work,
 }
 
 pub struct Undo {
     pot: u64,
     catalog: catalog::Undo,
     ops: Vec<Op>,
+    work: stamps::WorkUndo,
 }
 
 /// The weights as the catalog counts with them (taken before the block's own items).
@@ -542,6 +549,7 @@ impl Registry {
             challenges: BTreeMap::new(),
             silenced: BTreeMap::new(),
             demands: BTreeMap::new(),
+            work: stamps::Work::default(),
         })
     }
 
@@ -707,7 +715,7 @@ impl Registry {
         }
         for (key, amount) in due {
             let pay = match key.1 {
-                Earner::Genesis(pay) => pay,
+                Earner::Genesis(pay) | Earner::Work(pay) => pay,
                 Earner::Owner(k) => {
                     turned.insert(k);
                     match self.audits_passed(&k) {
@@ -1006,8 +1014,10 @@ impl Registry {
         let before = std::mem::replace(&mut self.catalog, catalog);
         let pot_before = self.pot;
         let mut ops = Vec::new();
+        let mut stamped: Vec<(Lane, Payout, Hash)> = Vec::new();
         for item in items {
             let r = match item {
+                Item::Stamp(st) => self.stamp_item(st, height, &stamped).map(|x| stamped.push(x)),
                 Item::CatalogEntry(_) | Item::Attest(_) => Ok(()),
                 Item::RegCommit(c) => self.commit_item(c, height, &mut ops),
                 Item::RegProof(p) => self.proof_item(p, height, &mut ops),
@@ -1031,7 +1041,49 @@ impl Registry {
                 return Err(e);
             }
         }
+        self.work.take(height, &stamped);
         Ok((cu, ops))
+    }
+
+    /// A work stamp (§14.27), against the branch before this block and the stamps before it in the block: rules
+    /// version 8; its form; mined on one of the branch's last [`params::STAMP_WINDOW`] blocks; not in the branch yet;
+    /// a place left for its lane in the block; the lane's work. What it adds: (lane, payout, id).
+    fn stamp_item(&self, s: &Stamp, height: u64, before: &[(Lane, Payout, Hash)]) -> Result<(Lane, Payout, Hash), BlockError> {
+        if !params::rules_v8(&self.net, height) {
+            return Err(no("stamp: before rules version 8"));
+        }
+        s.form(&self.net).map_err(no)?;
+        let prev = s.prev();
+        let first = height.saturating_sub(params::STAMP_WINDOW).max(1);
+        if !(first..height).any(|h| self.block_at(h).is_some_and(|(id, _)| id == prev)) {
+            return Err(no("stamp: not mined on one of the branch's last blocks"));
+        }
+        let id = s.id();
+        if self.work.seen(&id) || before.iter().any(|b| b.2 == id) {
+            return Err(no("stamp: in the branch already"));
+        }
+        if self.work.in_block(height, s.lane) + before.iter().filter(|b| b.0 == s.lane).count() >= params::MAX_STAMPS_PER_LANE {
+            return Err(no("stamp: its lane's places in the block are taken"));
+        }
+        // Out of memory for RandomX's cache is this arcade's trouble, not the block's: wait instead of refusing it.
+        let h = s.hash(&self.rx_key(height)).ok_or(BlockError::Waiting("RandomX couldn't run here"))?;
+        if !stamps::meets(&h, self.work.bits(&self.net, s.lane)) {
+            return Err(no("stamp: not enough work for its lane"));
+        }
+        Ok((s.lane, s.payout(), id))
+    }
+
+    /// The RandomX key for stamps in the block at `height` ([`stamps::rx_key_height`]).
+    pub fn rx_key(&self, height: u64) -> Hash {
+        match self.block_at(stamps::rx_key_height(height)) {
+            Some((id, _)) => id.0,
+            None => stamps::rx_genesis_key(&self.net),
+        }
+    }
+
+    /// The work stamps' state on this branch.
+    pub fn work(&self) -> &stamps::Work {
+        &self.work
     }
 
     fn commit_item(&mut self, c: &RegCommit, height: u64, ops: &mut Vec<Op>) -> Result<(), BlockError> {
@@ -1710,6 +1762,7 @@ impl Storage for Registry {
 
     fn undo(&mut self, u: Self::Undo) {
         self.blocks.pop();
+        self.work.undo(u.work);
         self.take_back(u.ops);
         self.catalog.undo(u.catalog);
         self.pot = u.pot;
@@ -1719,6 +1772,7 @@ impl Storage for Registry {
 impl Registry {
     fn step(&mut self, items: &[Item], at: &Applied) -> Result<Undo, BlockError> {
         let before = self.pot;
+        let mut work = self.work.mark();
         let release = self.release_at(at.height);
         let mut ops = Vec::new();
         for op in release.ops {
@@ -1748,10 +1802,20 @@ impl Registry {
                 self.pot = 0;
             }
         }
+        // Work stamps (rules 8): at an epoch's end each lane's pot to its stamps' addresses, paid at their turns; then the
+        // block mints each lane's share, on top of the 50.
+        if params::rules_v8(&self.net, at.height) {
+            for (pay, amount) in self.work.end_block(&self.net, at.height, &mut work) {
+                let e = Earner::Work(pay);
+                let key = (turn(&self.net, &e), e);
+                let now = self.accrued.get(&key).copied().unwrap_or(0) + amount;
+                self.put(Op::Accrued(key, Some(now)), &mut ops);
+            }
+        }
         // Fees join the pot with the block reward (§14.18), but the writer's own share its coinbase paid (rules 2).
         self.pot += params::BLOCK_REWARD - at.writer_paid + at.fees;
         self.blocks.push((at.id, at.seed));
-        Ok(Undo { pot: before, catalog, ops })
+        Ok(Undo { pot: before, catalog, ops, work })
     }
 }
 
@@ -1950,6 +2014,95 @@ mod tests {
                 assert_eq!(shares(&three(w), pot).iter().sum::<u64>(), pot, "{pot} {w:?}");
             }
         }
+    }
+
+    /// A stamp in `lane` on `prev`, mined to `bits`, paying `to`; `extra` tells stamps apart.
+    fn stamp(net: &Net, lane: Lane, prev: &Hash256, bits: u32, rx: &Hash, to: &Payout, extra: u32) -> Stamp {
+        let mut body = stamps::body_head(net, lane, to);
+        body.extend_from_slice(&extra.to_le_bytes());
+        let root = arcade_chain::hash::sha256d(&body);
+        (0..).map(|nonce| stamps::header(0x2000_0000, prev, &root, 1_700_000_000, bits, nonce)).find(|h| stamps::meets(&stamps::work_hash(lane, h, rx).unwrap(), bits)).map(|header| Stamp { lane, header, body }).unwrap()
+    }
+
+    #[test]
+    fn work_stamps_are_checked_shared_by_lane_paid_at_their_turns_and_taken_back() {
+        // Rules version 8 from block 5; a short block time starts every lane at 2^10 hashes.
+        const V8: Net = Net { rules: &[(3, 0), (8, 5)], block_seconds: 5, ..TESTNET };
+        let mut r = Registry::new(&V8, &[(key(1).1, 1 << 30, pay(1))], 1).unwrap();
+        let step = |r: &mut Registry, h: u64, items: &[Item]| r.step(items, &at(h));
+        for h in 1..=4 {
+            step(&mut r, h, &[]).unwrap();
+        }
+        let tip = |r: &Registry, h: u64| r.block_at(h).unwrap().0;
+        let mk = |r: &Registry, lane: Lane, on: u64, height: u64, to: Payout, extra: u32| {
+            Item::Stamp(stamp(&V8, lane, &tip(r, on), r.work().bits(&V8, lane), &r.rx_key(height), &to, extra))
+        };
+        let refused = |r: &Registry, i: &Item, h: u64| r.clone().items(std::slice::from_ref(i), h).err();
+        // Before version 8, no stamp.
+        assert_eq!(refused(&r, &mk(&r, Lane::Sha256d, 4, 4, pay(2), 0), 4), Some(no("stamp: before rules version 8")));
+        // Block 5: one stamp in each lane, on block 4.
+        let five = [mk(&r, Lane::Scrypt, 4, 5, pay(2), 1), mk(&r, Lane::Sha256d, 4, 5, pay(2), 2), mk(&r, Lane::RandomX, 4, 5, pay(3), 3)];
+        step(&mut r, 5, &five).unwrap();
+        assert_eq!(r.work().tally.len(), 3);
+        // The same stamp again, one on a block too far back, one without the work, another network's: refused.
+        assert_eq!(refused(&r, &five[1], 6), Some(no("stamp: in the branch already")));
+        for h in 6..=8 {
+            step(&mut r, h, &[]).unwrap();
+        }
+        assert_eq!(refused(&r, &mk(&r, Lane::Sha256d, 1, 8, pay(2), 4), 8), Some(no("stamp: not mined on one of the branch's last blocks")));
+        let Item::Stamp(mut weak) = mk(&r, Lane::Sha256d, 7, 8, pay(2), 5) else { unreachable!() };
+        let bits = r.work().bits(&V8, Lane::Sha256d);
+        while stamps::meets(&weak.hash(&[0; 32]).unwrap(), bits) {
+            weak.header[79] = weak.header[79].wrapping_add(1);
+        }
+        assert_eq!(refused(&r, &Item::Stamp(weak), 8), Some(no("stamp: not enough work for its lane")));
+        let other = Net { tag: b"ARCADE/other", ..V8 };
+        let Item::Stamp(o) = mk(&r, Lane::Sha256d, 7, 8, pay(2), 6) else { unreachable!() };
+        let mut body = stamps::body_head(&other, Lane::Sha256d, &pay(2));
+        body.extend_from_slice(&o.body[stamps::BODY_FIXED..]);
+        assert_eq!(refused(&r, &Item::Stamp(Stamp { body, ..o }), 8), Some(no("stamp: not this network's")));
+        // A lane takes MAX_STAMPS_PER_LANE a block; the others still have room.
+        let mut full: Vec<Item> = (0..params::MAX_STAMPS_PER_LANE as u32).map(|i| mk(&r, Lane::Sha256d, 8, 9, pay(2), 100 + i)).collect();
+        let mut c = r.clone();
+        c.items(&full, 9).unwrap();
+        assert_eq!(refused(&c, &mk(&r, Lane::Sha256d, 8, 9, pay(2), 200), 9), Some(no("stamp: its lane's places in the block are taken")));
+        assert_eq!(refused(&c, &mk(&r, Lane::Scrypt, 8, 9, pay(2), 201), 9), None);
+        // A block with stamps taken back leaves the work as it was.
+        full.truncate(2);
+        let before = r.work().clone();
+        let u = step(&mut r, 9, &full).unwrap();
+        assert_ne!(r.work(), &before);
+        Storage::undo(&mut r, u);
+        assert_eq!(r.work(), &before);
+        for h in 9..100 {
+            step(&mut r, h, &[]).unwrap();
+        }
+        // Block 100 ends the epoch: each lane's pot (95 blocks, 5 to 99) goes to its stamps; then it mints again.
+        let lane = params::STAMP_LANE_REWARD;
+        let u = step(&mut r, 100, &[]).unwrap();
+        assert_eq!(r.accrued_of(&Earner::Work(pay(2))), 2 * 95 * lane);
+        assert_eq!(r.accrued_of(&Earner::Work(pay(3))), 95 * lane);
+        assert!(r.work().tally.is_empty() && r.work().lanes.iter().all(|l| l.pot == lane));
+        // One stamp in an epoch is too few: the lane eases, but never past where it started.
+        assert!(Lane::ALL.iter().all(|&l| r.work().bits(&V8, l) == stamps::start_bits(&V8, l)));
+        // Taking block 100 back takes the shares back too.
+        let mut back = r.clone();
+        Storage::undo(&mut back, u);
+        assert_eq!((back.accrued_of(&Earner::Work(pay(2))), back.work().tally.len()), (0, 3));
+        // Each address is paid once, at its turn, with no audit, in the coinbase as genesis holders are.
+        let mut paid = Vec::new();
+        for h in 101..=100 + P {
+            for (amount, script) in r.payouts(h) {
+                if script == script::pay_to(&V8, &pay(2)).unwrap() {
+                    paid.push((h, amount));
+                }
+            }
+            step(&mut r, h, &[]).unwrap();
+        }
+        assert_eq!(paid.len(), 1);
+        assert_eq!(paid[0].0 % P, turn(&V8, &Earner::Work(pay(2))));
+        assert_eq!(paid[0].1, 2 * 95 * lane);
+        assert_eq!(r.accrued_of(&Earner::Work(pay(2))), 0);
     }
 
     fn at(h: u64) -> Applied {

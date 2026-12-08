@@ -576,6 +576,8 @@ pub enum Item {
     TxAnswer(TxAnswer),
     RevealDemand(RevealDemand),
     RevealAnswer(RevealAnswer),
+    /// Rules version 8 (§14.27): work on a recent block in one of three lanes.
+    Stamp(crate::stamps::Stamp),
 }
 
 /// A reveal demand (§2.4): the holders of a listed segment must show `count` of its leaves from `first` (at most
@@ -747,6 +749,7 @@ pub const TAG_REVEAL_ANSWER: u8 = 0x12;
 pub const TAG_REVEAL_DEMAND: u8 = 0x65;
 pub const TAG_BAD_COINS: u8 = 0x66;
 pub const TAG_BAD_ORD: u8 = 0x67;
+pub const TAG_STAMP: u8 = 0x70;
 
 impl Item {
     pub fn tag(&self) -> u8 {
@@ -767,10 +770,11 @@ impl Item {
             Item::TxAnswer(_) => TAG_TX_ANSWER,
             Item::RevealDemand(_) => TAG_REVEAL_DEMAND,
             Item::RevealAnswer(_) => TAG_REVEAL_ANSWER,
+            Item::Stamp(_) => TAG_STAMP,
         }
     }
 
-    /// The item's place in the section's order: 1 (first) to 6.
+    /// The item's place in the section's order: 1 (first) to 7.
     pub fn group(&self) -> u8 {
         self.tag() >> 4
     }
@@ -860,6 +864,7 @@ impl Item {
                 o.extend_from_slice(&x.demand);
                 put_run(&mut o, &x.run);
             }
+            Item::Stamp(x) => x.encode(&mut o),
             Item::TxAnswer(x) => {
                 o.extend_from_slice(&x.challenge);
                 o.extend_from_slice(&x.at.to_le_bytes());
@@ -928,6 +933,10 @@ impl Item {
     pub fn decode(r: &mut Reader) -> Result<Item, BlockError> {
         let tag = r.u8()?;
         let payload = r.var_bytes()?;
+        if tag == TAG_STAMP {
+            // A stamp's body runs to the payload's end.
+            return crate::stamps::Stamp::decode(payload).map(Item::Stamp).ok_or(BlockError::Invalid("a stamp doesn't read"));
+        }
         let p = &mut Reader::new(payload);
         let item = match tag {
             TAG_AUDIT_OPENING => {
@@ -1305,6 +1314,7 @@ impl Block {
             (4, params::MAX_VERDICTS, "serving verdicts"),
             (5, params::MAX_REGISTRATION_COMMITS, "registration commits"),
             (6, params::MAX_CATALOG_ITEMS, "catalog items"),
+            (7, params::MAX_STAMPS_PER_LANE * crate::stamps::LANES, "work stamps"),
         ] {
             if counts[group] > limit {
                 return Err(BlockError::ItemLimit(what));

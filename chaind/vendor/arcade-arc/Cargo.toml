@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 description = "The ARCADE chain: sealing, audits and consensus rules (docs/ARCADECHAIN.md)"
+# Vendored unchanged from arcade-v1 (MIT) crates/arcade-arc, commit 44c31fae (2026-12-07, rules version 9),
+# fetched with git clone from the Arcade Git repository @strawberry/arcade-v1. Local deviations: this manifest, and
+# src/store.rs chain_params() without the ChainParams fields slip44_coin_type, min_chain_work, init_checkpoint
+# (our vendored arcade-chain does not have them).
 
 [dependencies]
 arcade-chain = { path = "../arcade-chain" }
@@ -14,10 +18,11 @@ num-traits = "0.2"
 secp256k1 = { version = "0.29", features = ["global-context"] }
 sha2 = "0.11.1"
 thiserror = "1"
+# The CPU lane of work stamps (§14.27): RandomX, as Monero and Tari use it (BSD-3-Clause). Builds tevador's C++ with CMake.
+randomx-rs = "1.6"
 # The real proof of time (§6.2): Chia's class-group VDF with Wesolowski proofs (Apache-2.0). Builds Chia's C++ with
 # CMake and links GMP (Linux: libgmp-dev; Windows: the crate's own MPIR).
 chiavdf = { version = "=1.2.3", optional = true }
 
 [features]
 vdf = ["dep:chiavdf"]
-

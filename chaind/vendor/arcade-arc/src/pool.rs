@@ -96,6 +96,17 @@ pub struct Waiting {
     pub blobs: Vec<(crate::merkle::Hash, u64)>,
 }
 
+/// Who sent a transaction, for a writer's turns between senders ([`Pool::pick_fair`]): the key that signed its first
+/// input (a P2PKH spend ends with the public key), else the transaction's own id (a sender of its own). Sending
+/// under many keys gets round it; a price that moves with demand is what answers that (docs/BLOBSPACE.md step 3).
+pub fn sender_of(tx: &Tx) -> Vec<u8> {
+    let sig = tx.inputs.first().map(|i| i.script_sig.as_slice()).unwrap_or(&[]);
+    match sig.len().checked_sub(34) {
+        Some(at) if sig[at] == 33 => sig[at + 1..].to_vec(),
+        _ => tx.txid.0.to_vec(),
+    }
+}
+
 impl Waiting {
     fn bytes(&self) -> usize {
         self.tx.raw.len()
@@ -471,17 +482,36 @@ impl Pool {
     /// [`Pool::pick`] within a blob budget too: `new` says which of a transaction's blobs the chain hasn't got yet
     /// (each counted once, however many transactions name it).
     pub fn pick_with(&self, max_bytes: usize, max_blob_bytes: usize, new: &dyn Fn(&crate::merkle::Hash) -> bool) -> (Vec<Tx>, u64) {
+        self.pick_fair(max_bytes, max_blob_bytes, new, &HashMap::new())
+    }
+
+    /// [`Pool::pick_with`], with turns between senders for the blob budget. A block takes few blobs (4 MB), so by fee
+    /// per byte alone one sender with many waiting could take every block while it kept sending (2026-12-04: one
+    /// repository's packs held the ARCADE testnet's blob space for hours; another sender's pack never got a block).
+    /// `served` is how many new blob bytes each sender ([`sender_of`]) got in the blocks before this one: the sender
+    /// that got least goes first, so over those blocks each waiting sender gets about the same. Transactions that
+    /// bring no new blob are picked as before, by fee per byte. A writer's own choice; no rule of the chain.
+    pub fn pick_fair(&self, max_bytes: usize, max_blob_bytes: usize, new: &dyn Fn(&crate::merkle::Hash) -> bool, served: &HashMap<Vec<u8>, u64>) -> (Vec<Tx>, u64) {
         let mut blob_ids: HashSet<crate::merkle::Hash> = HashSet::new();
         let mut upgraded: HashSet<crate::merkle::Hash> = HashSet::new();
         let mut blob_bytes = 0usize;
+        // What each sender has had: in the blocks before, plus in this one as it fills.
+        let mut had: HashMap<Vec<u8>, u64> = served.clone();
+        let brings = |w: &Waiting| w.blobs.iter().any(|b| new(&b.0));
+        let by_rate = |a: &&Waiting, b: &&Waiting| (b.fee as u128 * a.bytes() as u128).cmp(&(a.fee as u128 * b.bytes() as u128)).then(a.seq.cmp(&b.seq));
         let mut best: Vec<&Waiting> = self.txs.values().collect();
-        best.sort_unstable_by(|a, b| (b.fee as u128 * a.bytes() as u128).cmp(&(a.fee as u128 * b.bytes() as u128)).then(a.seq.cmp(&b.seq)));
         let mut picked: HashSet<Hash256> = HashSet::new();
         let (mut txs, mut fees, mut bytes, mut checks) = (Vec::new(), 0u64, 0usize, 0u32);
-        // A transaction passed over because a parent wasn't in yet gets another turn; a row
-        // is at most MAX_ROW long, so that many turns reach everyone.
-        for _ in 0..MAX_ROW {
+        // A transaction passed over because a parent wasn't in yet, or because its sender had its turn, gets another
+        // turn; each turn adds at least one or is the last.
+        loop {
+            // Those bringing a new blob: the sender that has had least first; then, and for all others, the best paying.
+            best.sort_by(|a, b| {
+                let turn = |w: &Waiting| if brings(w) { had.get(&sender_of(&w.tx)).copied().unwrap_or(0) } else { 0 };
+                turn(a).cmp(&turn(b)).then_with(|| by_rate(a, b))
+            });
             let mut added = false;
+            let mut this_turn: HashSet<Vec<u8>> = HashSet::new();
             for w in &best {
                 if picked.contains(&w.tx.txid) || bytes + w.bytes() > max_bytes || checks + w.checks > MAX_SIG_CHECKS {
                     continue;
@@ -493,6 +523,11 @@ impl Pool {
                 if blob_bytes + more > max_blob_bytes {
                     continue;
                 }
+                // One transaction with new blobs per sender per turn.
+                let sender = (more > 0).then(|| sender_of(&w.tx));
+                if sender.as_ref().is_some_and(|s| this_turn.contains(s)) {
+                    continue;
+                }
                 // A blob is upgraded once in a block (rules version 6; the pool takes one upgrade of each anyway).
                 let ups = crate::blob::upgrades(&w.tx);
                 if ups.iter().any(|u| upgraded.contains(u)) {
@@ -501,6 +536,10 @@ impl Pool {
                 upgraded.extend(ups);
                 blob_bytes += more;
                 blob_ids.extend(w.blobs.iter().filter(|b| new(&b.0)).map(|b| b.0));
+                if let Some(s) = sender {
+                    *had.entry(s.clone()).or_insert(0) += more as u64;
+                    this_turn.insert(s);
+                }
                 picked.insert(w.tx.txid);
                 bytes += w.bytes();
                 checks += w.checks;
@@ -847,6 +886,63 @@ mod tests {
         let declared: u64 = txs.iter().flat_map(blob::records).map(|r| r.len).sum();
         assert_eq!(txs.len(), 2, "one 3 MB and the 1 MB one: at the cap exactly");
         assert_eq!(declared, max);
+    }
+
+    /// Turns between senders for a block's blob space: one sender with many packs waiting, paying more, and another
+    /// with one. By fee alone the first takes every block. With turns, the sender that got least in the blocks before
+    /// goes first, so the second gets the next block; with nothing known of either, the best paying still goes first.
+    #[test]
+    fn a_block_gives_its_blob_space_to_the_sender_that_has_had_least() {
+        use crate::blob::{self, Class, Encoding, Record, MAX_BLOB_BYTES};
+        let (sk1, pk1) = key(1);
+        let (sk2, pk2) = key(2);
+        let mut coins = held(4);
+        let other = |n: u32| OutPoint { txid: Hash256([0x22; 32]), vout: n };
+        coins.insert(other(0), Coin { value: 10 * COIN, script: p2pkh(&pk2), height: 1, coinbase: false });
+        coins.insert(other(1), Coin { value: 10 * COIN, script: p2pkh(&pk2), height: 1, coinbase: false });
+        let rec = |seed: u8, len: u64| Record { root: [seed; 32], len, class: Class::Temporary, encoding: Encoding::Plain, kind: "x".into() };
+        let blob_tx = |from: OutPoint, r: &Record, extra: u64, sk: &SecretKey, pk: &[u8]| {
+            let fee = blob::fee_at(&TESTNET_V6, HEIGHT, &[(r.class, r.len)]) + COIN / 100 + extra;
+            pay(&[from], vec![(0, r.script()), (10 * COIN - fee, p2pkh(pk))], sk, pk)
+        };
+        let none = |_: &crate::merkle::Hash| None;
+        let new = |_: &crate::merkle::Hash| true;
+        let mut pool = Pool::new(MAX_POOL_BYTES);
+        // Key 1: four packs of 3 MB, each paying a little more than it must. Key 2: one pack of 2 MB and a plain payment.
+        let big: Vec<Tx> = (0..4).map(|n| blob_tx(point(n), &rec(10 + n as u8, 3_000_000), COIN / 10, &sk1, &pk1)).collect();
+        for t in &big {
+            pool.add_with(t.clone(), &coins, HEIGHT, &TESTNET_V6, &none).unwrap();
+        }
+        let small = blob_tx(other(0), &rec(50, 2_000_000), 0, &sk2, &pk2);
+        pool.add_with(small.clone(), &coins, HEIGHT, &TESTNET_V6, &none).unwrap();
+        let plain = pay(&[other(1)], vec![(10 * COIN - COIN / 100, p2pkh(&pk2))], &sk2, &pk2);
+        pool.add_with(plain.clone(), &coins, HEIGHT, &TESTNET_V6, &none).unwrap();
+        assert_ne!(sender_of(&big[0]), sender_of(&small));
+        assert_eq!(sender_of(&small), sender_of(&plain), "the key, whatever the transaction");
+        assert_eq!(sender_of(&small), pk2.to_vec());
+        let ids = |txs: &[Tx]| txs.iter().map(|t| t.txid).collect::<HashSet<_>>();
+
+        // Nothing known of either: the best paying pack (key 1's), and the 2 MB one doesn't fit beside it.
+        let (txs, _) = pool.pick_with(1_000_000, MAX_BLOB_BYTES, &new);
+        assert!(ids(&txs).contains(&plain.txid), "a plain payment is never held up");
+        assert!(!ids(&txs).contains(&small.txid) && txs.iter().filter(|t| big.iter().any(|b| b.txid == t.txid)).count() == 1);
+
+        // Key 1 got 3 MB in the block before: key 2's pack goes first now, and no 3 MB pack fits beside it.
+        let served: HashMap<Vec<u8>, u64> = [(sender_of(&big[0]), 3_000_000u64)].into_iter().collect();
+        let (txs, _) = pool.pick_fair(1_000_000, MAX_BLOB_BYTES, &new, &served);
+        assert_eq!(ids(&txs), [small.txid, plain.txid].into_iter().collect());
+
+        // Key 2 has had as much or more: key 1's turn again.
+        let served: HashMap<Vec<u8>, u64> = [(sender_of(&big[0]), 3_000_000u64), (sender_of(&small), 4_000_000u64)].into_iter().collect();
+        let (txs, _) = pool.pick_fair(1_000_000, MAX_BLOB_BYTES, &new, &served);
+        assert!(!ids(&txs).contains(&small.txid) && ids(&txs).contains(&plain.txid));
+
+        // In one block with room for several: one each per turn, then round again (8 MB: key 2's and two of key 1's).
+        let (txs, _) = pool.pick_fair(1_000_000, 8_000_000, &new, &HashMap::new());
+        assert!(ids(&txs).contains(&small.txid));
+        assert_eq!(txs.iter().filter(|t| big.iter().any(|b| b.txid == t.txid)).count(), 2);
+        // Whatever is picked makes a block the coin rules take.
+        block_holds(&pool, &coins, 1_000_000);
     }
 
     #[test]
