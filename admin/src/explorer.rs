@@ -6,14 +6,14 @@
 //! Nur oeffentliche Daten der Chains, nur Lesen, ohne Anmeldung (CORS * wie das uebrige /r/).
 //!
 //! Eigener Code. Quellen:
-//!   - Pepecoin-Testnet (Heimat bis 2026-12; mit Kotia als Heimat nicht mehr in der Liste): die Kettenquelle des Admins (rpc(), geliehen und geprueft, chain.rs), Coins aus utxo.rs.
 //!   - Kotia, Litecoin, Litecoin-Testnet, Bitcoin, Bitcoin-Testnet: chaind-ng am Lese-Port (nur Lesen, ohne Cookie).
+//!     (Pepecoin Testnet war die Heimat-Quelle; seit ARCADE die Heimat ist, nicht mehr in der Liste. @names leben auf
+//!     ARCADE und werden hier nicht gezeigt.)
 //!
 //! Gebaut sind summary, blocks, block, tx, address, mempool, search (und chains). Inschriften, Tokens, Namen, Maps und
 //! das Arcade-Ledger nicht: es werden keine Indexe gemeldet, die App blendet diese Seiten dann selbst aus.
 //! Grenzen (offen gesagt): chaind hat keinen Index txid -> Block. Eine Transaktion wird gefunden, wenn sie in einem hier
-//! schon gelesenen Block oder in den letzten Bloecken steht (Pepecoin-Testnet: immer, die Kettenquelle kennt sie);
-//! Wartende zeigt chaind nur mit Groesse und Gebuehr. Adressen: Guthaben aus den unverbrauchten Coins, kein Verlauf.
+//! schon gelesenen Block oder in den letzten Bloecken steht; Wartende zeigt chaind nur mit Groesse und Gebuehr. Adressen: Guthaben aus den unverbrauchten Coins, kein Verlauf.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -26,14 +26,13 @@ use crate::App;
 
 type R = Result<Value, String>;
 
-/// Ketten des Explorers: (Schluessel der App, Netz in wallets.rs, Einheit, Quelle: None = Heimat, sonst chaind-Lese-Port)
-const CHAINS: &[(&str, &str, &str, Option<&str>)] = &[
-    ("peptest", "test", "tPEP", None),
-    ("kot", "kot", "KOT", Some("127.0.0.1:44884")),
-    ("ltc", "ltc", "LTC", Some("127.0.0.1:9334")),
-    ("ltctest", "ltctest", "tLTC", Some("127.0.0.1:19334")),
-    ("btc", "btc", "BTC", Some("127.0.0.1:8334")),
-    ("btctest", "btctest", "tBTC", Some("127.0.0.1:48334")),
+/// Ketten des Explorers: (Schluessel der App, Netz in wallets.rs, Einheit, chaind-Lese-Port)
+const CHAINS: &[(&str, &str, &str, &str)] = &[
+    ("kot", "kot", "KOT", "127.0.0.1:44884"),
+    ("ltc", "ltc", "LTC", "127.0.0.1:9334"),
+    ("ltctest", "ltctest", "tLTC", "127.0.0.1:19334"),
+    ("btc", "btc", "BTC", "127.0.0.1:8334"),
+    ("btctest", "btctest", "tBTC", "127.0.0.1:48334"),
 ];
 
 /// Was die App lesen darf (wie PAGE_READS der Referenz, soweit hier gebaut); alles andere: 404
@@ -46,35 +45,27 @@ const BLOCK_TXS: usize = 500;
 /// gemerkte txid -> Hoehe (je Kette, aus hier gelesenen Bloecken)
 const KNOWN_MOST: usize = 400_000;
 
-struct Ctx<'a> {
-    app: &'a App,
+struct Ctx {
     key: &'static str,
     unit: &'static str,
-    port: Option<&'static str>,
+    port: &'static str,
     p: &'static ChainParams,
 }
 
-impl Ctx<'_> {
+impl Ctx {
     fn call(&self, method: &str, params: Value) -> R {
-        match self.port {
-            Some(port) => crate::wallets::share_rpc(port, method, params),
-            None => crate::rpc(&self.app.cfg, method, params),
-        }
-    }
-    fn home(&self) -> bool {
-        self.port.is_none()
+        crate::wallets::share_rpc(self.port, method, params)
     }
 }
 
-fn ctx<'a>(app: &'a App, key: &str) -> Result<Ctx<'a>, String> {
-    // Kotia als Heimat (Plan Schritt 8): Pepecoin Testnet ist keine Kette dieser Arcade mehr
-    let c = CHAINS.iter().find(|c| c.0 == key && !(c.0 == "peptest" && crate::home::is_kot())).ok_or_else(|| format!("{key} is not a chain on this arcade"))?;
+fn ctx(_app: &App, key: &str) -> Result<Ctx, String> {
+    let c = CHAINS.iter().find(|c| c.0 == key).ok_or_else(|| format!("{key} is not a chain on this arcade"))?;
     // Bitcoin testnet4 steht nicht in der allgemeinen Liste (wie wallets.rs params)
     let p = match c.0 {
         "btctest" => &arcade_chain::params::BITCOIN_TEST4,
         k => arcade_chain::params::by_key(k).filter(|p| p.key == k).ok_or("chain parameters missing")?,
     };
-    Ok(Ctx { app, key: c.0, unit: c.2, port: c.3, p })
+    Ok(Ctx { key: c.0, unit: c.2, port: c.3, p })
 }
 
 /// GET /r/explorer/<name>?args=<json>; None fuer jeden anderen Pfad
@@ -122,7 +113,7 @@ fn answer(app: &App, name: &str, a: &Value) -> R {
     if name == "chains" {
         return Ok(chains(app));
     }
-    let key = a["chain"].as_str().unwrap_or("peptest");
+    let key = a["chain"].as_str().unwrap_or(CHAINS[0].0);
     let x = ctx(app, key)?;
     let s = |k: &str| a[k].as_str().map(str::to_string).or_else(|| a[k].as_u64().map(|n| n.to_string()));
     match name {
@@ -151,10 +142,9 @@ fn chains(app: &App) -> Value {
             .filter_map(|c| {
                 let x = ctx(app, c.0).ok()?;
                 let t = tip(&x).ok();
-                // Heimat: die Chain der @names und Apps (Kotia, sonst Pepecoin Testnet)
-                let home = if crate::home::is_kot() { x.key == "kot" } else { x.home() };
-                Some(json!({"key": x.key, "name": x.p.name, "installed": t.is_some(), "home": home, "borrowed": false,
-                    "indexes": [], "tip": t, "mode": if x.home() { "borrowed and checked" } else { "own node" }}))
+                // die Heimat (ARCADE, @names und Apps) ist keine Kette dieses Explorers
+                Some(json!({"key": x.key, "name": x.p.name, "installed": t.is_some(), "home": false, "borrowed": false,
+                    "indexes": [], "tip": t, "mode": "own node"}))
             })
             .collect(),
     )
@@ -211,12 +201,8 @@ fn remember(key: &'static str, height: u32, b: &Block) {
 fn summary(x: &Ctx) -> R {
     let t = tip(x)?;
     let tip_time = hash_at(x, t).ok().and_then(|h| header(x, &h).ok()).map(|h| h.1);
-    let (count, bytes) = if x.home() {
-        (x.call("getrawmempool", json!([]))?.as_array().map(|a| a.len()).unwrap_or(0), Value::Null)
-    } else {
-        let m = x.call("getmempoolinfo", json!([]))?;
-        (m["size"].as_u64().unwrap_or(0) as usize, m["bytes"].clone())
-    };
+    let m = x.call("getmempoolinfo", json!([]))?;
+    let (count, bytes) = (m["size"].as_u64().unwrap_or(0) as usize, m["bytes"].clone());
     Ok(json!({"chain": x.key, "name": x.p.name, "unit": x.unit, "indexes": [], "tip": t, "tip_time": tip_time,
         "mempool": {"count": count, "bytes": bytes}, "blocks": blocks(x, t + 1, 8), "links": 0}))
 }
@@ -252,19 +238,8 @@ fn block(x: &Ctx, id: &str) -> R {
 
 // ------------------------------------------------------------------ Transaktionen
 
-/// Eine Transaktion und ihre Hoehe (None: wartet); nur hier gelesene Bloecke, die letzten SCAN_BACK, die Heimatquelle
+/// Eine Transaktion und ihre Hoehe (None: wartet); nur hier gelesene Bloecke und die letzten SCAN_BACK
 fn find_tx(x: &Ctx, txid: &Hash256, scan: bool) -> Result<Option<(Tx, Option<u32>)>, String> {
-    if x.home() {
-        let Ok(v) = x.call("getrawtransaction", json!([txid.to_hex(), true])) else { return Ok(None) };
-        let raw = x.call("getrawtransaction", json!([txid.to_hex(), false]))?;
-        let raw = hex::decode(raw.as_str().unwrap_or("")).map_err(|_| "transaction unreadable".to_string())?;
-        let t = Tx::parse_with(&raw, &x.p.format).map_err(|_| "transaction unreadable".to_string())?;
-        let height = match v["blockhash"].as_str() {
-            Some(h) => Some(header(x, h)?.0),
-            None => None,
-        };
-        return Ok(Some((t, height)));
-    }
     let at = known().lock().unwrap().get(&(x.key, txid.0)).copied();
     let in_block = |h: u32| -> Result<Option<(Tx, Option<u32>)>, String> {
         let b = raw_block(x, &hash_at(x, h)?, h)?;
@@ -371,17 +346,10 @@ fn unspent(x: &Ctx, addr: &str, txid: &str, vout: u32) -> Option<bool> {
     Some(coins.iter().any(|c| c["txid"].as_str() == Some(txid) && c["vout"].as_u64() == Some(vout as u64)))
 }
 
-fn tag_of(x: &Ctx, a: &str) -> Option<String> {
-    if !x.home() {
-        return None;
-    }
-    crate::names::tag_of(x.app, a)
-}
-
 fn tx(x: &Ctx, id: &str) -> R {
     let txid = Hash256::from_hex(id.trim()).map_err(|_| format!("{id} is not a txid"))?;
     let Some((t, height)) = find_tx(x, &txid, true)? else {
-        if !x.home() && x.call("getmempoolentry", json!([txid.to_hex()])).is_ok() {
+        if x.call("getmempoolentry", json!([txid.to_hex()])).is_ok() {
             return Err(format!("{} is waiting in the mempool: this arcade shows its inputs and outputs once it is in a block", txid.to_hex()));
         }
         return Err(format!("no transaction {} found on {} (this arcade finds transactions in blocks it has read here and in the last {SCAN_BACK} blocks)", txid.to_hex(), x.p.name));
@@ -404,7 +372,7 @@ fn tx(x: &Ctx, id: &str) -> R {
             }
             let a = o.and_then(|o| address_of(x.p, &o.script_pubkey)).or_else(|| input_address(x.p, i));
             json!({"txid": i.prevout.txid.to_hex(), "vout": i.prevout.vout, "value": o.map(|o| o.value), "address": a,
-                "tag": a.as_deref().and_then(|a| tag_of(x, a))})
+                "tag": null})
         })
         .collect();
     let tid = txid.to_hex();
@@ -423,7 +391,7 @@ fn tx(x: &Ctx, id: &str) -> R {
                 },
                 _ => Value::Null,
             };
-            json!({"vout": k, "value": o.value, "address": a, "tag": a.as_deref().and_then(|a| tag_of(x, a)), "op_return": op_return,
+            json!({"vout": k, "value": o.value, "address": a, "tag": null, "op_return": op_return,
                 "spent_by": spent, "inscriptions": []})
         })
         .collect();
@@ -438,21 +406,16 @@ fn tx(x: &Ctx, id: &str) -> R {
 
 // ------------------------------------------------------------------ Adressen, Mempool, Suche
 
-/// Unverbrauchte Coins einer Adresse: Heimat aus utxo.rs, sonst getaddresscoins am Lese-Port
+/// Unverbrauchte Coins einer Adresse: getaddresscoins am Lese-Port
 fn coins(x: &Ctx, a: &str) -> Result<Vec<Value>, String> {
-    match x.port {
-        None => crate::utxo::coins(x.app, a),
-        Some(port) => {
-            let r = crate::wallets::share_rpc(port, "getaddresscoins", json!([a]))?;
-            Ok(r.as_array().cloned().or_else(|| r["coins"].as_array().cloned()).unwrap_or_default())
-        }
-    }
+    let r = x.call("getaddresscoins", json!([a]))?;
+    Ok(r.as_array().cloned().or_else(|| r["coins"].as_array().cloned()).unwrap_or_default())
 }
 
 fn address(x: &Ctx, a: &str) -> R {
     let a = a.trim();
     crate::wallets::script_to(x.p, a).map_err(|_| format!("{a} is not a {} address", x.p.name))?;
-    let mut v = json!({"address": a, "tag": tag_of(x, a), "unit": x.unit});
+    let mut v = json!({"address": a, "tag": null, "unit": x.unit});
     match coins(x, a) {
         Ok(list) => {
             v["balance"] = json!(list.iter().map(|c| c["sats"].as_u64().unwrap_or(0)).sum::<u64>());
@@ -465,20 +428,7 @@ fn address(x: &Ctx, a: &str) -> R {
 }
 
 fn mempool(x: &Ctx) -> R {
-    let txs: Vec<Value> = if x.home() {
-        let ids = x.call("getrawmempool", json!([]))?;
-        ids.as_array()
-            .map(|a| a.iter().take(500).filter_map(|id| id.as_str()).collect::<Vec<_>>())
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|id| {
-                let raw = x.call("getrawtransaction", json!([id, false])).ok()?;
-                let t = Tx::parse_with(&hex::decode(raw.as_str()?).ok()?, &x.p.format).ok()?;
-                Some(json!({"txid": id, "size": t.raw.len(), "out": t.outputs.iter().map(|o| o.value).sum::<u64>(), "rbf": false,
-                    "kind": if t.outputs.iter().any(|o| o.script_pubkey.first() == Some(&0x6a)) { "data" } else { "payment" }}))
-            })
-            .collect()
-    } else {
+    let txs: Vec<Value> = {
         let m = x.call("getrawmempool", json!([true]))?;
         let mut rows: Vec<(u64, Value)> = m
             .as_object()
@@ -494,11 +444,7 @@ fn mempool(x: &Ctx) -> R {
         rows.sort_by(|p, q| q.0.cmp(&p.0));
         rows.into_iter().take(500).map(|r| r.1).collect()
     };
-    let mut v = json!({"count": txs.len(), "txs": txs, "pending_tags": [], "unit": x.unit});
-    // die App sagt bei "lender_pool" (gleich welcher Wert): der Mempool kommt von einem Teiler - so ist es nur auf der Heimat
-    if x.home() {
-        v["lender_pool"] = json!(true);
-    }
+    let v = json!({"count": txs.len(), "txs": txs, "pending_tags": [], "unit": x.unit});
     Ok(v)
 }
 
@@ -521,12 +467,7 @@ fn search(x: &Ctx, q: &str) -> R {
     }
     if let Some(t) = q.strip_prefix('@') {
         let t = t.to_ascii_lowercase();
-        if let Some(a) = crate::names::holder(x.app, &t).map(|h| h.address) {
-            if x.home() && !crate::home::is_kot() || crate::home::is_kot() && x.key == "kot" {
-                return hit("address", a);
-            }
-        }
-        return Err(format!("@{t}: tags are shown on {} only here", crate::home::home().name));
+        return Err(format!("@{t}: tags live on {}, not on this chain", crate::home::home().name));
     }
     Err(format!("nothing matches \"{q}\" (looked in blocks, transactions and addresses)"))
 }

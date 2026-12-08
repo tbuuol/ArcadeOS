@@ -1,13 +1,17 @@
-//! Eigene Schreibvorgaenge eines Kontos auf der ARCADE-Chain (Plan Kotia/ARCADE Schritt 7): Nachrichten,
-//! Schluessel-Ankuendigungen. Wie claim/senden auf der Heimat: die Box baut die UNSIGNIERTE Transaktion (Coins nur von
-//! der ARCADE-Adresse des Kontos = derselbe Schluessel), der Browser signiert (crypto.js signTx), die Box prueft, dass
-//! genau das Angebot zurueckkommt, und reicht nur diese Transaktion bei den Teilern der Kette ein (arcwrite.rs
-//! broadcast). Die Box hat keine Schluessel und behaelt keine Kopie einer Nachricht.
+//! Alle Schreibvorgaenge eines Kontos auf ARCADE, der Heimat (Plan arcade-heimat Schritt 2): Zahlungen an @name oder
+//! Adresse, Uebertragungen von Inschriften, @name-Claims, Nachrichten, Schluessel-Ankuendigungen. Die Box baut die
+//! UNSIGNIERTE Transaktion (Coins nur von der ARCADE-Adresse des Kontos), der Browser signiert (crypto.js signTx), die
+//! Box prueft, dass genau das Angebot zurueckkommt, und reicht nur diese Transaktion beim eigenen Knoten ein
+//! (arcwrite.rs broadcast). Die Box hat keine Schluessel und behaelt keine Kopie einer Nachricht.
 //!
-//! Eine Nutzlast = eine Class-C-Ausgabe ("arcd" + AnyData + Nutzlast, hoechstens 1028 Bytes wie arcade-v1
-//! ARCADE_CLASS_C_MAX), Gebuehr je angefangenem kB das Doppelte des Mindestsatzes (wie v1 send_payloads_arc).
-//! Damit zwei Nachrichten kurz nacheinander nicht dieselben Coins nehmen: was diese Box gerade eingereicht hat, gilt
-//! als verbraucht, und sein Wechselgeld als verfuegbar, bis der Ledger (arcgit.rs) den Block kennt.
+//! Alles wie arcade-v1 (Stand 2026-11-30) auf ARCADE baut (arcade-wallet tx.rs plan_spend/plan_send/build_claim,
+//! arcaded msgsvc.rs send_payloads_arc, walletsvc.rs, claims.rs fees_of): Gebuehr das Doppelte des Mindestsatzes je kB
+//! ANTEILIG (fee_for_size: ARCADE zaehlt nicht je angefangenem kB), Groesse geschaetzt wie estimate_size
+//! (10 + 148 je Eingabe + 9 + Skript je Ausgabe, Wechselgeld mit 25 Bytes mitgezaehlt), Mindestrest arcade_arc DUST.
+//! Eine Nutzlast = eine Class-C-Ausgabe ("arcd" + AnyData + Nutzlast, hoechstens ARCADE_CLASS_C_MAX = 1028 Bytes).
+//! Ein @name-Claim wie build_claim: hoechstens 80 Bytes, Wechselgeld immer (Eingaben - Gebuehr).
+//! Damit zwei Sendungen kurz nacheinander nicht dieselben Coins nehmen: was diese Box gerade eingereicht hat, gilt
+//! als verbraucht, und sein Wechselgeld als verfuegbar (unbestaetigt), bis der Ledger (arcgit.rs) den Block kennt.
 
 use std::sync::{Mutex, OnceLock};
 
@@ -15,12 +19,13 @@ use serde_json::{json, Value};
 
 use crate::{now, App};
 
+/// v1 tx.rs ARCADE_CLASS_C_MAX
 const CLASS_C_MAX: usize = 4 + 1024;
+/// v1 build_claim: ein Claim ist immer Class C bis 80 Bytes
+const CLAIM_MAX: usize = 80;
+/// v1 auf ARCADE: 2 * MIN_FEE_PER_KB je kB anteilig, DUST
 const FEE_PER_KB: u64 = 2 * arcade_arc::params::MIN_FEE_PER_KB;
 const DUST: u64 = arcade_arc::params::DUST;
-/// wie arcade-v1 crates/arcaded/src/claims.rs FEE_PER_KB, DUST
-const CLAIM_FEE_PER_KB: u64 = 1_000_000;
-const CLAIM_DUST: u64 = 1_000_000;
 /// so lange gelten eingereichte Transaktionen als unterwegs (danach zaehlt nur der Ledger)
 const PENDING_FOR: u64 = 3 * 3600;
 
@@ -41,8 +46,14 @@ fn sent() -> &'static Mutex<Vec<Sent>> {
 
 /// Die verfuegbaren Coins eines Skripts auf ARCADE: (txid, vout, Wert)
 fn coins(script_hex: &str) -> Vec<(String, u32, u64)> {
+    account_coins(script_hex).into_iter().map(|c| (c.0, c.1, c.2)).collect()
+}
+
+/// Die Coins eines Kontos auf ARCADE: (txid, vout, Wert, im Ledger = bestaetigt). Aus dem eigenen Ledger, ohne das,
+/// was diese Box gerade ausgegeben hat, plus das Wechselgeld ihrer eingereichten Transaktionen (unbestaetigt).
+pub fn account_coins(script_hex: &str) -> Vec<(String, u32, u64, bool)> {
     let script = hex::decode(script_hex).unwrap_or_default();
-    let mut all = crate::arcgit::coins_of(&script);
+    let mut all: Vec<(String, u32, u64, bool)> = crate::arcgit::coins_of(&script).into_iter().map(|c| (c.0, c.1, c.2, true)).collect();
     let mut s = sent().lock().unwrap();
     let t = now();
     s.retain(|x| x.at + PENDING_FOR > t);
@@ -53,7 +64,7 @@ fn coins(script_hex: &str) -> Vec<(String, u32, u64)> {
         if let Some(c) = &x.change {
             let spent_later = s.iter().any(|y| y.spent.iter().any(|(id, n)| *id == c.0 && *n == c.1));
             if !spent_later && !all.iter().any(|a| a.0 == c.0 && a.1 == c.1) {
-                all.push(c.clone());
+                all.push((c.0.clone(), c.1, c.2, false));
             }
         }
     }
@@ -63,13 +74,33 @@ fn coins(script_hex: &str) -> Vec<(String, u32, u64)> {
 /// Unsignierte Transaktion von der ARCADE-Adresse des Kontos `account` (jede Form desselben Schluessels) mit einer
 /// Class-C-Ausgabe "arcd" + `data` (AnyData-Kopf schon vorn). Als Angebot gemerkt (wie fund(): send_offer sendet es).
 pub fn fund(app: &App, account: &str, data: &[u8], label: &str) -> Result<Value, (u16, String)> {
-    build(app, account, data, label, FEE_PER_KB, DUST, None)
+    build(app, account, vec![(0, data_output(data, CLASS_C_MAX)?)], label, None)
+}
+
+/// Unsignierte Transaktion von der ARCADE-Adresse des Kontos mit diesen Ausgaben (Wert, Skript hex): eine Zahlung, eine
+/// Uebertragung einer Inschrift (v1 walletsvc: Datenausgabe, dann DUST an den Empfaenger, Wechselgeld zuletzt).
+pub fn fund_outputs(app: &App, account: &str, outs: Vec<(u64, String)>, label: &str) -> Result<Value, (u16, String)> {
+    build(app, account, outs, label, None)
+}
+
+/// Die Class-C-Ausgabe "arcd" + `data`, hoechstens `max` Bytes
+fn data_output(data: &[u8], max: usize) -> Result<String, (u16, String)> {
+    if crate::MARKER.len() + data.len() > max {
+        return Err((400, format!("too long for one ARCADE transaction ({} bytes, at most {})", data.len(), max - crate::MARKER.len())));
+    }
+    Ok(hex::encode(crate::arcwrite::op_return(&[crate::MARKER, data].concat())))
 }
 
 /// Ein @name-Claim auf ARCADE (Plan names-nur-arcade): `data` = AnyData-Kopf + "INSC" 01 03 + Name, ohne "arcd".
-/// Gebuehr und Mindestrest wie arcade-v1 claims.rs (0.01 je kB, 0.01).
+/// Wie v1 build_claim mit den ARCADE-Saetzen aus claims.rs fees_of (ARCADE ist in v1 nicht node.params).
 pub fn fund_claim(app: &App, account: &str, data: &[u8], tag: &str) -> Result<Value, (u16, String)> {
-    build(app, account, data, tag, CLAIM_FEE_PER_KB, CLAIM_DUST, Some(tag))
+    build(app, account, vec![(0, data_output(data, CLAIM_MAX)?)], tag, Some(tag))
+}
+
+/// v1 tx.rs estimate_size + fee_for_size (ARCADE: anteilig); `lens` = Skriptlaengen aller Ausgaben samt Wechselgeld
+fn fee_for(n_in: usize, lens: &[usize]) -> u64 {
+    let size = 10 + 148 * n_in + lens.iter().map(|l| 9 + l).sum::<usize>();
+    (size as u64 * FEE_PER_KB).div_ceil(1000)
 }
 
 /// Die eingereichten, noch nicht im Ledger stehenden Claims dieses Namens (txids), von dieser Box
@@ -78,32 +109,41 @@ pub fn pending_claims(tag: &str) -> Vec<String> {
     sent().lock().unwrap().iter().filter(|x| x.at + PENDING_FOR > t && x.claim.as_deref() == Some(tag)).map(|x| x.txid.clone()).collect()
 }
 
-fn build(app: &App, account: &str, data: &[u8], label: &str, fee_per_kb: u64, dust: u64, claim: Option<&str>) -> Result<Value, (u16, String)> {
-    if crate::MARKER.len() + data.len() > CLASS_C_MAX {
-        return Err((400, format!("too long for one ARCADE transaction ({} bytes, at most {})", data.len(), CLASS_C_MAX - crate::MARKER.len())));
-    }
+/// Coins nur von der ARCADE-Adresse des Kontos (groesste zuerst), bis Ausgaben + Gebuehr + Mindestrest gedeckt sind;
+/// der Rest geht zurueck, wenn er nicht unter dem Mindestrest liegt (sonst wird er Gebuehr) - v1 plan_spend. Ein
+/// Claim (v1 build_claim) braucht Gebuehr + Mindestrest und gibt den Rest immer zurueck. Welche Ausgabe das
+/// Wechselgeld ist, steht im Angebot ("change"), damit send() es als verfuegbar merkt.
+fn build(app: &App, account: &str, outs: Vec<(u64, String)>, label: &str, claim: Option<&str>) -> Result<Value, (u16, String)> {
     let h = crate::home::key_hash(account).ok_or((400, "P2PKH addresses only".to_string()))?;
     let arc = crate::home::arc_address(account).ok_or((400, "no ARCADE address".to_string()))?;
     let mine = crate::p2pkh_script(&h);
-    let op = hex::encode(crate::arcwrite::op_return(&[crate::MARKER, data].concat()));
-    let out_size = 8 + crate::varint(op.len() / 2).len() as u64 + op.len() as u64 / 2;
+    let need: u64 = outs.iter().map(|o| o.0).sum();
+    let lens: Vec<usize> = outs.iter().map(|o| o.1.len() / 2).chain(std::iter::once(25)).collect();
     let mut list = coins(&mine);
     list.sort_by_key(|c| std::cmp::Reverse(c.2));
-    let (mut inputs, mut total, mut fee) = (Vec::new(), 0u64, 0u64);
+    let (mut inputs, mut total) = (Vec::new(), 0u64);
     for c in &list {
         inputs.push(json!({"txid": c.0, "vout": c.1, "script": mine, "amount": c.2}));
         total += c.2;
-        fee = (10 + inputs.len() as u64 * 148 + out_size + 34).div_ceil(1000) * fee_per_kb;
-        if total >= fee + dust {
+        if total >= need + fee_for(inputs.len(), &lens) + DUST {
             break;
         }
     }
-    if inputs.is_empty() || total < fee + dust {
+    let fee = fee_for(inputs.len().max(1), &lens);
+    // v1: ein Claim braucht Gebuehr + Mindestrest, alles andere Ausgaben + Gebuehr
+    let short = if claim.is_some() { total < fee + DUST } else { total < need + fee };
+    if inputs.is_empty() || short {
         let t = |v: u64| format!("{}.{:08}", v / crate::COIN, v % crate::COIN);
-        return Err((400, format!("Not enough tARC on {arc} (ARCADE, the same key as your account): about {} tARC needed, {} there.", t((fee + dust).max(fee_per_kb)), t(total))));
+        return Err((400, format!("Not enough tARC on {arc}: about {} tARC needed, {} there.", t(need + fee + DUST), t(total))));
     }
-    let outputs = vec![json!({"value": 0, "script": op}), json!({"value": total - fee, "script": mine})];
-    let tx = json!({"version": 1, "locktime": 0, "inputs": inputs, "outputs": outputs, "fee": fee, "chain": crate::arc::NET, "from": arc, "claim": claim});
+    let mut outputs: Vec<Value> = outs.iter().map(|(v, s)| json!({"value": v, "script": s})).collect();
+    let rest = total - need - fee;
+    let change = (claim.is_some() || rest >= DUST).then(|| {
+        outputs.push(json!({"value": rest, "script": mine}));
+        outputs.len() - 1
+    });
+    let fee = total - outputs.iter().map(|o| o["value"].as_u64().unwrap_or(0)).sum::<u64>();
+    let tx = json!({"version": 1, "locktime": 0, "inputs": inputs, "outputs": outputs, "fee": fee, "chain": crate::arc::NET, "from": arc, "claim": claim, "change": change});
     let mut id = [0u8; 8];
     getrandom::getrandom(&mut id).ok();
     let id = hex::encode(id);
@@ -129,16 +169,38 @@ pub fn send(tx: &Value, hexs: &str) -> Result<String, (u16, String)> {
     }
     let txid = crate::arcwrite::broadcast(hexs.trim()).map_err(|e| (502, format!("the ARCADE chain refused it: {e}")))?;
     let txid = if txid.is_empty() { t.txid.to_hex() } else { txid };
-    let script = tx["outputs"].as_array().and_then(|o| o.last()).and_then(|o| o["script"].as_str()).unwrap_or("").to_string();
-    let change = tx["outputs"].as_array().and_then(|o| o.last().map(|c| (o.len() - 1, c["value"].as_u64().unwrap_or(0))))
-        .filter(|(_, v)| *v > 0).map(|(n, v)| (txid.clone(), n as u32, v));
+    // die Coins des Kontos: sein P2PKH-Skript (die Eingaben); das Wechselgeld steht im Angebot
+    let script = tx["inputs"][0]["script"].as_str().unwrap_or("").to_string();
+    let change = tx["change"].as_u64().and_then(|n| tx["outputs"][n as usize]["value"].as_u64().map(|v| (txid.clone(), n as u32, v))).filter(|c| c.2 > 0);
     sent().lock().unwrap().push(Sent { at: now(), txid: txid.clone(), claim: tx["claim"].as_str().map(str::to_string), script, spent: got.0, change });
     Ok(txid)
+}
+
+/// Die Hoehen dieser Transaktionen beim eigenen ARCADE-Knoten (gettxheight): txid -> Some(Hoehe) im Block, None
+/// wartend; unbekannte fehlen. Ohne Knoten: leer.
+pub fn tx_heights(txids: &[String]) -> std::collections::HashMap<String, Option<u64>> {
+    let calls: Vec<(String, Value)> = txids.iter().map(|t| ("gettxheight".to_string(), json!([t]))).collect();
+    let Ok(answers) = crate::arc::call(&calls) else { return Default::default() };
+    txids.iter().zip(answers).filter_map(|(t, a)| {
+        let r = a.get("r")?;
+        (!r.is_null()).then(|| (t.clone(), r["height"].as_u64()))
+    }).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fees_like_v1_on_arcade() {
+        // v1 estimate_size(1, [25, 25]) = 10 + 148 + 34 + 34 = 226 Bytes, fee_for_size anteilig bei 0.002 je kB
+        assert_eq!(fee_for(1, &[25, 25]), 226 * 200);
+        assert_eq!(fee_for(2, &[40, 25]), (10 + 296 + 49 + 34) * 200);
+        assert_eq!(FEE_PER_KB, 200_000);
+        assert_eq!(DUST, 100_000);
+        assert_eq!(crate::home::home().fee_per_kb, FEE_PER_KB);
+        assert_eq!(crate::home::home().dust, DUST);
+    }
 
     #[test]
     fn sent_coins_are_taken_and_change_offered_until_the_ledger_knows() {

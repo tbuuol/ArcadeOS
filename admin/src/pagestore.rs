@@ -36,7 +36,7 @@ fn save(app: &App, account: &str, txid: &str, v: &Value) -> Result<(), String> {
 }
 
 fn valid_page(txid: &str) -> Result<(), String> {
-    if crate::appindex::inscription(txid).is_none() && crate::appnets::inscription(txid).is_none() {
+    if crate::appnets::inscription(txid).is_none() {
         return Err("no such inscription".into());
     }
     Ok(())

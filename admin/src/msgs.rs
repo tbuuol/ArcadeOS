@@ -1,13 +1,13 @@
-//! Messenger (arcm; Pepecoin-Testnet, mit Kotia als Heimat ARCADE): sammelt ab ACTIVATION bzw. ab Beginn von ARCADE jede arcm-Nutzlast aus Class C (OP_RETURN "arcd") und
-//! Class B (Marker-Output + 1-aus-n-Multisig, mit der Absender-Adresse verschleiert) und fuehrt das Verzeichnis
-//! der angekuendigten X25519-Schluessel. Entschluesselt wird NUR im Browser (Probe-Entschluesselung): die Box sieht
+//! Messenger (arcm) auf ARCADE, der Heimat: sammelt ab Beginn von ARCADE jede arcm-Nutzlast aus Class C (OP_RETURN
+//! "arcd", wie arcade-v1 send_payloads_arc; Class B wird mitgelesen) und fuehrt das Verzeichnis der angekuendigten
+//! X25519-Schluessel. Gesendet wird nur Class C auf ARCADE (public.rs -> arcpay.rs). Entschluesselt wird NUR im Browser (Probe-Entschluesselung): die Box sieht
 //! keine Inhalte, keine Empfaenger und keine geheimen Schluessel.
 //!
 //! Format wie dogecoin-arcade (envelope.py, encoding.py), damit Nachrichten zwischen den Arcades gehen:
 //!   Nutzlast = AnyData (00 00 00 c8) || "arcm" 01 <Typ> ...
 //!   Typ 1: clen(2, BE) || crypto_box_seal(Empfaenger, Absender-pk || nonce || crypto_box("arcm" 01 01 || Text))
 //!   Typ 3: X25519-pk(32) [ 01 hash160(20) len name ] [02 hash160] [03 len tag] ...
-use super::utxo::{batch, internal, read_block, shown, Tx, Txid};
+use super::txread::{shown, Tx, Txid};
 use super::*;
 
 const MARKER_SEED: &[u8] = b"DogecoinArcade Class B marker v1"; // config.py MARKER_SEED
@@ -15,7 +15,8 @@ const ANYDATA_HEAD: [u8; 4] = [0, 0, 0, 0xc8];
 const ARCM: &[u8] = b"arcm";
 const PACKET: usize = 31; // 1 Folgenummer + 30 Daten
 const MAX_PACKETS: usize = 255;
-const BATCH: u32 = 200;
+/// jede Class-B-Ausgabe (Marker und jedes Multisig) traegt 0.01, wie arcade-v1 tx.rs CLASS_B_OUTPUT
+const CLASS_B_OUTPUT: u64 = 1_000_000;
 
 pub struct Item {
     pub h: u32,
@@ -65,9 +66,6 @@ pub struct Ver {
     pub pkh: u8,
     pub p2sh: u8,
 }
-
-/// Pepecoin Testnet (der bisherige Index)
-pub const TEST_VER: Ver = Ver { pkh: crate::home::TEST.pkh, p2sh: crate::home::TEST.p2sh };
 
 /// Die Heimat-Chain (home.rs)
 pub fn home_ver() -> Ver {
@@ -135,11 +133,6 @@ fn decode_class_b(from: &str, outs: &[(u64, &[u8])]) -> Option<Vec<u8>> {
     Some(data)
 }
 
-/// arcm-Nutzlast einer Transaktion (Class C oder B), mit Absender
-fn extract(tx: &Tx, marker: &[u8]) -> Option<(String, Vec<u8>)> {
-    anydata(tx, marker).filter(|(_, d)| d.starts_with(ARCM))
-}
-
 /// Der Class-B-Marker der Arcades (fuer andere Leser der AnyData-Nutzlasten, appindex.rs)
 pub fn marker() -> Vec<u8> {
     marker_script()
@@ -148,7 +141,7 @@ pub fn marker() -> Vec<u8> {
 /// Die AnyData-Nutzlast einer Transaktion (Class C "arcd" oder Class B mit Marker), mit Absender, was immer sie
 /// traegt (arcm, INSC ...); bei Class B mit dem Polster am Ende
 pub fn anydata(tx: &Tx, marker: &[u8]) -> Option<(String, Vec<u8>)> {
-    anydata_on(tx, marker, &TEST_VER)
+    anydata_on(tx, marker, &home_ver())
 }
 
 /// Wie `anydata`, mit den Adressen der Chain `v`
@@ -207,10 +200,6 @@ impl Msgs {
         }
     }
 
-    fn load(path: &PathBuf) -> Msgs {
-        Msgs::load_from(path, ACTIVATION as u32 - 1)
-    }
-
     /// Stand aus der Datei; ohne Datei ab Hoehe `before` + 1
     fn load_from(path: &PathBuf, before: u32) -> Msgs {
         let mut m = Msgs { height: before, ..Default::default() };
@@ -236,74 +225,13 @@ impl Msgs {
         self.height = h - 1;
         self.hash = hash;
     }
-    /// Alles ab Hoehe `h` vergessen (Reorg) und dort neu lesen
-    fn rewind(&mut self, cfg: &Cfg, h: u32) -> Result<(), String> {
-        let items = std::mem::take(&mut self.items);
-        self.keys.clear();
-        for i in items.into_iter().filter(|i| i.h < h) {
-            self.add(i.h, i.txid, i.from, i.p);
-        }
-        self.height = h - 1;
-        self.hash = internal(rpc(cfg, "getblockhash", json!([self.height]))?.as_str().unwrap_or(""))?;
-        Ok(())
-    }
+
 }
 
-fn step(app: &App, path: &PathBuf, marker: &[u8]) -> Result<bool, String> {
-    let cfg = &app.cfg;
-    let tip = rpc(cfg, "getblockcount", json!([]))?.as_u64().ok_or("getblockcount")? as u32;
-    let height = {
-        let mut m = app.msgs.lock().unwrap();
-        if m.hash == [0; 32] {
-            let h = m.height;
-            m.hash = internal(rpc(cfg, "getblockhash", json!([h]))?.as_str().unwrap_or(""))?;
-        }
-        if tip < m.height {
-            let back = tip.saturating_sub(10).max(ACTIVATION as u32);
-            m.rewind(cfg, back)?;
-        }
-        m.height
-    };
-    if tip <= height {
-        return Ok(false);
-    }
-    let to = tip.min(height + BATCH);
-    let hashes = batch(cfg, "getblockhash", (height + 1..=to).map(|h| json!([h])))?;
-    let blocks = batch(cfg, "getblock", hashes.iter().map(|h| json!([h, false])))?;
-    let mut m = app.msgs.lock().unwrap();
-    if m.height != height {
-        return Ok(true);
-    }
-    let mut found = false;
-    for (i, b) in blocks.iter().enumerate() {
-        let raw = hex::decode(b.as_str().unwrap_or("")).map_err(|e| e.to_string())?;
-        let (hash, prev, txs) = read_block(&raw)?;
-        let h = height + 1 + i as u32;
-        if prev != m.hash {
-            log(&format!("Messenger: Reorg bei Block {h}, lese die letzten Bloecke neu"));
-            m.rewind(cfg, h.saturating_sub(20).max(ACTIVATION as u32))?;
-            return Ok(true);
-        }
-        for tx in &txs {
-            if let Some((from, p)) = extract(tx, marker) {
-                m.add(h, shown(&tx.txid), from, p);
-                found = true;
-            }
-        }
-        m.height = h;
-        m.hash = hash;
-    }
-    if found || m.height == tip || m.height % 10_000 < BATCH {
-        m.save(path);
-    }
-    Ok(m.height < tip)
-}
-
-// ------------------------------------------------------------------ ARCADE als Quelle (Kotia als Heimat)
+// ------------------------------------------------------------------ ARCADE als Quelle
 //
-// Plan Kotia/ARCADE Schritt 7: Nachrichten und Schluessel stehen auf ARCADE (Class C "arcd", wie arcade-v1
-// send_payloads_arc). Bloecke ueber appnets.rs (die Teiler, jeder Block gegen die selbst geprueften Koepfe von arc.rs);
-// Absender in der Form der Heimat (derselbe Schluessel), damit Konten, @names und Nachrichten zusammenpassen.
+// Nachrichten und Schluessel stehen auf ARCADE (Class C "arcd", wie arcade-v1 send_payloads_arc). Bloecke ueber
+// appnets.rs vom eigenen Knoten (jeder Block gegen die selbst geprueften Koepfe von arc.rs); Absender in ARCADE-Form.
 
 const ARC_BATCH: u32 = 100;
 
@@ -363,14 +291,12 @@ fn step_arc(app: &App, path: &PathBuf, marker: &[u8]) -> Result<bool, String> {
 }
 
 pub fn run(app: Arc<App>) {
-    // Kotia als Heimat: von ARCADE (eigene Datei; arcm.json von Pepecoin Testnet bleibt als Sicherung liegen)
-    let arc = crate::home::is_kot();
-    let path = app.cfg.state.join(if arc { "arcm-arc.json" } else { "arcm.json" });
+    let path = app.cfg.state.join("arcm-arc.json");
     let marker = marker_script();
-    *app.msgs.lock().unwrap() = if arc { Msgs::load_from(&path, crate::arc::params().index_start.max(1) - 1) } else { Msgs::load(&path) };
+    *app.msgs.lock().unwrap() = Msgs::load_from(&path, crate::arc::params().index_start.max(1) - 1);
     let mut logged = false;
     loop {
-        match if arc { step_arc(&app, &path, &marker) } else { step(&app, &path, &marker) } {
+        match step_arc(&app, &path, &marker) {
             Ok(true) => continue,
             Ok(false) => {
                 if !logged {
@@ -405,7 +331,8 @@ fn fake_pubkey(obf: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-/// Outputs einer Class-B-Nachricht von `from` (Adresse, Pubkey): Marker + Multisig, je 0,01 PEP
+/// Outputs einer Class-B-Nutzlast von `from` (Adresse, Pubkey): Marker + Multisig, je die Staubgrenze der Heimat
+/// (der Messenger schreibt kein Class B mehr; trade.rs schreibt so die Buendel, wie die Arcades)
 pub fn class_b_outputs(from: &str, pubkey: &[u8], arcm: &[u8]) -> Result<Vec<(u64, String)>, String> {
     let mut payload = ANYDATA_HEAD.to_vec();
     payload.extend_from_slice(arcm);
@@ -422,7 +349,7 @@ pub fn class_b_outputs(from: &str, pubkey: &[u8], arcm: &[u8]) -> Result<Vec<(u6
         let obf: Vec<u8> = plain.iter().zip(&hashes[i][..PACKET]).map(|(a, b)| a ^ b).collect();
         fakes.push(fake_pubkey(&obf).ok_or("no valid point")?);
     }
-    let mut outs = vec![(crate::dust(), hex::encode(marker_script()))];
+    let mut outs = vec![(CLASS_B_OUTPUT, hex::encode(marker_script()))];
     for pair in fakes.chunks(2) {
         let mut s = vec![0x51, 33];
         s.extend_from_slice(pubkey);
@@ -432,20 +359,13 @@ pub fn class_b_outputs(from: &str, pubkey: &[u8], arcm: &[u8]) -> Result<Vec<(u6
         }
         s.push(0x51 + pair.len() as u8);
         s.push(0xae);
-        outs.push((crate::dust(), hex::encode(s)));
+        outs.push((CLASS_B_OUTPUT, hex::encode(s)));
     }
     Ok(outs)
 }
 
-/// OP_RETURN einer Schluessel-Ankuendigung: "arcd" || AnyData || "arcm" 01 03 pk [01 hash160 0] [03 len tag]
-pub fn announce_output(pubkey: &[u8; 32], addr_h160: &[u8], tag: Option<&str>) -> String {
-    let mut d = MARKER.to_vec();
-    d.extend(announce_data(pubkey, addr_h160, tag, 80 - MARKER.len()));
-    op_return_script(&d)
-}
-
 /// Die Ankuendigung als AnyData-Nutzlast (ohne "arcd"): AnyData || "arcm" 01 03 pk [01 hash160 0] [03 len tag]; der
-/// @name nur, wenn alles in `most` Bytes passt (Pepecoin Testnet: 80 mit "arcd", ARCADE: 1024)
+/// @name nur, wenn alles in `most` Bytes passt (ARCADE: 1024)
 pub fn announce_data(pubkey: &[u8; 32], addr_h160: &[u8], tag: Option<&str>, most: usize) -> Vec<u8> {
     let mut d = ANYDATA_HEAD.to_vec();
     d.extend_from_slice(ARCM);
@@ -479,7 +399,7 @@ mod tests {
         let msg: Vec<u8> = b"arcm\x01\x01\x00\x05hello, this is a message that spans several packets of thirty bytes".to_vec();
         let outs = class_b_outputs(from, &pkb, &msg).unwrap();
         let scripts: Vec<Vec<u8>> = outs.iter().map(|o| hex::decode(&o.1).unwrap()).collect();
-        let pairs: Vec<(u64, &[u8])> = scripts.iter().map(|s| (crate::dust(), s.as_slice())).collect();
+        let pairs: Vec<(u64, &[u8])> = scripts.iter().map(|s| (CLASS_B_OUTPUT, s.as_slice())).collect();
         let data = decode_class_b(from, &pairs).unwrap();
         assert_eq!(&data[..4], &ANYDATA_HEAD);
         assert_eq!(&data[4..4 + msg.len()], &msg[..]);
@@ -487,26 +407,27 @@ mod tests {
         assert_eq!(obfuscation(from, 2)[1], sha256(hex::encode_upper(sha256(from.as_bytes())).as_bytes()));
     }
 
-    /// Ankuendigung mit langem @name (80 Bytes) muss als PUSHDATA1 lesbar sein - wie am 2026-11-15 mit @zzmsgtest1
+    /// Ankuendigung, wie arcpay.rs sie auf ARCADE schreibt ("arcd" + Nutzlast im OP_RETURN), mit dem @name lesbar
     #[test]
-    fn announce_long_tag_readable() {
+    fn announce_on_arcade_readable() {
         for tag in ["ab", "tbuuol", "zzmsgtest1", "abcdefghijkl"] {
-            let s = hex::decode(announce_output(&[9u8; 32], &[1u8; 20], Some(tag))).unwrap();
+            let s = crate::arcwrite::op_return(&[MARKER, &announce_data(&[9u8; 32], &[1u8; 20], Some(tag), 1024)].concat());
             let d = op_return_data(&s).expect("OP_RETURN lesbar");
             let p = d.strip_prefix(MARKER).unwrap().strip_prefix(&ANYDATA_HEAD).unwrap();
-            let (key, _, _) = announcement(p).expect("Ankuendigung lesbar");
+            let (key, addr, _) = announcement(p).expect("Ankuendigung lesbar");
             assert_eq!(key, hex::encode([9u8; 32]));
-            assert!(p.ends_with(tag.as_bytes()) || d.len() + 2 + tag.len() > 80);
+            assert_eq!(addr, Some(crate::b58check(crate::home::home().pkh, &[1u8; 20])));
+            assert!(p.ends_with(tag.as_bytes()));
         }
     }
 }
 
 /// Die Adresse, die ein Input (laut scriptSig) ausgibt: P2PKH aus dem Pubkey, sonst P2SH aus dem letzten Push
-pub fn input_addr(i: &super::utxo::TxIn) -> Option<String> {
-    input_addr_on(i, &TEST_VER)
+pub fn input_addr(i: &super::txread::TxIn) -> Option<String> {
+    input_addr_on(i, &home_ver())
 }
 
-pub fn input_addr_on(i: &super::utxo::TxIn, v: &Ver) -> Option<String> {
+pub fn input_addr_on(i: &super::txread::TxIn, v: &Ver) -> Option<String> {
     if i.prev.0 == [0; 32] {
         return None;
     }

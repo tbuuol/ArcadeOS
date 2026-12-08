@@ -8,7 +8,8 @@
 //! nimmt nur die Muenzen der gewaehlten Adresse.
 //!
 //! Drei Quellen:
-//!   - Pepecoin-Testnet: der eigene Coin-Index (utxo.rs; die Kette selbst ist geliehen, jeder Block hier geprueft).
+//!   - ARCADE, das Konto der Arcade (Heimat): der eigene Ledger (arcgit.rs) ueber main.rs utxos / arcpay.rs; die
+//!     Konto-Adresse sendet ueber /api/pay (arcpay), wie Claims und Nachrichten.
 //!   - Ketten mit eigenem Knoten (chaind-ng: Kotia, Litecoin, Litecoin-Testnet): getaddresscoins am Lese-Port (ohne
 //!     Cookie, nur Lesen). Solange der Index des Knotens nicht durch ist (Stufe nicht "synchron"): "Index baut auf".
 //!   - Geliehene Ketten (die der Betreiber zum Leihen eingeschaltet hat), wie arcade-v1 (borrow.rs): der Teiler nennt die
@@ -156,24 +157,21 @@ fn own_script(p: &ChainParams, kind: &str, address: &str) -> Option<Vec<u8>> {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Src {
-    Test,
+    /// ARCADE, das Konto der Arcade: der eigene Ledger
+    Account,
     Own(&'static str),
     Borrowed,
 }
 
 pub(crate) fn borrow_on(net: &str) -> bool {
-    // ARCADE Testnet liest der Admin immer vom eigenen Knoten (arcnode), wie eine geliehene Chain ueber borrow::call
-    if net == crate::arc::NET {
-        return true;
-    }
     crate::borrow::status()["chains"].as_array().is_some_and(|a| a.iter().any(|c| c["net"] == net && c["borrow"] == true))
 }
 
 fn chain_of(net: &str) -> Result<(&'static ChainParams, Src), String> {
     let p = params(net).ok_or("unknown chain")?;
-    if net == "test" {
-        // "test" ist das Konto der Arcade: auf der Heimat (Kotia: dieselbe Schluessel-Kennung, Adresse K…)
-        return Ok((crate::home::home().params.unwrap_or(p), Src::Test));
+    if net == crate::arc::NET {
+        // ARCADE ist das Konto der Arcade (Heimat): der eigene Ledger
+        return Ok((p, Src::Account));
     }
     if let Some(o) = OWN.iter().find(|o| o.0 == net) {
         return Ok((p, Src::Own(o.3)));
@@ -184,16 +182,11 @@ fn chain_of(net: &str) -> Result<(&'static ChainParams, Src), String> {
     Err("this chain is neither an own node nor borrowed here".into())
 }
 
-/// Name des Konto-Eintrags ("test"): die Heimat-Chain der Arcade
-fn account_name() -> &'static str {
-    if crate::home::is_kot() { "Kotia (Arcade account)" } else { "Pepecoin Testnet" }
-}
 
 /// Die Ketten, die die Seite zeigt, mit allem, was sie zum Ableiten der Adressen braucht
 pub fn chain_params() -> Value {
-    let mut nets: Vec<&str> = vec!["test"];
+    let mut nets: Vec<&str> = vec![crate::arc::NET];
     nets.extend(OWN.iter().map(|o| o.0));
-    nets.push(crate::arc::NET);
     let st = crate::borrow::status();
     for c in st["chains"].as_array().cloned().unwrap_or_default() {
         let net = c["net"].as_str().unwrap_or("");
@@ -204,9 +197,10 @@ pub fn chain_params() -> Value {
     let list: Vec<Value> = nets.iter().filter(|n| !n.is_empty()).filter_map(|net| {
         let (p, src) = chain_of(net).ok()?;
         let segwit = p.format.segwit && p.bech32_hrp.is_some();
-        Some(json!({"chain": net, "name": OWN.iter().find(|o| o.0 == *net).map(|o| o.1).unwrap_or(if *net == "test" { account_name() } else { p.name }),
-            "unit": if *net == "test" { crate::home::home().unit } else { unit(net) }, "pkh": p.p2pkh_version, "p2sh": p.p2sh_version, "hrp": p.bech32_hrp, "segwit": segwit,
-            "testnet": if *net == "test" { !crate::home::home().mainnet } else { TESTNETS.contains(net) }, "account": *net == "test", "source": match src { Src::Test => if crate::home::home().port.is_none() && chain::borrowed().is_some() { "borrowed" } else { "own" }, Src::Own(_) => "own", Src::Borrowed if *net == crate::arc::NET => "own", Src::Borrowed => "borrowed" },
+        let account = src == Src::Account;
+        Some(json!({"chain": net, "name": OWN.iter().find(|o| o.0 == *net).map(|o| o.1).unwrap_or(if account { "ARCADE (Arcade account)" } else { p.name }),
+            "unit": unit(net), "pkh": p.p2pkh_version, "p2sh": p.p2sh_version, "hrp": p.bech32_hrp, "segwit": segwit,
+            "testnet": TESTNETS.contains(net), "account": account, "source": match src { Src::Account | Src::Own(_) => "own", Src::Borrowed => "borrowed" },
             "send": true}))
     }).collect();
     let mut offered = Vec::new();
@@ -496,7 +490,7 @@ fn named(p: &ChainParams, given: &Value) -> Vec<(String, String, Vec<u8>)> {
 }
 
 /// Je Kette: die genannten Adressen mit Guthaben (je Adresse) und das Total. `addrs`: {chain: {legacy, nested, native}}
-/// (vom Browser). Pepecoin-Testnet: die Konto-Adresse, auch ohne Nennung.
+/// (vom Browser). ARCADE: die Konto-Adresse, auch ohne Nennung.
 pub fn list(app: &App, account: &str, addrs: &Value) -> Value {
     let cp = chain_params();
     let mut out = Vec::new();
@@ -504,8 +498,8 @@ pub fn list(app: &App, account: &str, addrs: &Value) -> Value {
         let net = c["chain"].as_str().unwrap_or("").to_string();
         let Ok((p, src)) = chain_of(&net) else { continue };
         let mut given = addrs.get(&net).cloned().unwrap_or(Value::Null);
-        if net == "test" && given.get("legacy").is_none() {
-            given = json!({"legacy": account});
+        if net == crate::arc::NET && given.get("legacy").is_none() {
+            given = json!({"legacy": crate::home::norm(account)});
         }
         let ns = named(p, &given);
         let mut row = c.clone();
@@ -518,7 +512,7 @@ pub fn list(app: &App, account: &str, addrs: &Value) -> Value {
         }
         let mut items = Vec::new();
         match src {
-            Src::Test => {
+            Src::Account => {
                 for (t, a, _) in &ns {
                     match crate::utxos(app, a) {
                         Ok(cs) => {
@@ -650,7 +644,7 @@ pub fn fee_hint(net: &str) -> Value {
             },
             Err(e) => json!({"min": min, "note": e}),
         },
-        Src::Test => json!({"min": min, "suggest": min}),
+        Src::Account => json!({"min": min, "suggest": min}),
     }
 }
 
@@ -673,7 +667,7 @@ pub fn coins_on(app: &App, net: &str, address: &str) -> Result<Vec<Value>, Strin
     let script = hex::decode(script_to(p, address)?).unwrap_or_default();
     kind_of(&script).ok_or("This address type is not kept here.")?;
     match src {
-        Src::Test => Ok(crate::utxos(app, address)?.into_iter().map(|c| json!({"txid": c["txid"], "vout": c["vout"], "sats": c["sats"],
+        Src::Account => Ok(crate::utxos(app, address)?.into_iter().map(|c| json!({"txid": c["txid"], "vout": c["vout"], "sats": c["sats"],
             "confirmations": c["confirmations"], "height": Value::Null, "coinbase": false})).collect()),
         Src::Own(port) => match own_stage(port)? {
             Ok(()) => own_coins(port, address),
@@ -713,8 +707,8 @@ pub(crate) fn store_offer(app: &App, net: &str, tx: &Value, account: &str) -> St
 /// liest die Groesse in vByte ab und fragt dann mit (vByte + 1) x Satz noch einmal - erst das sieht der Nutzer.
 /// `all`: alles senden - alle Coins der Adresse, die Gebuehr geht ab, kein Wechselgeld (die Adresse ist danach leer).
 pub fn pay_offer(app: &App, account: &str, net: &str, from: &str, to: &str, amount: u64, all: bool, fee: u64) -> Result<Value, String> {
-    if net == "test" && from == account {
-        return Err("Pepecoin testnet sends via /api/pay".into());
+    if net == crate::arc::NET && crate::home::same_key(from, account) {
+        return Err("The ARCADE account sends via /api/pay".into());
     }
     let (p, _) = chain_of(net)?;
     let mine_s = hex::decode(script_to(p, from)?).unwrap_or_default();
@@ -802,7 +796,7 @@ pub fn pay_send(app: &App, account: &str, b: &Value) -> Result<Value, String> {
             let (_, a) = crate::borrow::call(&net, &[("sendrawtransaction".into(), json!([hexs]))])?;
             answer(a.first().ok_or("no answer")?)?.as_str().unwrap_or("").to_string()
         }
-        Src::Test => rpc(&app.cfg, "sendrawtransaction", json!([hexs]))?.as_str().unwrap_or("").to_string(),
+        Src::Account => crate::arcwrite::broadcast(hexs)?,
     };
     app.offers.lock().unwrap().remove(id);
     for (k, e) in cache().lock().unwrap().iter_mut() {

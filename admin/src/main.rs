@@ -1,16 +1,15 @@
 //! arcadeos-admin – Einrichtung der Arcade auf ArcadeOS.
 //!
 //! Der Betreiber hat ein Konto, dessen Schluessel nur in seinem Browser liegen (12 Woerter, wie in den
-//! Arcade-Wallets). Diese Box kennt davon nur den oeffentlichen Schluessel und die Adresse. Sie
+//! Arcade-Wallets). Diese Box kennt davon nur den oeffentlichen Schluessel und die Adresse. Die Heimat ist ARCADE
+//! (home.rs; eigener Knoten arcnode, eigener Ledger arcgit.rs). Die Box
 //!   * nimmt den Betreiber einmal an (Beweis: Signatur ueber eine Zufallszahl der Box),
-//!   * beobachtet seine Adresse im Pepecoin-Testnet-Knoten (watch-only),
-//!   * fuehrt den @name-Index aus der eigenen Chain (Regeln wie die Arcades: dogecoin-arcade tags.py,
-//!     state.py _tag, tx.py determine_sender; ab Block 1.496.133),
-//!   * baut die unsignierte Claim-Transaktion und sendet nur genau diese, wenn sie signiert zurueckkommt,
+//!   * kennt seine Coins und seinen @name aus dem eigenen ARCADE-Ledger,
+//!   * baut die unsignierte Claim-Transaktion und sendet nur genau diese, wenn sie signiert zurueckkommt (arcpay.rs),
 //!   * nimmt den signierten Besitz-Nachweis (owner.py) an und legt fuer meshd about.json ab.
 //!
-//! HTTP nur auf 127.0.0.1 (Caddy reicht /admin/api/ nur aus dem LAN weiter). Laeuft als Nutzer des Knotens
-//! (liest dessen RPC-Cookie). Keine privaten Schluessel, kein Signieren auf der Box.
+//! HTTP nur auf 127.0.0.1 (Caddy reicht /admin/api/ nur aus dem LAN weiter). Keine privaten Schluessel, kein
+//! Signieren auf der Box.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
@@ -22,13 +21,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use base64::Engine;
 
 mod public;
-mod utxo;
+mod txread;
 mod msgs;
 mod share;
 mod borrow;
 mod fees;
 mod apps;
-mod appindex;
+mod insc;
 mod explorer;
 mod content;
 mod r;
@@ -37,7 +36,6 @@ mod rt;
 mod viewer;
 mod sendreq;
 mod trade;
-mod chain;
 mod wallets;
 mod omni;
 mod arc;
@@ -54,16 +52,14 @@ use ripemd::Ripemd160;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-// ------------------------------------------------------------------ Pepecoin-Testnet und Arcade-Regeln
-/// Adress-Versionen, Signier-Praefix, Gebuehr der Heimat-Chain (home.rs; bisher feste Pepecoin-Testnet-Konstanten)
+// ------------------------------------------------------------------ Heimat und Arcade-Regeln
+/// Adress-Versionen, Signier-Praefix, Gebuehr der Heimat-Chain ARCADE (home.rs)
 fn pkh() -> u8 {
     home::home().pkh
 }
 fn p2sh() -> u8 {
     home::home().p2sh
 }
-/// Pepecoin Testnet: ab hier lesen die Arcade-Indexe (dogecoin-arcade config.py TESTNET.activation_height)
-const ACTIVATION: u64 = 1_496_133;
 const MARKER: &[u8] = b"arcd"; // config.py MARKER (Class C: OP_RETURN marker || payload)
 const ANYDATA: u16 = 200; // payload.py AnyData (Omni-Kopf: version u16 BE, type u16 BE)
 const INSC: &[u8] = b"INSC"; // inscriptions.py MAGIC, VERSION 1
@@ -87,8 +83,6 @@ const RESERVED: &[&str] = &[
 
 struct Cfg {
     listen: String,
-    rpc: String,
-    cookie: PathBuf,
     state: PathBuf,
     meshd_status: PathBuf,
     release: PathBuf,
@@ -240,119 +234,12 @@ fn op_return_script(d: &[u8]) -> String {
     }
 }
 
-// ------------------------------------------------------------------ RPC zum Pepecoin-Knoten
-fn rpc(cfg: &Cfg, method: &str, params: Value) -> Result<Value, String> {
-    let v = rpc_post(cfg, &json!({"jsonrpc": "1.0", "id": "admin", "method": method, "params": params}).to_string())?;
-    if !v["error"].is_null() {
-        return Err(format!("{}", v["error"]["message"].as_str().unwrap_or("RPC error")));
-    }
-    Ok(v["result"].clone())
-}
-
-/// Rohe JSON-RPC-Anfrage (einzeln oder als Batch-Liste)
-fn rpc_post(cfg: &Cfg, body: &str) -> Result<Value, String> {
-    // Heimat mit eigenem Knoten (home.rs, Kotia): dessen Lese-Port ohne Cookie - Bloecke, Mempool, Coins einer Adresse,
-    // Weitergeben fertig signierter Transaktionen; mehr beantwortet er nicht (keine Schluessel, kein Wallet)
-    if let Some(port) = home::home().port {
-        return node_post(port, body);
-    }
-    // geliehene Chain: aus der eigenen, geprueften Liste des Blockholers (chain.rs)
-    if let Some(net) = chain::borrowed() {
-        return chain::post(net, body);
-    }
-    let cookie = std::fs::read_to_string(&cfg.cookie).map_err(|e| format!("RPC cookie: {e} (is pepecoind running?)"))?;
-    let auth = base64::engine::general_purpose::STANDARD.encode(cookie.trim());
-    let mut s = TcpStream::connect(&cfg.rpc).map_err(|e| format!("RPC: {e}"))?;
-    s.set_read_timeout(Some(Duration::from_secs(120))).ok();
-    write!(
-        s,
-        "POST / HTTP/1.1\r\nHost: {}\r\nAuthorization: Basic {auth}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        cfg.rpc,
-        body.len()
-    )
-    .map_err(|e| format!("RPC: {e}"))?;
-    let mut resp = Vec::new();
-    s.read_to_end(&mut resp).map_err(|e| format!("RPC: {e}"))?;
-    let at = resp.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4).unwrap_or(resp.len());
-    serde_json::from_slice(&resp[at..]).map_err(|_| format!("RPC: no answer ({})", String::from_utf8_lossy(&resp[..at.min(80)]).lines().next().unwrap_or("")))
-}
-
-/// JSON-RPC an einen Lese-Port ohne Cookie (chaind-ng)
-fn node_post(port: &str, body: &str) -> Result<Value, String> {
-    let mut s = TcpStream::connect_timeout(&port.parse().map_err(|_| "RPC: port")?, Duration::from_secs(3)).map_err(|e| format!("RPC: {e} (is the node running?)"))?;
-    s.set_read_timeout(Some(Duration::from_secs(120))).ok();
-    write!(s, "POST / HTTP/1.1\r\nHost: {port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
-        .map_err(|e| format!("RPC: {e}"))?;
-    let mut resp = Vec::new();
-    s.read_to_end(&mut resp).map_err(|e| format!("RPC: {e}"))?;
-    let at = resp.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4).unwrap_or(resp.len());
-    serde_json::from_slice(&resp[at..]).map_err(|_| format!("RPC: no answer ({})", String::from_utf8_lossy(&resp[..at.min(80)]).lines().next().unwrap_or("")))
-}
-
 // ------------------------------------------------------------------ Zustand
-#[derive(Default)]
-struct Index {
-    height: u64,
-    hash: String,
-    tags: BTreeMap<String, (String, String, u64)>, // tag -> (Adresse, txid, Hoehe)
-    by_addr: HashMap<String, String>,
-}
-
-impl Index {
-    fn load(path: &PathBuf) -> Index {
-        let mut ix = Index { height: ACTIVATION - 1, ..Default::default() };
-        if let Ok(v) = std::fs::read_to_string(path).map(|s| serde_json::from_str::<Value>(&s).unwrap_or(Value::Null)) {
-            if let (Some(h), Some(hash), Some(t)) = (v["height"].as_u64(), v["hash"].as_str(), v["tags"].as_object()) {
-                ix.height = h;
-                ix.hash = hash.to_string();
-                for (tag, e) in t {
-                    let (a, tx, ht) = (e[0].as_str().unwrap_or(""), e[1].as_str().unwrap_or(""), e[2].as_u64().unwrap_or(0));
-                    ix.tags.insert(tag.clone(), (a.into(), tx.into(), ht));
-                    ix.by_addr.insert(a.into(), tag.clone());
-                }
-            }
-        }
-        ix
-    }
-    fn save(&self, path: &PathBuf) {
-        let tags: serde_json::Map<String, Value> =
-            self.tags.iter().map(|(t, (a, tx, h))| (t.clone(), json!([a, tx, h]))).collect();
-        let tmp = path.with_extension("new");
-        if std::fs::write(&tmp, json!({"height": self.height, "hash": self.hash, "tags": tags}).to_string()).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
-        }
-    }
-    /// Regeln wie dogecoin-arcade state.py _tag
-    fn apply(&mut self, kind: u8, tag: &str, sender: &str, reference: Option<&str>, txid: &str, height: u64) {
-        let held = self.tags.get(tag).map(|e| e.0.clone());
-        if kind == KIND_TRANSFER {
-            let Some(to) = reference else { return };
-            if held.as_deref() != Some(sender) || to == sender || self.by_addr.contains_key(to) {
-                return;
-            }
-            self.by_addr.remove(sender);
-            self.tags.insert(tag.into(), (to.into(), txid.into(), height));
-            self.by_addr.insert(to.into(), tag.into());
-            return;
-        }
-        if held.is_some() {
-            return; // vergeben (oder schon die eigene)
-        }
-        if let Some(old) = self.by_addr.remove(sender) {
-            self.tags.remove(&old); // neuer Name gibt den alten frei
-        }
-        self.tags.insert(tag.into(), (sender.into(), txid.into(), height));
-        self.by_addr.insert(sender.into(), tag.into());
-    }
-}
-
 struct App {
     cfg: Cfg,
-    index: Mutex<Index>,
     admin: Mutex<Value>, // admin.json: operator, name, pending
     nonces: Mutex<HashMap<String, u64>>,
     offers: Mutex<HashMap<String, (String, Value, String)>>, // offer id -> (tag, unsigned tx, Adresse)
-    utxo: Mutex<utxo::Utxo>,
     msgs: Mutex<msgs::Msgs>,
 }
 
@@ -401,125 +288,10 @@ impl App {
     }
 }
 
-// ------------------------------------------------------------------ @name-Index aus der Chain
-fn index_block(app: &App, height: u64) -> Result<String, String> {
-    let cfg = &app.cfg;
-    let hash = rpc(cfg, "getblockhash", json!([height]))?.as_str().unwrap_or("").to_string();
-    let block = rpc(cfg, "getblock", json!([hash, true]))?;
-    let txids: Vec<String> = block["tx"].as_array().cloned().unwrap_or_default().iter().filter_map(|t| t.as_str().map(String::from)).collect();
-    for txid in txids.iter().skip(1) {
-        let tx = rpc(cfg, "getrawtransaction", json!([txid, 1]))?;
-        let vouts = tx["vout"].as_array().cloned().unwrap_or_default();
-        let mut found = None;
-        for o in &vouts {
-            let spk = hex::decode(o["scriptPubKey"]["hex"].as_str().unwrap_or("")).unwrap_or_default();
-            if let Some(d) = op_return_data(&spk) {
-                if d.starts_with(MARKER) {
-                    found = parse_tag_data(&d);
-                    break;
-                }
-            }
-        }
-        let Some((kind, tag)) = found else { continue };
-        // Absender (Class C): Besitzer des ERSTEN Inputs (tx.py determine_sender)
-        let vin0 = &tx["vin"][0];
-        let prev = rpc(cfg, "getrawtransaction", json!([vin0["txid"], 1]))?;
-        let n = vin0["vout"].as_u64().unwrap_or(0) as usize;
-        let spk = hex::decode(prev["vout"][n]["scriptPubKey"]["hex"].as_str().unwrap_or("")).unwrap_or_default();
-        let Some(sender) = script_address(&spk) else { continue };
-        // Empfaenger einer Uebergabe (tx.py determine_reference)
-        let addrs: Vec<String> = vouts
-            .iter()
-            .filter_map(|o| script_address(&hex::decode(o["scriptPubKey"]["hex"].as_str().unwrap_or("")).unwrap_or_default()))
-            .collect();
-        let reference = match addrs.len() {
-            0 => None,
-            1 => Some(addrs[0].clone()),
-            _ => {
-                let mut r = None;
-                let mut change_removed = false;
-                for a in &addrs {
-                    if *a == sender && !change_removed {
-                        change_removed = true;
-                        continue;
-                    }
-                    r = Some(a.clone());
-                }
-                r
-            }
-        };
-        app.index.lock().unwrap().apply(kind, &tag, &sender, reference.as_deref(), txid, height);
-        log(&format!("Block {height}: @{tag} {} {sender}", if kind == KIND_CLAIM { "beansprucht von" } else { "uebergeben von" }));
-    }
-    Ok(hash)
-}
-
-fn indexer(app: Arc<App>) {
-    let path = app.cfg.state.join("tags.json");
-    loop {
-        let step = (|| -> Result<(), String> {
-            let tip = rpc(&app.cfg, "getblockcount", json!([]))?.as_u64().unwrap_or(0);
-            // Umbau der Chain? Dann von vorn (der Index ist klein)
-            let (h, stored) = {
-                let ix = app.index.lock().unwrap();
-                (ix.height, ix.hash.clone())
-            };
-            if h >= ACTIVATION && !stored.is_empty() {
-                let now_hash = rpc(&app.cfg, "getblockhash", json!([h])).ok().and_then(|v| v.as_str().map(String::from));
-                if now_hash.as_deref() != Some(stored.as_str()) {
-                    log("Chain hat sich umgebaut: Namens-Index neu");
-                    *app.index.lock().unwrap() = Index { height: ACTIVATION - 1, ..Default::default() };
-                }
-            }
-            let mut height = app.index.lock().unwrap().height;
-            let mut changed = false;
-            while height < tip {
-                let hash = index_block(&app, height + 1)?;
-                height += 1;
-                {
-                    let mut ix = app.index.lock().unwrap();
-                    ix.height = height;
-                    ix.hash = hash;
-                }
-                changed = true;
-                if height % 2000 == 0 {
-                    app.index.lock().unwrap().save(&path);
-                }
-            }
-            if changed {
-                app.index.lock().unwrap().save(&path);
-                app.write_about();
-            }
-            Ok(())
-        })();
-        if let Err(e) = step {
-            log(&format!("Index: {e}"));
-        }
-        std::thread::sleep(Duration::from_secs(20));
-    }
-}
-
-/// Claims im Mempool fuer diesen Namen (noch nicht in einem Block)
-fn pending_claims(app: &App, tag: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    // Kotia: Claims gehen auf ARCADE; wartend kennt die Box nur ihre eigenen (arcpay.rs), sonst entscheidet der Block
-    // (ein zweiter Claim desselben Namens verliert nach den Regeln)
-    if home::is_kot() {
-        return arcpay::pending_claims(tag);
-    }
-    let Ok(ids) = rpc(&app.cfg, "getrawmempool", json!([])) else { return out };
-    for id in ids.as_array().cloned().unwrap_or_default().iter().take(300) {
-        let Ok(tx) = rpc(&app.cfg, "getrawtransaction", json!([id, 1])) else { continue };
-        for o in tx["vout"].as_array().cloned().unwrap_or_default() {
-            let spk = hex::decode(o["scriptPubKey"]["hex"].as_str().unwrap_or("")).unwrap_or_default();
-            if let Some((KIND_CLAIM, t)) = op_return_data(&spk).and_then(|d| parse_tag_data(&d)) {
-                if t == tag {
-                    out.push(id.as_str().unwrap_or("").to_string());
-                }
-            }
-        }
-    }
-    out
+/// Eingereichte Claims fuer diesen Namen, die noch in keinem Block stehen: die Box kennt nur ihre eigenen (arcpay.rs),
+/// sonst entscheidet der Block (ein zweiter Claim desselben Namens verliert nach den Regeln)
+fn pending_claims(_app: &App, tag: &str) -> Vec<String> {
+    arcpay::pending_claims(tag)
 }
 
 // ------------------------------------------------------------------ HTTP
@@ -531,7 +303,6 @@ fn err(code: u16, msg: impl Into<String>) -> Resp {
 
 fn status(app: &App) -> Resp {
     let admin = app.admin.lock().unwrap().clone();
-    let chain = rpc(&app.cfg, "getblockchaininfo", json!([])).ok();
     let tag = app.operator_addr().and_then(|a| names::tag_of(app, &a));
     let mut operator = admin["operator"].clone();
     if let Some(a) = app.operator_addr() {
@@ -541,8 +312,6 @@ fn status(app: &App) -> Resp {
         "node_id": app.node_id(),
         "version": app.version(),
         "home": home::describe(),
-        "chain": chain.map(|c| json!({"chain": c["chain"], "blocks": c["blocks"], "headers": c["headers"],
-                                       "ibd": c["initialblockdownload"]})),
         "names_height": names::height(app),
         "names_ready": names::ready(app),
         "names": names::status(app),
@@ -551,13 +320,8 @@ fn status(app: &App) -> Resp {
         "tag": tag,
         "pending": admin["pending"],
         "owner": admin["owner"],
-        "source": chain::status(),
         "arcade": arc::status(),
     }))
-}
-
-fn chain_tip(app: &App) -> Option<u64> {
-    rpc(&app.cfg, "getblockcount", json!([])).ok()?.as_u64()
 }
 
 fn challenge(app: &App) -> Resp {
@@ -608,44 +372,13 @@ fn clean_name(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).take(60).collect::<String>().trim().to_string()
 }
 
-fn utxos(app: &App, addr: &str) -> Result<Vec<Value>, String> {
-    match home::home().port {
-        Some(_) => home_coins(app, addr),
-        None => utxo::coins(app, addr),
-    }
-}
-
-/// Die Coins einer Adresse auf der Heimat mit eigenem Knoten (chaind getaddresscoins, mit Mempool): {txid, vout, sats,
-/// confirmations, scriptPubKey}. Unreife Belohnungen (coinbase/coinstake unter der Reife der Chain) fehlen.
-fn home_coins(app: &App, addr: &str) -> Result<Vec<Value>, String> {
-    let h = home::home();
-    let r = rpc(&app.cfg, "getaddresscoins", json!([home::norm(addr)]))?;
-    let ripe = h.params.map(|p| p.coinbase_maturity as u64).unwrap_or(0);
-    Ok(r["coins"].as_array().cloned().unwrap_or_default().into_iter()
-        .filter(|c| !(c["coinbase"] == true && c["confirmations"].as_u64().unwrap_or(0) <= ripe))
-        .map(|c| json!({"txid": c["txid"], "vout": c["vout"], "sats": c["sats"], "confirmations": c["confirmations"], "scriptPubKey": c["scriptPubKey"]}))
+/// Die Coins eines Kontos auf ARCADE (arcpay.rs: eigener Ledger plus Wechselgeld eigener Sendungen):
+/// {txid, vout, sats, confirmations (1 = im Ledger, 0 = eingereicht), scriptPubKey}
+fn utxos(_app: &App, addr: &str) -> Result<Vec<Value>, String> {
+    let script = key_script(addr).ok_or("P2PKH addresses only")?;
+    Ok(arcpay::account_coins(&script).into_iter()
+        .map(|c| json!({"txid": c.0, "vout": c.1, "sats": c.2, "confirmations": u64::from(c.3), "scriptPubKey": script}))
         .collect())
-}
-
-/// Eingaben und Ausgaben einer vom Browser signierten Rohtransaktion: ([(txid, vout)], [(Wert, Skript hex)], Zeitfeld).
-/// Auf der Heimat mit eigenem Knoten selbst gelesen (der Lese-Port kennt kein decoderawtransaction), sonst ueber den Knoten.
-pub(crate) fn read_raw(cfg: &Cfg, hexs: &str) -> Result<(Vec<(String, u32)>, Vec<(u64, String)>, Option<u32>), String> {
-    if let Some(p) = home::home().params {
-        let raw = hex::decode(hexs.trim()).map_err(|_| "not hex".to_string())?;
-        let t = arcade_chain::Tx::parse_with(&raw, &p.format).map_err(|_| "transaction unreadable".to_string())?;
-        if t.raw.len() != raw.len() {
-            return Err("transaction unreadable (trailing bytes)".into());
-        }
-        let ins = t.inputs.iter().map(|i| (i.prevout.txid.to_hex(), i.prevout.vout)).collect();
-        let outs = t.outputs.iter().map(|o| (o.value, hex::encode(&o.script_pubkey))).collect();
-        return Ok((ins, outs, t.time));
-    }
-    let dec = rpc(cfg, "decoderawtransaction", json!([hexs]))?;
-    let ins = dec["vin"].as_array().into_iter().flatten()
-        .map(|a| (a["txid"].as_str().unwrap_or("").to_string(), a["vout"].as_u64().unwrap_or(u64::MAX) as u32)).collect();
-    let outs = dec["vout"].as_array().into_iter().flatten()
-        .map(|a| (sats(&a["value"]), a["scriptPubKey"]["hex"].as_str().unwrap_or("").to_string())).collect();
-    Ok((ins, outs, None))
 }
 
 /// Ist die signierte Transaktion genau das Angebot (dieselben Eingaben, Ausgaben und, wo es eines gibt, Zeitfeld)?
@@ -658,11 +391,6 @@ pub(crate) fn is_offered(tx: &Value, got: &(Vec<(String, u32)>, Vec<(u64, String
         && outs.len() == want_out.len()
         && outs.iter().zip(&want_out).all(|((v, s), w)| w["value"].as_u64() == Some(*v) && w["script"].as_str() == Some(s.as_str()))
         && tx["time"].as_u64().map(|t| t as u32) == *time
-}
-
-fn sats(v: &Value) -> u64 {
-    // Betrag in PEP (Gleitkomma von Core) -> Satoshi, gerundet
-    (v.as_f64().unwrap_or(0.0) * COIN as f64).round() as u64
 }
 
 fn balance(app: &App) -> Resp {
@@ -688,12 +416,11 @@ fn name_check_for(app: &App, q: &str, me: Option<&str>) -> Value {
         Ok(t) => t,
         Err(e) => return json!({"ok": false, "reason": e}),
     };
-    // Heimat, dann ARCADE (names.rs); "dir" heisst: derselbe Schluessel, auf welcher Chain auch immer
+    // auf ARCADE (names.rs); "dir" heisst: derselbe Schluessel, in welcher Adress-Form auch immer
     if let Some(hd) = names::holder(app, &tag) {
         let mine = me.is_some_and(|m| names::holds(app, &tag, m));
-        let on = if hd.chain == "home" { home::home().name } else { "ARCADE" };
-        return json!({"ok": mine, "tag": tag, "taken": !mine, "mine": mine, "by": hd.address, "txid": hd.txid, "height": hd.height,
-            "chain": hd.chain, "reason": if mine { format!("already yours (on {on})") } else { format!("taken (on {on})") }});
+        return json!({"ok": mine, "tag": tag, "taken": !mine, "mine": mine, "by": hd.address, "height": hd.height,
+            "reason": if mine { "already yours" } else { "taken" }});
     }
     let pending = pending_claims(app, &tag);
     if !pending.is_empty() {
@@ -722,68 +449,17 @@ fn build_claim(app: &App, addr: &str, want: &str) -> Result<Value, (u16, String)
     if !names::ready(app) {
         return Err((503, "name index not ready yet".into()));
     }
+    // Claim als ARCADE-Transaktion im v1-Format (arcade-ledger tags.rs claim_payload); arcpay setzt "arcd" selbst davor
     let data = tag_data(&tag, KIND_CLAIM);
-    // Kotia als Heimat: @names leben nur auf ARCADE (Plan names-nur-arcade) - Claim als ARCADE-Transaktion im
-    // v1-Format (arcade-ledger tags.rs claim_payload); arcpay setzt "arcd" selbst davor
-    if home::is_kot() {
-        let mut v = arcpay::fund_claim(app, addr, &data[MARKER.len()..], &tag)?;
-        v["tag"] = json!(tag);
-        return Ok(v);
-    }
-    let op_return = op_return_script(&data);
-    let mut v = fund(app, addr, vec![(0, op_return)], &tag)?;
+    let mut v = arcpay::fund_claim(app, addr, &data[MARKER.len()..], &tag)?;
     v["tag"] = json!(tag);
     Ok(v)
 }
 
-/// Unsignierte Transaktion von `addr`: diese Outputs, Coins nur von `addr` (groesste zuerst), Rest zurueck.
+/// Unsignierte Transaktion von `addr` auf ARCADE: diese Outputs, Coins nur von `addr`, Rest zurueck (arcpay.rs).
 /// Als Angebot gemerkt; `label` ist der @name (Claim) oder "#..." fuer anderes.
 fn fund(app: &App, addr: &str, outs: Vec<(u64, String)>, label: &str) -> Result<Value, (u16, String)> {
-    let mut coins = utxos(app, addr).map_err(|e| (502, e))?;
-    coins.sort_by_key(|c| std::cmp::Reverse(c["sats"].as_u64().unwrap_or(0)));
-    let h = home::key_hash(addr).ok_or((400, "P2PKH addresses only".to_string()))?;
-    let mine = p2pkh_script(&h);
-    let need: u64 = outs.iter().map(|o| o.0).sum();
-    let out_size: u64 = outs.iter().map(|o| 8 + varint(o.1.len() / 2).len() as u64 + o.1.len() as u64 / 2).sum();
-    let mut inputs = Vec::new();
-    let mut total = 0u64;
-    let mut fee = 0u64;
-    for c in &coins {
-        if c["scriptPubKey"].as_str() != Some(mine.as_str()) {
-            continue;
-        }
-        inputs.push(json!({"txid": c["txid"], "vout": c["vout"], "script": mine, "amount": c["sats"].as_u64().unwrap_or(0)}));
-        total += c["sats"].as_u64().unwrap_or(0);
-        let size = 10 + inputs.len() as u64 * 148 + out_size + 34;
-        fee = size.div_ceil(1000) * min_fee_per_kb();
-        if total >= need + fee + dust() {
-            break;
-        }
-    }
-    if inputs.is_empty() || total < need + fee {
-        let u = home::home().unit;
-        return Err((400, format!("Not enough {u} on {addr}: {} {u} needed.", fmt_pep((need + fee).max(min_fee_per_kb())))));
-    }
-    let change = total - need - fee;
-    let mut outputs: Vec<Value> = outs.iter().map(|(v, s)| json!({"value": v, "script": s})).collect();
-    if change >= dust() {
-        outputs.push(json!({"value": change, "script": mine}));
-    }
-    let tx = json!({"version": 1, "locktime": 0, "inputs": inputs, "outputs": outputs, "fee": total - outputs.iter().map(|o| o["value"].as_u64().unwrap_or(0)).sum::<u64>()});
-    let mut tx = tx;
-    // Kotia (PPCoin-Art): jede Transaktion traegt ihre Zeit; der Browser signiert sie mit (crypto.js signTx)
-    if home::home().params.is_some_and(|p| p.format.tx_time) {
-        tx["time"] = json!(now());
-    }
-    let mut id = [0u8; 8];
-    getrandom::getrandom(&mut id).ok();
-    let id = hex::encode(id);
-    let mut offers = app.offers.lock().unwrap();
-    if offers.len() > 200 {
-        offers.clear();
-    }
-    offers.insert(id.clone(), (label.to_string(), tx.clone(), addr.to_string()));
-    Ok(json!({"offer": id, "tx": tx}))
+    arcpay::fund_outputs(app, addr, outs, label)
 }
 
 fn fmt_pep(s: u64) -> String {
@@ -810,21 +486,13 @@ fn send_offer(app: &App, addr: &str, b: &Value) -> Result<(String, String), (u16
     if owner != addr {
         return Err((403, "This offer belongs to another account.".into()));
     }
-    // Nachrichten und Ankuendigungen gehen auf ARCADE (arcpay.rs): dort pruefen und einreichen
-    if tx["chain"].as_str() == Some(crate::arc::NET) {
-        let txid = arcpay::send(&tx, hexs)?;
-        app.offers.lock().unwrap().remove(id);
-        log(&format!("{tag} auf ARCADE gesendet: {txid}"));
-        return Ok((txid, tag));
+    // alles geht auf ARCADE (arcpay.rs): dort pruefen und einreichen
+    if tx["chain"].as_str() != Some(crate::arc::NET) {
+        return Err((400, "This offer is not for the ARCADE chain - build it again.".into()));
     }
-    let got = read_raw(&app.cfg, hexs).map_err(|e| (400, format!("transaction unreadable: {e}")))?;
-    if !is_offered(&tx, &got) {
-        return Err((400, "That is not the offered transaction - nothing sent.".into()));
-    }
-    let txid = rpc(&app.cfg, "sendrawtransaction", json!([hexs])).map_err(|e| (502, format!("the {} node refused it: {e}", home::home().name)))?;
+    let txid = arcpay::send(&tx, hexs)?;
     app.offers.lock().unwrap().remove(id);
-    let txid = txid.as_str().unwrap_or("").to_string();
-    log(&format!("{} gesendet: {txid}", if tag.starts_with('#') { tag.clone() } else { format!("Claim @{tag}") }));
+    log(&format!("{} auf ARCADE gesendet: {txid}", if tag.starts_with('#') { tag.clone() } else { format!("Claim @{tag}") }));
     Ok((txid, tag))
 }
 
@@ -835,7 +503,7 @@ fn owner(app: &App, b: &Value) -> Resp {
     if expires <= now() || expires > now() + OWNER_MOST_DAYS * 86400 {
         return err(400, format!("Ablauf muss in der Zukunft liegen, hoechstens {OWNER_MOST_DAYS} Tage"));
     }
-    // Netz-Wort der Heimat ("kot" auf Kotia, "test" auf Pepecoin Testnet), signiert mit ihrem Praefix
+    // Netz-Wort der Heimat ("arctest"), signiert mit V1_SIGN_MAGIC (home.rs) wie bei arcade-v1
     let words = format!("arcade-owner\n{}\n{node}\n{addr}\n{expires}", home::home().net);
     if !verify_message(sig, &words, &addr) {
         return err(400, "Signatur passt nicht zum Betreiber");
@@ -966,8 +634,6 @@ fn route(app: &App, method: &str, url: &str, body: &Value) -> Resp {
 fn main() {
     let cfg = Cfg {
         listen: env("ADMIN_LISTEN", "127.0.0.1:8090"),
-        rpc: env("ADMIN_RPC", "127.0.0.1:44873"),
-        cookie: env("ADMIN_COOKIE", "/media/hdd/arcadeos/pepecoin-testnet/testnet3/.cookie").into(),
         state: env("ADMIN_STATE", "/state/arcade").into(),
         meshd_status: env("ADMIN_MESHD", "/run/meshd.json").into(),
         release: env("ADMIN_RELEASE", "/etc/arcadeos-release").into(),
@@ -976,44 +642,17 @@ fn main() {
         return selftest();
     }
     std::fs::create_dir_all(&cfg.state).ok();
-    // Kettenquelle: lokaler Knoten oder geliehen (CHAIN=borrow:<net> in <state>/config)
-    chain::init(&cfg.state);
-    // Heimat-Chain (home.rs): HOME=kot|test in <state>/config
-    home::init(&cfg.state);
     let admin = std::fs::read_to_string(cfg.state.join("admin.json"))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_else(|| json!({"operator": null, "name": "", "pending": null, "owner": null}));
-    let index = Index::load(&cfg.state.join("tags.json"));
-    let app = Arc::new(App { cfg, index: Mutex::new(index), admin: Mutex::new(admin), nonces: Default::default(), offers: Default::default(), utxo: Default::default(), msgs: Default::default() });
+    let app = Arc::new(App { cfg, admin: Mutex::new(admin), nonces: Default::default(), offers: Default::default(), msgs: Default::default() });
     // ADMIN_ONLY=share: nur das Teilen (Tests mit eigener meshd-Instanz; keine Indizes)
     if env("ADMIN_ONLY", "") != "share" {
         app.write_about();
-        // Kotia als Heimat (Plan Schritt 8): Pepecoin Testnet wird nicht mehr gelesen - kein Blockholer, kein UTXO- und
-        // kein App-Index davon; ihre Dateien bleiben als Sicherung liegen
-        let tpep = !home::is_kot();
-        // geliehen: EIN Blockholer fuer alle Indexe
-        if tpep && chain::borrowed().is_some() {
-            let st = app.cfg.state.clone();
-            std::thread::spawn(move || chain::run(st));
-        }
-        // @names: bei Kotia nur auf ARCADE (arcgit.rs, names.rs); der Pepecoin-Testnet-Index laeuft nur als Heimat test
-        if !home::is_kot() {
-            let a = app.clone();
-            std::thread::spawn(move || indexer(a));
-        }
-        let a = app.clone();
-        if tpep {
-            std::thread::spawn(move || utxo::run(a));
-        }
         let a = app.clone();
         std::thread::spawn(move || msgs::run(a));
-        // App-Index aus der Chain (welche Apps es gibt; was Nutzer sehen, schaltet der Betreiber: apps.rs)
-        let a = app.clone();
-        if tpep {
-            std::thread::spawn(move || appindex::run(a));
-        }
-        // ... und aus allen anderen Chains, eigenen und geliehenen (appnets.rs, 2026-12-07)
+        // App-Index aus den Chains (appnets.rs; welche Apps Nutzer sehen, schaltet der Betreiber: apps.rs)
         let a = app.clone();
         std::thread::spawn(move || appnets::run(a));
         arcgit::run();
@@ -1069,7 +708,8 @@ fn main() {
 /// Selbsttest gegen die Werte, die Browser-Code und pepecoind bestaetigt haben
 fn selftest() {
     let pk = hex::decode("02a7451395735369f2ecdfc829c0f774e88ef1303dfe5b2f04dbaab30a535dfdd6").unwrap();
-    let addr = b58check(pkh(), &hash160(&pk));
+    // ein alter Besitz-Nachweis (Pepecoin-Testnet-Adresse, derselbe Schluessel; V1_SIGN_MAGIC wie heute)
+    let addr = b58check(113, &hash160(&pk));
     assert_eq!(addr, "nZVmfmUtKPmskB9Ds4P9GUJy9eYFqPKHqH");
     let msg = format!("arcade-owner\ntest\n44872a94f3b2ed417c01089d156e31ad4c15888624c56f6c294954b94e8c6cdc\n{addr}\n1800000000");
     let sig = "IJZ1UWHPqyQapX3kfh13ywN0LnwUUKaZaYcAA+wgJvVIbwe/DkqJ92wBCKNAqGydfUebdHF8BWEWOqWigtPN5UA=";
@@ -1079,24 +719,12 @@ fn selftest() {
     assert_eq!(parse_tag_data(&tag_data("arcados_box", KIND_CLAIM)), Some((KIND_CLAIM, "arcados_box".into())));
     assert!(validate_tag("Admin").is_err() && validate_tag("a-b").is_err() && validate_tag("x").is_err());
     assert_eq!(validate_tag("@LiteWorlds").unwrap(), "liteworlds");
-    let mut ix = Index::default();
-    ix.apply(KIND_CLAIM, "bob", "A", None, "t1", 1);
-    ix.apply(KIND_CLAIM, "bob", "B", None, "t2", 2); // vergeben
-    ix.apply(KIND_CLAIM, "bobby", "A", None, "t3", 3); // gibt bob frei
-    assert_eq!(ix.tags.get("bobby").unwrap().0, "A");
-    assert!(!ix.tags.contains_key("bob"));
-    ix.apply(KIND_TRANSFER, "bobby", "A", Some("C"), "t4", 4);
-    assert_eq!(ix.by_addr.get("C").map(String::as_str), Some("bobby"));
     println!("selftest ok");
 }
 
-/// Eine eingeschriebene Inschrift auf der Heimat (Kotia: appnets.rs, Pepecoin Testnet: appindex.rs)
-pub(crate) fn home_inscription(txid: &str) -> Option<appindex::Insc> {
-    if home::is_kot() {
-        appnets::inscription(txid).filter(|(net, _)| *net == "kot").map(|(_, i)| i)
-    } else {
-        appindex::inscription(txid)
-    }
+/// Eine eingeschriebene Inschrift auf der Heimat ARCADE (appnets.rs "arctest")
+pub(crate) fn home_inscription(txid: &str) -> Option<insc::Insc> {
+    appnets::inscription(txid).filter(|(net, _)| *net == arc::NET).map(|(_, i)| i)
 }
 
 /// P2PKH-Skript (hex) des Schluessels hinter einer Adresse (gleich auf welcher bekannten Chain)
@@ -1145,28 +773,16 @@ mod offer_tests {
 }
 
 /// Eine Inschrift der Heimat nach ihrer laufenden Nummer: (txid, Inschrift)
-pub(crate) fn home_inscription_by_number(n: u64) -> Option<(String, appindex::Insc)> {
-    if home::is_kot() {
-        appnets::by_number("kot", n)
-    } else {
-        appindex::by_number(n)
-    }
+pub(crate) fn home_inscription_by_number(n: u64) -> Option<(String, insc::Insc)> {
+    appnets::by_number(arc::NET, n)
 }
 
 /// Alle Inschriften der Heimat, neueste zuerst
-pub(crate) fn home_inscriptions() -> Vec<(String, appindex::Insc)> {
-    if home::is_kot() {
-        appnets::all_newest_first("kot")
-    } else {
-        appindex::all_newest_first()
-    }
+pub(crate) fn home_inscriptions() -> Vec<(String, insc::Insc)> {
+    appnets::all_newest_first(arc::NET)
 }
 
 /// Bis wohin der Inschriften-Index der Heimat gelesen hat
 pub(crate) fn home_index_height() -> u32 {
-    if home::is_kot() {
-        appnets::height("kot")
-    } else {
-        appindex::progress().0
-    }
+    appnets::height(arc::NET)
 }

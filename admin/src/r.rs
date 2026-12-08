@@ -7,8 +7,8 @@
 
 use serde_json::{json, Value};
 
-use crate::appindex::Insc;
-use crate::{rpc, App};
+use crate::insc::Insc;
+use crate::App;
 
 fn q<'a>(query: &'a str, k: &str) -> Option<&'a str> {
     query.split('&').find_map(|kv| kv.strip_prefix(k).and_then(|r| r.strip_prefix('=')))
@@ -110,7 +110,7 @@ fn wallet(app: &App, query: &str, pass: &str, origin: Option<&str>) -> (u16, Val
         Ok(t) => t,
         Err(e) => return e,
     };
-    // Coins der Heimat (bestaetigt und unbestaetigt), in ganzen Coins; null solange die Quelle sie nicht kennt
+    // Coins auf ARCADE (bestaetigt und unbestaetigt), in ganzen Coins; null solange die Quelle sie nicht kennt
     let spendable = crate::utxos(app, &t.address)
         .ok()
         .map(|c| c.iter().map(|x| x["sats"].as_u64().unwrap_or(0)).sum::<u64>() as f64 / crate::COIN as f64);
@@ -118,7 +118,7 @@ fn wallet(app: &App, query: &str, pass: &str, origin: Option<&str>) -> (u16, Val
     let h = crate::home::home();
     let tag = crate::names::tag_of(app, &t.address);
     (200, json!({
-        "network": h.net, "mainnet": h.mainnet, "addresses": [t.address], "tag": tag,
+        "network": h.net, "mainnet": false, "addresses": [t.address], "tag": tag,
         "coin": {"spendable": spendable, "ticker": h.unit}, "spendable": spendable,
         "tokens": [], "inscriptions": owned, "wallet": "account",
     }))
@@ -181,27 +181,22 @@ pub fn handle(app: &App, path: &str, query: &str, pass: &str, origin: Option<&st
             let page = crate::viewer::viewer_of(app, query, pass, origin).map(|t| t.page);
             crate::arcwrite::status(app, page.as_deref(), id)
         }
-        // Ist eine Transaktion im Block? (fuer Tausche: settled erst nach dem Block)
-        // Heimat mit eigenem Knoten: der Lese-Port kennt kein getrawtransaction, nur den Mempool (unbestaetigt bekannt)
-        ["tx", txid] if txid.len() == 64 && txid.bytes().all(|c| c.is_ascii_hexdigit()) && crate::home::home().port.is_some() => {
-            let t = txid.to_ascii_lowercase();
-            let waiting = rpc(&app.cfg, "getrawmempool", json!([])).ok().is_some_and(|m| m.as_array().is_some_and(|a| a.iter().any(|x| x.as_str() == Some(t.as_str()))));
-            (200, json!({"txid": t, "known": waiting, "confirmed": false, "confirmations": 0, "conflicted": false, "mempool_only": true}))
-        }
+        // Ist eine Transaktion im Block? (fuer Tausche: settled erst nach dem Block) - beim eigenen ARCADE-Knoten
         ["tx", txid] if txid.len() == 64 && txid.bytes().all(|c| c.is_ascii_hexdigit()) => {
-            match rpc(&app.cfg, "getrawtransaction", json!([txid.to_ascii_lowercase(), 1])) {
-                Ok(v) => {
+            let t = txid.to_ascii_lowercase();
+            match crate::arc::one("gettxheight", json!([t])) {
+                Ok(v) if !v.is_null() => {
                     let c = v["confirmations"].as_u64().unwrap_or(0);
-                    (200, json!({"txid": txid, "known": true, "confirmed": c > 0, "confirmations": c, "conflicted": false}))
+                    (200, json!({"txid": t, "known": true, "confirmed": c > 0, "confirmations": c, "conflicted": false}))
                 }
-                Err(_) => (200, json!({"txid": txid, "known": false, "confirmed": false, "confirmations": 0, "conflicted": false})),
+                _ => (200, json!({"txid": t, "known": false, "confirmed": false, "confirmations": 0, "conflicted": false})),
             }
         }
         ["blockheight"] => (200, json!(crate::home_index_height())),
         ["blocktime"] => {
-            let t = rpc(&app.cfg, "getblockcount", json!([]))
-                .and_then(|n| rpc(&app.cfg, "getblockhash", json!([n])))
-                .and_then(|h| rpc(&app.cfg, "getblock", json!([h, true])))
+            let t = crate::arc::one("getblockcount", json!([]))
+                .and_then(|n| crate::arc::one("getblockhash", json!([n])))
+                .and_then(|h| crate::arc::one("getblock", json!([h, true])))
                 .map(|b| b["time"].clone())
                 .unwrap_or(Value::Null);
             (200, t)

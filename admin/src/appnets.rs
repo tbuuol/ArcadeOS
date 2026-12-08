@@ -20,7 +20,7 @@ use arcade_chain::params::ChainParams;
 use arcade_chain::{Block, Hash256};
 use serde_json::{json, Value};
 
-use crate::appindex::{Card, Idx, Insc};
+use crate::insc::{Card, Idx, Insc};
 use crate::{log, App};
 
 /// Bloecke je Schritt: eigener Knoten / geliehen (ueber das Mesh)
@@ -59,7 +59,8 @@ fn params_of(net: &str) -> Option<&'static ChainParams> {
 }
 
 /// Die Chains, die jetzt gelesen werden: alle eigenen Knoten, ARCADE Testnet vom eigenen Knoten (arcnode), dazu jede
-/// geliehene (Leihen an), die kein eigener Knoten ist. Pepecoin Testnet nicht (appindex.rs).
+/// geliehene (Leihen an), die kein eigener Knoten ist. Pepecoin Testnet nicht: es bleibt leihbar (Wallet), seine Apps
+/// liest die Arcade nicht mehr (Heimat ARCADE, Plan arcade-heimat).
 pub fn nets() -> Vec<Net> {
     let mut v: Vec<Net> = OWN.iter().filter_map(|(n, name, port)| Some(Net { net: n, name, params: params_of(n)?, src: Src::Own(port) })).collect();
     v.push(Net { net: crate::arc::NET, name: "ARCADE Testnet", params: crate::arc::params(), src: Src::Arc });
@@ -208,10 +209,10 @@ pub fn blob(id: &str) -> Option<(String, u8, Vec<u8>)> {
 }
 
 /// Ein Block in der Form, die appindex.rs liest (Inputs: Vorgaenger + scriptSig; Ausgaben: Betrag + Skript)
-pub(crate) fn txs_of(b: &Block) -> Vec<crate::utxo::Tx<'_>> {
-    b.txs.iter().map(|t| crate::utxo::Tx {
+pub(crate) fn txs_of(b: &Block) -> Vec<crate::txread::Tx<'_>> {
+    b.txs.iter().map(|t| crate::txread::Tx {
         txid: t.txid.0,
-        ins: t.inputs.iter().map(|i| crate::utxo::TxIn { prev: (i.prevout.txid.0, i.prevout.vout), sig: &i.script_sig }).collect(),
+        ins: t.inputs.iter().map(|i| crate::txread::TxIn { prev: (i.prevout.txid.0, i.prevout.vout), sig: &i.script_sig }).collect(),
         outs: t.outputs.iter().map(|o| (o.value, &o.script_pubkey[..])).collect(),
     }).collect()
 }
@@ -339,7 +340,7 @@ pub fn cards() -> Vec<(&'static str, Card)> {
     let a: Vec<(&'static str, Arc<One>)> = all().lock().unwrap().iter().map(|(k, v)| (*k, v.clone())).collect();
     let mut out = Vec::new();
     for (net, o) in a {
-        for c in crate::appindex::newest(&o.ix.lock().unwrap().cards) {
+        for c in crate::insc::newest(&o.ix.lock().unwrap().cards) {
             out.push((net, c));
         }
     }
@@ -393,7 +394,7 @@ pub fn status() -> Vec<Value> {
         out.push(json!({"chain": n.net, "name": n.name,
             "source": match n.src { Src::Own(_) => "own", Src::Borrowed => "borrowed", Src::Arc => "borrowed" },
             "from": n.params.index_start, "height": g.height, "tip": *o.tip.lock().unwrap(), "inscriptions": g.inscriptions,
-            "apps": crate::appindex::newest(&g.cards).len(), "error": o.error.lock().unwrap().clone()}));
+            "apps": crate::insc::newest(&g.cards).len(), "error": o.error.lock().unwrap().clone()}));
     }
     out
 }
@@ -447,7 +448,7 @@ mod tests {
         let s1 = piece(1, &first);
         let s0 = piece(0, &content[1_000..]);
         for (n, s) in [(1u8, &s1), (2u8, &s0)] {
-            let tx = crate::utxo::Tx { txid: [n; 32], ins: vec![crate::utxo::TxIn { prev: ([9; 32], 0), sig: &sig }], outs: vec![(0, &s[..])] };
+            let tx = crate::txread::Tx { txid: [n; 32], ins: vec![crate::txread::TxIn { prev: ([9; 32], 0), sig: &sig }], outs: vec![(0, &s[..])] };
             ix.apply(&tx, &marker, 1_600_000, 1, &mut |_, _| None);
         }
         assert_eq!(ix.cards.len(), 1);

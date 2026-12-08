@@ -19,22 +19,25 @@
 //!   seine Box pruefen (`check`: genau die Absprache, nur Coins von A und B, B zahlt nicht mehr als vereinbart, und
 //!   der eigene Index wuerde beide Seiten bewegen), signiert seine Inputs, und die Box von B fuegt beide Haelften
 //!   zusammen, prueft noch einmal und sendet (`send`).
-//! * Nur Pepecoin-Testnet: Adressen anderer Netze (Mainnet) sind unlesbar und werden abgelehnt.
+//! * Nur die Heimat ARCADE: Adressen anderer Netze sind unlesbar und werden abgelehnt. Geoeffnet ist der Tausch dort
+//!   noch nicht (Plan arcade-heimat D4: das Oeffnen ist ein eigener Plan, TRADES_OPEN).
 
 use std::collections::HashSet;
 
 use serde_json::{json, Value};
 
-use crate::appindex::{bundle_data, parse_bundle, swap_data, Bundle, Leg, BUNDLE_MOST};
-use crate::utxo::{shown, Txid};
+use crate::insc::{bundle_data, parse_bundle, swap_data, Bundle, Leg, BUNDLE_MOST};
+use crate::txread::{shown, Txid};
 use crate::{dust, min_fee_per_kb, App, ANYDATA, MARKER};
 
 const MOST_INPUTS: usize = 20; // je Seite
-/// mehr Gebuehr nimmt keine Pruefung hin (50 x die kleinste je kB: 0,5 tPEP, 0,005 KOT)
+/// mehr Gebuehr nimmt keine Pruefung hin (50 x die kleinste je kB der Heimat)
 fn most_fee() -> u64 {
     50 * min_fee_per_kb()
 }
 const SEQ: u32 = 0xffff_ffff;
+/// Tausch zwischen Spielern: zu, bis ein eigener Plan ihn auf ARCADE oeffnet (Plan arcade-heimat D4)
+const TRADES_OPEN: bool = false;
 
 /// Die Absprache aus Sicht der Chain: A signiert zuerst und steht vorn
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,8 +113,8 @@ pub fn terms(a: &str, b: &str, a_gives: &Value, b_gives: &Value) -> Result<Terms
     let bundle = a_gives.is_array() || b_gives.is_array();
     let (ag, bg) = (side(a_gives, bundle)?, side(b_gives, bundle)?);
     for x in [a, b] {
-        if crate::utxo::key_of(x).filter(|k| k[0] == 0).is_none() {
-            return Err("not a Pepecoin testnet address (mainnet is refused)".into());
+        if crate::txread::key_of(x).filter(|k| k[0] == 0).is_none() {
+            return Err("not an ARCADE address (other networks and mainnet are refused)".into());
         }
     }
     if a == b {
@@ -140,7 +143,7 @@ fn b_pays_fee(t: &Terms) -> bool {
 }
 
 fn script_of(addr: &str) -> String {
-    crate::utxo::script_of(&crate::utxo::key_of(addr).unwrap())
+    crate::txread::script_of(&crate::txread::key_of(addr).unwrap())
 }
 
 /// Die Ausgaben mit der Nutzlast: Class C (OP_RETURN) fuer eins gegen eins, Class B fuer ein Buendel
@@ -265,7 +268,7 @@ pub struct Checked {
 /// Prueft eine Transaktion gegen die Absprache. `full`: beide haben signiert, sonst nur A (die Inputs von B leer).
 /// `owners`: jetzige Besitzer der Inschriften der Absprache; `h`: Hoehe, an der der Index sie liest.
 pub fn verify(t: &Terms, raw: &[u8], a_coins: &[Coin], b_coins: &[Coin], owners: &[(String, String)], h: u32, full: bool) -> Result<Checked, String> {
-    let tx = crate::utxo::parse_tx(raw).map_err(|_| "that is not a transaction".to_string())?;
+    let tx = crate::txread::parse_tx(raw).map_err(|_| "that is not a transaction".to_string())?;
     let (version, locktime) = ends(raw)?;
     let ins: Vec<((Txid, u32), &[u8])> = tx.ins.iter().map(|i| (i.prev, i.sig)).collect();
     if serialize(version, locktime, &ins, &tx.outs) != raw {
@@ -350,7 +353,7 @@ pub fn verify(t: &Terms, raw: &[u8], a_coins: &[Coin], b_coins: &[Coin], owners:
         return Err(format!("{} would pay more than agreed", t.a));
     }
     // was der Index damit taete: beide Seiten bewegen sich, sonst nichts signieren
-    let after = crate::appindex::simulate(owners, raw, &prev, h).ok_or("the index cannot read it")?;
+    let after = crate::insc::simulate(owners, raw, &prev, h).ok_or("the index cannot read it")?;
     let (pa, pb) = (pieces_of(&t.a_gives), pieces_of(&t.b_gives));
     for (piece, owner) in &after {
         let want = if pa.contains(piece) { &t.b } else if pb.contains(piece) { &t.a } else { continue };
@@ -367,7 +370,7 @@ pub fn verify(t: &Terms, raw: &[u8], a_coins: &[Coin], b_coins: &[Coin], owners:
 
 /// Die beiden Haelften zusammenfuegen: die Signaturen von A aus `raw_a`, die von B aus `raw_b`
 pub fn merge(t: &Terms, raw_a: &[u8], raw_b: &[u8], a_coins: &[Coin]) -> Result<Vec<u8>, String> {
-    let (ta, tb) = (crate::utxo::parse_tx(raw_a).map_err(|e| e.to_string())?, crate::utxo::parse_tx(raw_b).map_err(|e| e.to_string())?);
+    let (ta, tb) = (crate::txread::parse_tx(raw_a).map_err(|e| e.to_string())?, crate::txread::parse_tx(raw_b).map_err(|e| e.to_string())?);
     if ends(raw_a)? != ends(raw_b)? || ta.outs != tb.outs || ta.ins.len() != tb.ins.len() || ta.ins.iter().zip(&tb.ins).any(|(x, y)| x.prev != y.prev) {
         return Err("the two halves are not the same transaction".into());
     }
@@ -388,7 +391,7 @@ pub fn merge(t: &Terms, raw_a: &[u8], raw_b: &[u8], a_coins: &[Coin]) -> Result<
 // ------------------------------------------------------------------ Schnittstelle (public.rs, angemeldet)
 
 fn coins_at(app: &App, addr: &str) -> Result<Vec<Coin>, (u16, String)> {
-    let list = crate::utxo::coins(app, addr).map_err(|e| (503, e))?;
+    let list = crate::utxos(app, addr).map_err(|e| (503, e))?;
     Ok(list
         .iter()
         .filter_map(|c| {
@@ -406,7 +409,7 @@ fn owners_now(t: &Terms) -> Result<Vec<(String, String)>, (u16, String)> {
     pieces_of(&t.a_gives)
         .into_iter()
         .chain(pieces_of(&t.b_gives))
-        .map(|p| crate::appindex::inscription(&p).map(|i| (p.clone(), i.owner)).ok_or((404, format!("inscription {} is unknown here", &p[..12]))))
+        .map(|p| crate::home_inscription(&p).map(|i| (p.clone(), i.owner)).ok_or((404, format!("inscription {} is unknown here", &p[..12]))))
         .collect()
 }
 
@@ -427,16 +430,15 @@ pub fn api(app: &App, me: &str, tag: Option<&str>, coinpub: Option<Vec<u8>>, op:
     if tag.is_none_or(|t| t.is_empty()) {
         return Err((403, "a trade is for a player with an @name: claim one first".into()));
     }
-    // Kotia: der Arcade-Index liest dort (noch) keine Tausche (appnets.rs, Idx::for_chain swaps: false) und kennt die
-    // Betraege frueherer Ausgaben nicht (der Lese-Port hat kein getrawtransaction) - ein Tausch wuerde gesendet, ohne
-    // dass sich die Inschrift bewegt. Bis das geklaert ist: keiner.
-    if crate::home::home().port.is_some() {
+    // Der Index liest auf ARCADE (appnets.rs, Idx::for_chain swaps: false) keine Tausche - ein Tausch wuerde gesendet,
+    // ohne dass sich die Inschrift bewegt. Bis ein eigener Plan das oeffnet (D4): keiner.
+    if !TRADES_OPEN {
         return Err((409, format!("trades between players are not open on {} yet", crate::home::home().name)));
     }
     for k in ["chain", "network"] {
         if let Some(n) = b[k].as_str().filter(|n| !n.is_empty()) {
-            if !matches!(n, "test" | "pep-test" | "pepecoin-test" | "pepetest") {
-                return Err((400, "only Pepecoin testnet: this arcade does not trade on mainnet".into()));
+            if n != crate::home::home().net {
+                return Err((400, format!("only {}: this arcade trades on its home chain only", crate::home::home().name)));
             }
         }
     }
@@ -463,11 +465,11 @@ pub fn api(app: &App, me: &str, tag: Option<&str>, coinpub: Option<Vec<u8>>, op:
         "build" => {
             let pk = coinpub.filter(|k| k.len() == 33 && crate::b58check(crate::pkh(), &crate::hash160(k)) == me);
             let tx = assemble(&t, pk.as_deref(), &a_coins, &b_coins).map_err(|e| (400, e))?;
-            let net = net_of(&tx, &crate::utxo::script_of(&crate::utxo::key_of(me).unwrap()));
+            let net = net_of(&tx, &crate::txread::script_of(&crate::txread::key_of(me).unwrap()));
             Ok(json!({"ok": true, "tx": tx, "fee": tx["fee"], "fee_by": fee_by(!b_pays_fee(&t)), "net": net.to_string(), "kind": if t.bundle { "bundle" } else { "swap" }}))
         }
         "check" | "send" => {
-            let h = crate::appindex::progress().0 + 1;
+            let h = crate::home_index_height() + 1;
             let raw = hexbytes(b, "raw")?;
             let c = verify(&t, &raw, &a_coins, &b_coins, &owners, h, false).map_err(|e| (400, e))?;
             if op == "check" {
@@ -476,8 +478,7 @@ pub fn api(app: &App, me: &str, tag: Option<&str>, coinpub: Option<Vec<u8>>, op:
             let raw_b = hexbytes(b, "raw_b")?;
             let whole = merge(&t, &raw, &raw_b, &a_coins).map_err(|e| (400, e))?;
             verify(&t, &whole, &a_coins, &b_coins, &owners, h, true).map_err(|e| (400, e))?;
-            let txid = crate::rpc(&app.cfg, "sendrawtransaction", json!([hex::encode(&whole)])).map_err(|e| (502, format!("the node refused it: {e}")))?;
-            let txid = txid.as_str().unwrap_or("").to_string();
+            let txid = crate::arcwrite::broadcast(&hex::encode(&whole)).map_err(|e| (502, format!("the node refused it: {e}")))?;
             crate::log(&format!("Tausch {} gesendet: {txid} ({} <-> {})", if t.bundle { "Buendel" } else { "eins gegen eins" }, t.a, t.b));
             Ok(json!({"ok": true, "txid": txid}))
         }
@@ -496,7 +497,7 @@ fn net_of(tx: &Value, mine: &str) -> i128 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utxo::internal;
+    use crate::txread::internal;
     use k256::ecdsa::SigningKey;
 
     const C: u64 = crate::COIN;
@@ -528,7 +529,7 @@ mod tests {
         let outs_ref: Vec<(u64, &[u8])> = outs.iter().map(|(v, s)| (*v, s.as_slice())).collect();
         let prevs: Vec<(Txid, u32)> = ins.iter().map(|i| (internal(i["txid"].as_str().unwrap()).unwrap(), i["vout"].as_u64().unwrap() as u32)).collect();
         let old: Vec<Vec<u8>> = match have {
-            Some(raw) => crate::utxo::parse_tx(raw).unwrap().ins.iter().map(|i| i.sig.to_vec()).collect(),
+            Some(raw) => crate::txread::parse_tx(raw).unwrap().ins.iter().map(|i| i.sig.to_vec()).collect(),
             None => vec![vec![]; ins.len()],
         };
         let mut sigs = old.clone();
@@ -577,7 +578,7 @@ mod tests {
         let mine_b = sign_part(&c.tx, &b, Some(&half));
         let whole = merge(&t, &half, &mine_b, &ac).unwrap();
         verify(&t, &whole, &ac, &bc, &own, 1_600_000, true).unwrap();
-        let after = crate::appindex::simulate(&own, &whole, &c.prev, 1_600_000).unwrap();
+        let after = crate::insc::simulate(&own, &whole, &c.prev, 1_600_000).unwrap();
         assert_eq!(after[0].1, b.addr);
         // die Haelfte von A allein (B hat nicht signiert): unvollstaendig
         assert!(verify(&t, &half, &ac, &bc, &own, 1_600_000, true).is_err());
@@ -595,7 +596,7 @@ mod tests {
         let half = sign_part(&tx, &a, None);
         let c = verify(&t, &half, &ac, &bc, &own, 1_600_000, false).unwrap();
         let whole = merge(&t, &half, &sign_part(&c.tx, &b, Some(&half)), &ac).unwrap();
-        let after = crate::appindex::simulate(&own, &whole, &c.prev, 1_600_000).unwrap();
+        let after = crate::insc::simulate(&own, &whole, &c.prev, 1_600_000).unwrap();
         assert_eq!((after[0].1.as_str(), after[1].1.as_str()), (b.addr.as_str(), a.addr.as_str()));
     }
 
@@ -614,7 +615,7 @@ mod tests {
         // und der Index selbst bewegt nichts, wenn der Kaeufer Y nicht besitzt
         let whole_o = sign_part(&tx_o, &o, Some(&half_o));
         let prev: Vec<(Option<String>, u64)> = vec![(Some(a.addr.clone()), C), (Some(o.addr.clone()), C)];
-        let after = crate::appindex::simulate(&own, &whole_o, &prev, 1_600_000).unwrap();
+        let after = crate::insc::simulate(&own, &whole_o, &prev, 1_600_000).unwrap();
         assert_eq!((after[0].1.as_str(), after[1].1.as_str()), (a.addr.as_str(), b.addr.as_str()));
         // eine andere Inschrift als abgesprochen
         let t_z = terms(&a.addr, &b.addr, &json!({"inscription": X}), &json!({"inscription": Z})).unwrap();
@@ -641,16 +642,16 @@ mod tests {
         assert!(assemble(&t, None, &ac, &bc).is_err()); // ohne Pubkey kein Class B
         let tx = assemble(&t, Some(&a.pk), &ac, &bc).unwrap();
         let own = owners(&[(X, &a.addr), (Z, &a.addr), (Y, &b.addr)]);
-        let at = crate::appindex::BUNDLES_FROM;
+        let at = crate::insc::BUNDLES_FROM;
         let half = sign_part(&tx, &a, None);
         let c = verify(&t, &half, &ac, &bc, &own, at, false).unwrap();
         let whole = merge(&t, &half, &sign_part(&c.tx, &b, Some(&half)), &ac).unwrap();
         verify(&t, &whole, &ac, &bc, &own, at, true).unwrap();
-        let after = crate::appindex::simulate(&own, &whole, &c.prev, at).unwrap();
+        let after = crate::insc::simulate(&own, &whole, &c.prev, at).unwrap();
         assert_eq!(after.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), vec![b.addr.as_str(), b.addr.as_str(), a.addr.as_str()]);
         // ein Dritter als b: der Index weist das Buendel ab (b hat nicht signiert)
         let prev_o = vec![(Some(a.addr.clone()), C), (Some(o.addr.clone()), 5 * C)];
-        let after = crate::appindex::simulate(&own, &whole, &prev_o, at).unwrap();
+        let after = crate::insc::simulate(&own, &whole, &prev_o, at).unwrap();
         assert_eq!(after[0].1, a.addr);
     }
 
@@ -661,8 +662,10 @@ mod tests {
         assert!(terms(&a.addr, &b.addr, &json!({"coins": "1"}), &json!({"inscription": X})).is_err());
         assert!(terms(&a.addr, &a.addr, &json!({"inscription": X}), &json!({"coins": "1"})).is_err());
         assert!(terms(&a.addr, &b.addr, &json!([{"coins": "1"}]), &json!([{"coins": "1"}, {"inscription": X}])).unwrap_err().contains("one way"));
-        // Pepecoin-Mainnet-Adresse (Version 56 'P')
-        let main = crate::b58check(56, &[1; 20]);
-        assert!(terms(&main, &b.addr, &json!({"inscription": X}), &json!({"coins": "1"})).unwrap_err().contains("mainnet"));
+        // Pepecoin-Mainnet- und -Testnet-Adresse: keine ARCADE-Adressen
+        for v in [56u8, 113] {
+            let other = crate::b58check(v, &[1; 20]);
+            assert!(terms(&other, &b.addr, &json!({"inscription": X}), &json!({"coins": "1"})).unwrap_err().contains("not an ARCADE address"));
+        }
     }
 }

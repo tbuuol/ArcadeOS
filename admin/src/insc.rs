@@ -1,6 +1,7 @@
-//! App-Index: die Apps der Arcades, aus der eigenen Pepecoin-Testnet-Chain gelesen (dogecoin-arcade games.py und
-//! inscriptions.py: eine App ist eine Inschrift, die eine Seite ist - text/html - und in ihrem JSON-Feld ein
-//! Objekt "app" oder "game" mit einem Namen traegt). Eigener Code; dieselben Regeln:
+//! Inschrift-Regeln der Arcades (Plan arcade-heimat Schritt 5: aus dem frueheren Pepecoin-Testnet-App-Index
+//! appindex.rs herausgezogen; gelesen wird jede Chain in appnets.rs, ARCADE als Heimat zuerst). Eigener Code nach
+//! dogecoin-arcade games.py und inscriptions.py: eine App ist eine Inschrift, die eine Seite ist - text/html - und in
+//! ihrem JSON-Feld ein Objekt "app" oder "game" mit einem Namen traegt.
 //!
 //! - Inschriften kommen in Stuecken (AnyData, meist Class B): "INSC" 01 01 id(8) countdown(2) clen(2) body. Das
 //!   Stueck mit dem hoechsten countdown traegt das Manifest (Groesse, sha256, Inhaltstyp, JSON). Je Absender und id
@@ -8,22 +9,16 @@
 //!   sha256 des Manifests haben, sonst ist sie keine. Name: die txid des Manifest-Stuecks; Ersteller: der Absender.
 //! - Eine Karte je Ersteller und Name (ohne Gross/Klein): die neueste ersetzt die aeltere.
 //! - Alles auf der Chain sind Worte von irgendwem: Felder werden auf ihre Laenge gekuerzt, Kaputtes faellt weg.
-//!
-//! Ab ACTIVATION, Block fuer Block, mit Reorg-Erkennung; Stand in <state>/appindex.json. Was davon Nutzer sehen,
-//! entscheidet der Betreiber (apps.rs: jede App zuerst AUS).
+//! - Was davon Nutzer sehen, entscheidet der Betreiber (apps.rs: jede App zuerst AUS).
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::utxo::{batch, internal, read_block, shown, Txid};
-use crate::{log, rpc, App, ACTIVATION};
+use crate::txread::{internal, shown, Txid};
 
-const BATCH: u32 = 200;
 /// Stuecke unfertiger Inschriften, die gehalten werden (Bytes); darueber faellt die aelteste unfertige weg
 const PENDING_MOST: usize = 64 * 1024 * 1024;
 
@@ -43,10 +38,6 @@ pub struct Insc {
     pub owner: String,
     pub json: String,
     pub pos: u32,
-}
-
-pub fn inscription(txid: &str) -> Option<Insc> {
-    idx().lock().unwrap().insc.get(txid).cloned()
 }
 
 /// Eine fertige App-Karte
@@ -88,10 +79,11 @@ pub struct Idx {
 }
 
 impl Default for Idx {
-    /// Pepecoin Testnet, wie bisher
+    /// Adressen der Heimat, Tausch und Buendel gelesen (die Regeln, nach denen trade.rs Tausche baut und prueft:
+    /// simulate); eine gelesene Chain nimmt for_chain
     fn default() -> Idx {
         Idx { height: 0, hash: [0; 32], pending: HashMap::new(), pending_bytes: 0, cards: Vec::new(), inscriptions: 0, insc: HashMap::new(),
-            ver: crate::msgs::TEST_VER, swaps: true, bundles_from: Some(BUNDLES_FROM), content_dir: None }
+            ver: crate::msgs::home_ver(), swaps: true, bundles_from: Some(BUNDLES_FROM), content_dir: None }
     }
 }
 
@@ -109,11 +101,6 @@ pub(crate) fn newest(all: &[Card]) -> Vec<Card> {
     all.sort_by(|a, b| (b.h, b.pos).cmp(&(a.h, a.pos)));
     let mut seen = std::collections::HashSet::new();
     all.into_iter().filter(|c| seen.insert((c.creator.clone(), c.game["name"].as_str().unwrap_or("").to_lowercase()))).collect()
-}
-
-fn idx() -> &'static Mutex<Idx> {
-    static I: OnceLock<Mutex<Idx>> = OnceLock::new();
-    I.get_or_init(Default::default)
 }
 
 // ------------------------------------------------------------------ Karten lesen (games.py parse)
@@ -162,16 +149,6 @@ pub fn app_key(creator: &str, name: &str) -> String {
     }
     let slug = slug.trim_matches('-');
     format!("app:{creator}:{}", if slug.is_empty() { "app" } else { &slug[..slug.len().min(80)] })
-}
-
-/// Die aktuellen Karten: je Ersteller und Name die neueste
-pub fn cards() -> Vec<Card> {
-    newest(&idx().lock().unwrap().cards)
-}
-
-pub fn progress() -> (u32, u64, usize) {
-    let g = idx().lock().unwrap();
-    (g.height, g.inscriptions, g.pending.len())
 }
 
 // ------------------------------------------------------------------ Stuecke zusammensetzen
@@ -258,12 +235,6 @@ impl Idx {
         }
     }
 
-    fn rewind(&mut self, cfg: &crate::Cfg, to: u32) -> Result<(), String> {
-        self.cut(to);
-        self.hash = internal(rpc(cfg, "getblockhash", json!([to]))?.as_str().unwrap_or(""))?;
-        Ok(())
-    }
-
     /// Alles ueber Block `to` vergessen (Reorg); den Hash von `to` setzt der Aufrufer
     pub(crate) fn cut(&mut self, to: u32) {
         self.cards.retain(|c| c.h <= to);
@@ -292,10 +263,6 @@ impl Idx {
         if std::fs::write(&tmp, v.to_string()).is_ok() {
             let _ = std::fs::rename(&tmp, path);
         }
-    }
-
-    fn load(path: &PathBuf) -> (Idx, u64) {
-        Idx::load_into(path, Idx { height: ACTIVATION as u32 - 1, ..Default::default() })
     }
 
     /// Stand aus der Datei in `i` (Chain-Einstellungen und Anfang in `i`); ohne Datei bleibt `i`, wie es ist
@@ -341,101 +308,6 @@ impl Idx {
 
 /// Fassung der Datei: 4 = mit Tausch und Buendel, txid der Uebertragung wie angezeigt
 const VERSION: u64 = 4;
-
-/// Ein Stueck weiterlesen, in `ix`; `path`: dorthin speichern (None beim Neulesen im Hintergrund)
-fn step(app: &App, ix: &Mutex<Idx>, path: Option<&PathBuf>, marker: &[u8]) -> Result<bool, String> {
-    let cfg = &app.cfg;
-    let tip = rpc(cfg, "getblockcount", json!([]))?.as_u64().ok_or("getblockcount")? as u32;
-    let height = {
-        let mut g = ix.lock().unwrap();
-        if g.hash == [0; 32] {
-            let h = g.height;
-            g.hash = internal(rpc(cfg, "getblockhash", json!([h]))?.as_str().unwrap_or(""))?;
-        }
-        if tip < g.height {
-            let back = tip.saturating_sub(10).max(ACTIVATION as u32);
-            g.rewind(cfg, back)?;
-        }
-        g.height
-    };
-    if tip <= height {
-        return Ok(false);
-    }
-    let to = tip.min(height + BATCH);
-    let hashes = batch(cfg, "getblockhash", (height + 1..=to).map(|h| json!([h])))?;
-    let blocks = batch(cfg, "getblock", hashes.iter().map(|h| json!([h, false])))?;
-    let mut g = ix.lock().unwrap();
-    if g.height != height {
-        return Ok(true);
-    }
-    let mut look = |t: &Txid, n: u32| prevout(cfg, t, n);
-    let before = g.cards.len();
-    for (i, b) in blocks.iter().enumerate() {
-        let raw = hex::decode(b.as_str().unwrap_or("")).map_err(|e| e.to_string())?;
-        let (hash, prev, txs) = read_block(&raw)?;
-        let h = height + 1 + i as u32;
-        if prev != g.hash {
-            log(&format!("App-Index: Reorg bei Block {h}, lese die letzten Bloecke neu"));
-            g.rewind(cfg, h.saturating_sub(20).max(ACTIVATION as u32))?;
-            return Ok(true);
-        }
-        for (pos, tx) in txs.iter().enumerate() {
-            g.apply(tx, marker, h, pos as u32, &mut look);
-        }
-        g.height = h;
-        g.hash = hash;
-    }
-    if let Some(path) = path {
-        if g.cards.len() != before || g.height == tip || g.height % 10_000 < BATCH {
-            g.save(path);
-        }
-    }
-    Ok(g.height < tip)
-}
-
-pub fn run(app: Arc<App>) {
-    let path = app.cfg.state.join("appindex.json");
-    let marker = crate::msgs::marker();
-    let (loaded, version) = Idx::load(&path);
-    *idx().lock().unwrap() = loaded;
-    if version != VERSION {
-        // alte Fassung: weiter zeigen, waehrend eine neue von vorn gelesen wird; dann tauschen
-        log("App-Index: lese neu (Fassung 4: Tausch, Buendel, Uebertragungen)");
-        let fresh = Mutex::new(Idx { height: ACTIVATION as u32 - 1, ..Default::default() });
-        loop {
-            match step(&app, &fresh, None, &marker) {
-                Ok(true) => continue,
-                Ok(false) => break,
-                Err(e) => {
-                    log(&format!("App-Index (neu lesen): {e}"));
-                    std::thread::sleep(Duration::from_secs(20));
-                }
-            }
-        }
-        let fresh = fresh.into_inner().unwrap();
-        fresh.save(&path);
-        *idx().lock().unwrap() = fresh;
-        log("App-Index: neu gelesen, Fassung 4 gilt");
-    }
-    let mut logged = false;
-    loop {
-        match step(&app, idx(), Some(&path), &marker) {
-            Ok(true) => continue,
-            Ok(false) => {
-                if !logged {
-                    let (h, n, _) = progress();
-                    log(&format!("App-Index: bis Block {h} gelesen, {n} Inschriften, {} Apps", cards().len()));
-                    logged = true;
-                }
-                std::thread::sleep(Duration::from_secs(10));
-            }
-            Err(e) => {
-                log(&format!("App-Index: {e}"));
-                std::thread::sleep(Duration::from_secs(20));
-            }
-        }
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -505,7 +377,7 @@ fn out_addr(spk: &[u8], v: &crate::msgs::Ver) -> Option<String> {
 
 /// Die Referenzadresse wie die Arcades (tx.py determine_reference): die Ausgaben mit Adresse ausser dem Marker;
 /// eine einzige ist es; sonst die erste an den Absender als Wechselgeld uebersprungen und die letzte der anderen
-fn reference(tx: &crate::utxo::Tx, sender: &str, marker: &[u8], v: &crate::msgs::Ver) -> Option<String> {
+fn reference(tx: &crate::txread::Tx, sender: &str, marker: &[u8], v: &crate::msgs::Ver) -> Option<String> {
     let c: Vec<String> = tx.outs.iter().filter(|(_, s)| *s != marker).filter_map(|(_, s)| out_addr(s, v)).collect();
     match c.len() {
         0 => None,
@@ -527,7 +399,7 @@ fn reference(tx: &crate::utxo::Tx, sender: &str, marker: &[u8], v: &crate::msgs:
 impl Idx {
     /// Eine Transaktion eines Blocks: Uebertragung oder Stueck einer Inschrift
     /// `look`: was ein Input ausgibt (Adresse, Betrag), fuer Tausch und Buendel (nur dort gefragt)
-    pub(crate) fn apply(&mut self, tx: &crate::utxo::Tx, marker: &[u8], h: u32, pos: u32, look: &mut dyn FnMut(&Txid, u32) -> Option<(Option<String>, u64)>) {
+    pub(crate) fn apply(&mut self, tx: &crate::txread::Tx, marker: &[u8], h: u32, pos: u32, look: &mut dyn FnMut(&Txid, u32) -> Option<(Option<String>, u64)>) {
         let ver = self.ver;
         let mut found = crate::msgs::anydata_on(tx, marker, &ver);
         // Class B, deren Absender (groesste Summe) nicht der erste Input ist: mit den anderen Inputs versuchen
@@ -567,7 +439,7 @@ impl Idx {
 
     /// Tausch (state.py _swap): der Verkaeufer ist der erste Input und gibt `give`, der Kaeufer ist der erste Input,
     /// der nicht seiner ist, und gibt `take`. Beide Seiten werden geprueft, bevor eine sich bewegt.
-    fn swap(&mut self, tx: &crate::utxo::Tx, ins: &[(Option<String>, u64)], from: &str, give: &Leg, take: &Leg) -> bool {
+    fn swap(&mut self, tx: &crate::txread::Tx, ins: &[(Option<String>, u64)], from: &str, give: &Leg, take: &Leg) -> bool {
         let seller = ins.first().and_then(|x| x.0.clone()).unwrap_or_else(|| from.to_string());
         let Some(buyer) = ins.iter().filter_map(|x| x.0.clone()).find(|a| *a != seller) else { return false };
         if !(self.leg_ok(tx, ins, give, &seller, &buyer) && self.leg_ok(tx, ins, take, &buyer, &seller)) {
@@ -579,7 +451,7 @@ impl Idx {
     }
 
     /// Buendel (state.py _bundle): a gibt `give` an b, b gibt `take` an a; beide haben Inputs signiert, sonst niemand.
-    fn bundle(&mut self, tx: &crate::utxo::Tx, ins: &[(Option<String>, u64)], b: &Bundle) -> bool {
+    fn bundle(&mut self, tx: &crate::txread::Tx, ins: &[(Option<String>, u64)], b: &Bundle) -> bool {
         if b.a == b.b {
             return false;
         }
@@ -608,7 +480,7 @@ impl Idx {
         if to_a > 0 && to_b > 0 {
             return false; // Coins nur in eine Richtung
         }
-        if (to_a > 0 && paid_to(tx, ins, &b.a) < to_a as i128) || (to_b > 0 && paid_to(tx, ins, &b.b) < to_b as i128) {
+        if (to_a > 0 && paid_to(tx, ins, &b.a, &self.ver) < to_a as i128) || (to_b > 0 && paid_to(tx, ins, &b.b, &self.ver) < to_b as i128) {
             return false;
         }
         for (legs, taker) in [(&b.give, &b.b), (&b.take, &b.a)] {
@@ -621,10 +493,10 @@ impl Idx {
 
     /// Kann `giver` diesen Teil an `taker` geben? (state.py _check_leg). Token-Teile kann diese Box nicht pruefen
     /// (kein Token-Ledger): sie gelten als gedeckt, damit ein Tausch Inschrift gegen Token den Besitz bewegt.
-    fn leg_ok(&self, tx: &crate::utxo::Tx, ins: &[(Option<String>, u64)], leg: &Leg, giver: &str, taker: &str) -> bool {
+    fn leg_ok(&self, tx: &crate::txread::Tx, ins: &[(Option<String>, u64)], leg: &Leg, giver: &str, taker: &str) -> bool {
         match leg {
             Leg::Insc(t) => self.insc.get(t).is_some_and(|i| i.owner == giver),
-            Leg::Coins(n) => *n > 0 && paid_to(tx, ins, taker) >= *n as i128,
+            Leg::Coins(n) => *n > 0 && paid_to(tx, ins, taker, &self.ver) >= *n as i128,
             Leg::Token(p, n) => *p > 0 && *n > 0,
         }
     }
@@ -644,19 +516,6 @@ impl Idx {
             }
         }
     }
-}
-
-/// Alle Inschriften (fuer die Lese-Schnittstellen r.rs): (txid, Inschrift), neueste zuerst
-pub fn all_newest_first() -> Vec<(String, Insc)> {
-    let g = idx().lock().unwrap();
-    let mut v: Vec<(String, Insc)> = g.insc.iter().map(|(t, i)| (t.clone(), i.clone())).collect();
-    v.sort_by(|a, b| b.1.number.cmp(&a.1.number));
-    v
-}
-
-pub fn by_number(n: u64) -> Option<(String, Insc)> {
-    let g = idx().lock().unwrap();
-    g.insc.iter().find(|(_, i)| i.number == n).map(|(t, i)| (t.clone(), i.clone()))
 }
 
 #[cfg(test)]
@@ -695,8 +554,8 @@ mod transfer_tests {
     #[test]
     fn built_transfer_moves_the_inscription_to_the_recipient() {
         let pk = [2u8; 33];
-        let sender = crate::b58check(crate::home::TEST.pkh, &crate::hash160(&pk));
-        let to = crate::b58check(crate::home::TEST.pkh, &[9u8; 20]);
+        let sender = crate::b58check(crate::home::home().pkh, &crate::hash160(&pk));
+        let to = crate::b58check(crate::home::home().pkh, &[9u8; 20]);
         let piece = format!("{}{}", "ab".repeat(31), "01");
         let marker = crate::msgs::marker();
         let own = crate::p2pkh_script(&crate::hash160(&pk));
@@ -705,8 +564,8 @@ mod transfer_tests {
         let mut outs = crate::sendreq::outputs("inscription", &to, 0, &piece).unwrap();
         outs.push((5 * crate::COIN, own.clone()));
         let raw = raw_tx(&pk, &outs);
-        let tx = crate::utxo::parse_tx(&raw).unwrap();
-        assert_eq!(reference(&tx, &sender, &marker, &crate::msgs::TEST_VER), Some(to.clone()));
+        let tx = crate::txread::parse_tx(&raw).unwrap();
+        assert_eq!(reference(&tx, &sender, &marker, &crate::msgs::home_ver()), Some(to.clone()));
         let mut ix = Idx::default();
         ix.insc.insert(piece.clone(), held_by(&sender));
         ix.apply(&tx, &marker, 10, 1, &mut |_, _| None);
@@ -715,7 +574,7 @@ mod transfer_tests {
         // ohne Wechselgeld
         let outs = crate::sendreq::outputs("inscription", &to, 0, &piece).unwrap();
         let raw = raw_tx(&pk, &outs);
-        let tx = crate::utxo::parse_tx(&raw).unwrap();
+        let tx = crate::txread::parse_tx(&raw).unwrap();
         let mut ix = Idx::default();
         ix.insc.insert(piece.clone(), held_by(&sender));
         ix.apply(&tx, &marker, 10, 1, &mut |_, _| None);
@@ -731,7 +590,8 @@ mod transfer_tests {
 
 // ------------------------------------------------------------------ Tausch und Buendel (inscriptions.py Swap, Bundle, Leg)
 
-/// Buendel werden ab diesem Block gelesen (config.py TESTNET bundles_from); Tausch ab ACTIVATION (swaps_from)
+/// Buendel werden ab diesem Block gelesen (dogecoin-arcade config.py TESTNET bundles_from; die Regel, nach der trade.rs
+/// Tausche prueft)
 pub const BUNDLES_FROM: u32 = 1_527_064;
 pub const BUNDLE_MOST: usize = 64;
 const LEG_INSCRIPTION: u8 = 1;
@@ -851,25 +711,16 @@ pub fn bundle_data(a: &str, b: &str, give: &[Leg], take: &[Leg]) -> Option<Vec<u
 }
 
 /// Wer jeden Input ausgibt und wie viel (fuer Tausch und Buendel nachgeschlagen)
-fn inputs(tx: &crate::utxo::Tx, look: &mut dyn FnMut(&Txid, u32) -> Option<(Option<String>, u64)>, v: &crate::msgs::Ver) -> Vec<(Option<String>, u64)> {
+fn inputs(tx: &crate::txread::Tx, look: &mut dyn FnMut(&Txid, u32) -> Option<(Option<String>, u64)>, v: &crate::msgs::Ver) -> Vec<(Option<String>, u64)> {
     tx.ins.iter().map(|i| look(&i.prev.0, i.prev.1).unwrap_or_else(|| (crate::msgs::input_addr_on(i, v), 0))).collect()
 }
 
-/// Was die Transaktion bei `addr` laesst, abzueglich dessen, was sie von dort nimmt (tx.py paid_to). Nur auf
-/// Pepecoin Testnet gefragt (Tausch und Buendel)
-fn paid_to(tx: &crate::utxo::Tx, ins: &[(Option<String>, u64)], addr: &str) -> i128 {
-    let got: i128 = tx.outs.iter().filter(|(_, s)| out_addr(s, &crate::msgs::TEST_VER).as_deref() == Some(addr)).map(|(v, _)| *v as i128).sum();
+/// Was die Transaktion bei `addr` laesst, abzueglich dessen, was sie von dort nimmt (tx.py paid_to; Tausch und
+/// Buendel), mit den Adressen der gelesenen Chain `v`
+fn paid_to(tx: &crate::txread::Tx, ins: &[(Option<String>, u64)], addr: &str, v: &crate::msgs::Ver) -> i128 {
+    let got: i128 = tx.outs.iter().filter(|(_, s)| out_addr(s, v).as_deref() == Some(addr)).map(|(v, _)| *v as i128).sum();
     let gave: i128 = ins.iter().filter(|i| i.0.as_deref() == Some(addr)).map(|i| i.1 as i128).sum();
     got - gave
-}
-
-/// Ausgabe einer frueheren Transaktion (fuer `inputs`): ueber den Knoten
-fn prevout(cfg: &crate::Cfg, t: &Txid, n: u32) -> Option<(Option<String>, u64)> {
-    let hexs = rpc(cfg, "getrawtransaction", json!([shown(t), 0])).ok()?;
-    let raw = hex::decode(hexs.as_str()?).ok()?;
-    let tx = crate::utxo::parse_tx(&raw).ok()?;
-    let (v, s) = tx.outs.get(n as usize)?;
-    Some((out_addr(s, &crate::msgs::TEST_VER), *v))
 }
 
 #[cfg(test)]
@@ -879,7 +730,7 @@ mod swap_tests {
     fn key(n: u8) -> ([u8; 33], String) {
         let pk = k256::SecretKey::from_slice(&[n; 32]).unwrap().public_key();
         let b: [u8; 33] = k256::elliptic_curve::sec1::ToEncodedPoint::to_encoded_point(&pk, true).as_bytes().try_into().unwrap();
-        let a = crate::b58check(crate::home::TEST.pkh, &crate::hash160(&b));
+        let a = crate::b58check(crate::home::home().pkh, &crate::hash160(&b));
         (b, a)
     }
 
@@ -914,7 +765,7 @@ mod swap_tests {
     }
 
     fn pay(addr: &str, v: u64) -> (u64, String) {
-        (v, crate::utxo::script_of(&crate::utxo::key_of(addr).unwrap()))
+        (v, crate::txread::script_of(&crate::txread::key_of(addr).unwrap()))
     }
 
     fn class_c(data: &[u8]) -> (u64, String) {
@@ -936,7 +787,7 @@ mod swap_tests {
         }
         let pks: Vec<[u8; 33]> = signers.iter().map(|s| *s.0).collect();
         let raw = raw_tx(&pks, outs);
-        let tx = crate::utxo::parse_tx(&raw).unwrap();
+        let tx = crate::txread::parse_tx(&raw).unwrap();
         let prev: Vec<(String, u64)> = signers.iter().map(|s| (s.1.to_string(), s.2)).collect();
         let mut look = |t: &Txid, _n: u32| prev.get(t[0] as usize - 1).map(|(a, v)| (Some(a.clone()), *v));
         ix.apply(&tx, &crate::msgs::marker(), h, 1, &mut look);
@@ -1015,9 +866,9 @@ mod swap_tests {
 /// Was der Index mit dieser Transaktion taete: Inschriften mit ihren jetzigen Besitzern (`owners`), `prev` = Adresse
 /// und Betrag jedes Inputs in Reihenfolge, `h` = Blockhoehe. Antwort: Besitzer danach (gleiche Reihenfolge)
 pub fn simulate(owners: &[(String, String)], raw: &[u8], prev: &[(Option<String>, u64)], h: u32) -> Option<Vec<(String, String)>> {
-    // auf der Heimat-Chain gelesen (Kotia: mit Zeitfeld, Adressen K…)
-    let (tx, _) = crate::utxo::parse_home_tx(raw).ok()?;
-    let mut ix = Idx { ver: crate::msgs::home_ver(), ..Idx::default() };
+    // auf der Heimat-Chain gelesen (ARCADE: ohne Zeitfeld)
+    let tx = crate::txread::parse_tx(raw).ok()?;
+    let mut ix = Idx::default();
     for (t, o) in owners {
         ix.insc.insert(t.clone(), Insc { ctype: String::new(), total: 0, sha: [0; 32], creator: o.clone(), h: 0, pieces: vec![], number: 0, owner: o.clone(), json: String::new(), pos: 0 });
     }

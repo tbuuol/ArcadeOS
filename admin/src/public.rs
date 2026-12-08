@@ -22,15 +22,13 @@ const ACCOUNT_ROUNDS_MIN: u64 = 600_000; // accounts.py MIN_SEAL_ROUNDS
 const SESSION_DAYS: u64 = 30;
 
 pub struct Pub {
-    accounts: Mutex<Value>, // { pubkey: {tag, address, coinpub, blob, made, source, faucet, pending} }
+    accounts: Mutex<Value>, // { pubkey: {tag, address, coinpub, blob, made, source, pending} }
     sessions: Mutex<HashMap<String, (String, u64)>>, // sha256(token) -> (pubkey, Ablauf)
     hits: Mutex<HashMap<String, Vec<u64>>>,
     elsewhere: Mutex<HashMap<String, (u64, Value)>>,
     notes: Mutex<HashMap<String, Value>>, // Angebot -> Angaben fuer den Verlauf (an @name, Inschrift)
     host: String,
     peers: Vec<String>,
-    faucet_amount: f64,
-    faucet_daily: usize,
     sessions_path: std::path::PathBuf,
 }
 
@@ -46,8 +44,8 @@ impl Pub {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_else(|| json!({}));
         let dropped = drop_sent_copies(&mut accounts);
-        // Konten fuehren die Adresse in der Form der Heimat (home.rs; derselbe Schluessel): beim Wechsel der Heimat
-        // werden die gespeicherten umgeschrieben (Sicherung von accounts.json beim Umschalten, Rueckweg mit HOME=test)
+        // Konten fuehren die Adresse in ARCADE-Form (home.rs; derselbe Schluessel): aeltere Formen (Kotia, Pepecoin
+        // Testnet) werden beim Start umgeschrieben (Sicherung von accounts.json beim Umstellen, Plan Schritt 9)
         let moved = home_addresses(&mut accounts);
         let p = Pub {
             accounts: Mutex::new(accounts),
@@ -61,8 +59,6 @@ impl Pub {
                 .map(|s| s.trim().trim_end_matches('/').to_string())
                 .filter(|s| s.starts_with("https://"))
                 .collect(),
-            faucet_amount: conf(app, "FAUCET_AMOUNT", "1").parse().unwrap_or(1.0),
-            faucet_daily: conf(app, "FAUCET_DAILY", "20").parse().unwrap_or(20),
             sessions_path: app.cfg.state.join("sessions.json"),
         };
         if dropped > 0 {
@@ -271,7 +267,7 @@ fn signup(app: &App, p: &Pub, r: &Req) -> Out {
         return bad(409, "This account or name already exists here - please sign in.");
     }
     p.accounts.lock().unwrap()[pk] = json!({"tag": tag, "address": addr, "coinpub": coinpub, "blob": b["blob"],
-        "made": now(), "source": "here", "faucet": null, "pending": null});
+        "made": now(), "source": "here", "pending": null});
     p.save(app);
     log(&format!("neues Konto @{tag} ({addr})"));
     let tok = p.new_session(pk);
@@ -301,7 +297,7 @@ fn login(app: &App, p: &Pub, r: &Req) -> Out {
             return bad(409, "According to the chain, this name belongs to someone else.");
         }
         p.accounts.lock().unwrap()[pk] = json!({"tag": tag, "address": crate::home::norm(&addr), "coinpub": null, "blob": w["blob"],
-            "made": now(), "source": w["from"], "faucet": null, "pending": null});
+            "made": now(), "source": w["from"], "pending": null});
         p.save(app);
         log(&format!("Konto @{tag} von {} uebernommen", w["from"].as_str().unwrap_or("?")));
     }
@@ -354,7 +350,7 @@ fn recover(app: &App, p: &Pub, r: &Req) -> Out {
                 return bad(409, "This account exists here under a different name.");
             }
             p.accounts.lock().unwrap()[pk] = json!({"tag": tag, "address": addr, "coinpub": coinpub, "blob": b["blob"],
-                "made": now(), "source": "words", "faucet": null, "pending": null});
+                "made": now(), "source": "words", "pending": null});
         }
     }
     p.save(app);
@@ -374,42 +370,9 @@ fn me(app: &App, p: &Pub, pk: &str) -> Out {
         ),
         Err(_) => (0, 0),
     };
-    // Kotia als Heimat: Nachrichten kosten tARC auf der ARCADE-Adresse desselben Schluessels (arcpay.rs)
-    let arc = crate::home::is_kot().then(|| crate::home::arc_address(&addr)).flatten().map(|a| {
-        let script = crate::home::key_hash(&addr).map(|h| hex::decode(crate::p2pkh_script(&h)).unwrap_or_default()).unwrap_or_default();
-        json!({"address": a, "confirmed": crate::arcgit::coins_of(&script).iter().map(|c| c.2).sum::<u64>(), "unit": "tARC"})
-    });
     ok(json!({"pubkey": pk, "tag": a["tag"], "held": held, "address": addr, "confirmed": conf, "unconfirmed": unconf,
-        "faucet": a["faucet"], "pending": a["pending"], "source": a["source"],
-        "faucet_amount": if crate::home::home().port.is_some() { 0.0 } else { p.faucet_amount }, "msgkey": app.msgs.lock().unwrap().keys.get(&addr).map(|k| json!({"pubkey": k.0, "height": k.1})), "names_ready": crate::names::ready(app), "arc": arc, "home": crate::home::describe()}))
-}
-
-fn faucet(app: &App, p: &Pub, r: &Req, pk: &str) -> Out {
-    if crate::home::home().port.is_some() {
-        return bad(409, "This arcade gives no starter coins.");
-    }
-    let addr = {
-        let a = p.accounts.lock().unwrap();
-        if !a[pk]["faucet"].is_null() {
-            return bad(409, "Starter coins are given once per account.");
-        }
-        a[pk]["address"].as_str().unwrap_or("").to_string()
-    };
-    if !p.limit(&format!("faucet:{}", r.ip), 1, 86400) {
-        return bad(429, "Starter coins were already handed out to this connection today.");
-    }
-    if !p.limit("faucet:alle", p.faucet_daily, 86400) {
-        return bad(429, "No starter coins left for today, please come back tomorrow.");
-    }
-    match rpc(&app.cfg, "sendtoaddress", json!([addr, p.faucet_amount])) {
-        Ok(txid) => {
-            p.accounts.lock().unwrap()[pk]["faucet"] = json!({"txid": txid, "at": now(), "amount": p.faucet_amount});
-            p.save(app);
-            log(&format!("Startguthaben {} PEP an {addr}", p.faucet_amount));
-            ok(json!({"txid": txid, "amount": p.faucet_amount}))
-        }
-        Err(e) => bad(503, format!("The faucet is empty or not ready right now ({e}).")),
-    }
+        "pending": a["pending"], "source": a["source"],
+        "msgkey": app.msgs.lock().unwrap().keys.get(&addr).map(|k| json!({"pubkey": k.0, "height": k.1})), "names_ready": crate::names::ready(app), "home": crate::home::describe()}))
 }
 
 fn claim_public(app: &App, p: &Pub, pk: &str, tag: &str) -> Out {
@@ -505,9 +468,9 @@ fn pay(app: &App, p: &Pub, pk: &str, b: &Value) -> Out {
 /// Verlauf: was ueber diese Arcade gesendet wurde (Konto-Log) und die eingegangenen Coins, die noch da sind (UTXO-Index;
 /// der Index kennt nur Unverbrauchtes). Bestaetigungen der gesendeten aus dem Knoten (nur die letzten 30).
 fn history(app: &App, p: &Pub, pk: &str) -> Out {
-    let (addr, sent, faucet) = {
+    let (addr, sent) = {
         let a = p.accounts.lock().unwrap();
-        (a[pk]["address"].as_str().unwrap_or("").to_string(), a[pk]["history"].as_array().cloned().unwrap_or_default(), a[pk]["faucet"].clone())
+        (a[pk]["address"].as_str().unwrap_or("").to_string(), a[pk]["history"].as_array().cloned().unwrap_or_default())
     };
     let coins = match utxos(app, &addr) {
         Ok(c) => c,
@@ -527,31 +490,23 @@ fn history(app: &App, p: &Pub, pk: &str) -> Out {
             None => inc.push((t, s, conf)),
         }
     }
-    // Spitze: auf der Heimat mit eigenem Knoten dessen Blockzahl, sonst der UTXO-Index
-    let tip = match crate::home::home().port {
-        Some(_) => rpc(&app.cfg, "getblockcount", json!([])).ok().and_then(|v| v.as_u64()).unwrap_or(0),
-        None => app.utxo.lock().unwrap().progress().0 as u64,
-    };
-    let fauc = faucet["txid"].as_str().unwrap_or("");
-    let mut rows: Vec<Value> = inc.into_iter().map(|(t, s, conf)| {
-        let kind = if t == fauc { "Starter coins" } else { "Received" };
-        json!({"dir": "in", "txid": t, "sats": s, "confirmations": conf, "height": if conf > 0 { json!(tip + 1 - conf) } else { Value::Null }, "kind": kind})
-    }).collect();
+    // Hoehen und Bestaetigungen vom eigenen ARCADE-Knoten (gettxheight), Spitze = Ledger-Hoehe; nur die letzten 30 Sendungen
+    let tip = crate::arcgit::height().unwrap_or(0) as u64;
     let n = sent.len();
-    for (i, x) in sent.into_iter().enumerate() {
-        // Bestaetigungen: Wechselgeld dieser Sendung unter den eigenen Coins; sonst (ohne eigenen Knoten) der Knoten
-        let change = coins.iter().find(|c| c["txid"] == x["txid"]).and_then(|c| c["confirmations"].as_u64());
-        let conf = if change.is_some() || crate::home::home().port.is_some() {
-            change
-        } else if i + 30 >= n {
-            rpc(&app.cfg, "getrawtransaction", json!([x["txid"], 1])).ok().map(|v| v["confirmations"].as_u64().unwrap_or(0))
-        } else {
-            None
-        };
+    let mut ask: Vec<String> = inc.iter().map(|x| x.0.clone()).collect();
+    ask.extend(sent.iter().skip(n.saturating_sub(30)).filter_map(|x| x["txid"].as_str().map(String::from)));
+    let heights = crate::arcpay::tx_heights(&ask);
+    let at = |t: &str| heights.get(t).copied().flatten();
+    let conf_of = |h: Option<u64>| h.map(|h| (tip + 1).saturating_sub(h));
+    let mut rows: Vec<Value> = inc.into_iter().map(|(t, s, conf)| {
+        let h = at(&t);
+        json!({"dir": "in", "txid": t, "sats": s, "confirmations": conf_of(h).unwrap_or(conf.min(1)), "height": h, "kind": "Received"})
+    }).collect();
+    for x in sent {
+        let h = at(x["txid"].as_str().unwrap_or(""));
         let tag = x["to"].as_str().and_then(|a| crate::names::tag_of(app, a));
         rows.push(json!({"dir": "out", "txid": x["txid"], "sats": x["paid"], "fee": x["fee"], "at": x["at"], "kind": x["kind"],
-            "to": x["to"], "to_tag": tag, "inscription": x["note"]["inscription"], "confirmations": conf,
-            "height": conf.filter(|c| *c > 0).map(|c| tip + 1 - c)}));
+            "to": x["to"], "to_tag": tag, "inscription": x["note"]["inscription"], "confirmations": conf_of(h), "height": h}));
     }
     let pending: u64 = coins.iter().filter(|c| c["confirmations"].as_u64() == Some(0)).map(|c| c["sats"].as_u64().unwrap_or(0)).sum();
     ok(json!({"address": addr, "tip": tip, "rows": rows, "unconfirmed_in": pending,
@@ -657,15 +612,8 @@ fn announce(app: &App, p: &Pub, pk: &str, b: &Value) -> Out {
     let h160 = crate::home::key_hash(&addr).unwrap_or([0; 20]);
     let held = crate::names::tag_of(app, &addr);
     let name = held.as_deref().or(Some(tag.as_str())).filter(|t| !t.is_empty());
-    // Kotia als Heimat: Nachrichten und Schluessel stehen auf ARCADE (Plan Schritt 7, arcpay.rs)
-    if crate::home::is_kot() {
-        return match crate::arcpay::fund(app, &addr, &msgs::announce_data(&key, &h160, name, 1024), "#Messenger key") {
-            Ok(v) => ok(v),
-            Err((c, e)) => bad(c, e),
-        };
-    }
-    let out = msgs::announce_output(&key, &h160, name);
-    match fund(app, &addr, vec![(0, out)], "#Messenger key") {
+    // Nachrichten und Schluessel stehen auf ARCADE (arcpay.rs)
+    match crate::arcpay::fund(app, &addr, &msgs::announce_data(&key, &h160, name, 1024), "#Messenger key") {
         Ok(v) => ok(v),
         Err((c, e)) => bad(c, e),
     }
@@ -682,17 +630,7 @@ fn message(app: &App, p: &Pub, pk: &str, b: &Value) -> Out {
         p.accounts.lock().unwrap()[pk]["coinpub"] = json!(hex::encode(&cp));
         p.save(app);
     }
-    if crate::home::is_kot() {
-        return match crate::arcpay::fund(app, &addr, &msgs::anydata_bytes(&payload), "#Message") {
-            Ok(v) => ok(v),
-            Err((c, e)) => bad(c, e),
-        };
-    }
-    let outs = match msgs::class_b_outputs(&addr, &cp, &payload) {
-        Ok(o) => o,
-        Err(e) => return bad(400, e),
-    };
-    match fund(app, &addr, outs, "#Message") {
+    match crate::arcpay::fund(app, &addr, &msgs::anydata_bytes(&payload), "#Message") {
         Ok(v) => ok(v),
         Err((c, e)) => bad(c, e),
     }
@@ -948,7 +886,6 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                         Err(e) => bad(400, e),
                     }
                 }
-                ("POST", "/api/faucet") => faucet(app, p, r, &pk),
                 ("POST", "/api/claim") => claim_public(app, p, &pk, r.body["tag"].as_str().unwrap_or("")),
                 ("POST", "/api/send") => send_public(app, p, &pk, r.body),
                 ("POST", "/api/pay") => pay(app, p, &pk, r.body),

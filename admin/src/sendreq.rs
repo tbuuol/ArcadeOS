@@ -13,8 +13,8 @@
 //! * Inschrift uebertragen: OP_RETURN "arcd" + AnyData-Kopf + "INSC" 01 02 <txid, Leitungs-Reihenfolge>, dazu eine
 //!   kleine Ausgabe an den Empfaenger, die nach determine_reference (appindex.rs reference) die Referenz ist; das
 //!   Wechselgeld geht an den Absender und zaehlt dort nicht. Nur der jetzige Besitzer.
-//! * Nur die Heimat-Chain (home.rs, Kotia Mainnet; Plan E5: Apps duerfen dort um Zahlungen bitten): Adressen anderer
-//!   Netze werden abgelehnt.
+//! * Nur die Heimat-Chain (home.rs, ARCADE; Plan E5: Apps duerfen dort um Zahlungen bitten): Adressen anderer Netze
+//!   werden abgelehnt.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -110,7 +110,7 @@ fn save(s: &Store) {
 /// Wie eine Seite eine Bitte sieht (app.py _page_send_told)
 fn told(a: &Ask, confirmations: Option<u64>) -> Value {
     let mut v = json!({"id": a.id, "kind": a.kind, "to": a.to, "amount": a.amount, "propertyid": null,
-        "status": a.status, "txid": a.txid, "error": a.error, "chain": "test"});
+        "status": a.status, "txid": a.txid, "error": a.error, "chain": crate::home::home().net});
     if a.kind == "inscription" {
         v["inscription"] = json!(a.inscription);
     }
@@ -268,9 +268,9 @@ pub fn file(app: &App, t: &crate::viewer::Ticket, b: &Value) -> (u16, Value) {
 /// GET /r/send/<id>: wie die Bitte steht (mit Bestaetigungen, wenn gesendet)
 pub fn status(app: &App, id: &str) -> (u16, Value) {
     let Some(a) = with(app, |s| s.rows.get(id).cloned()) else { return (404, json!({"error": "no such request"})) };
-    // Bestaetigungen fragt nur ein Knoten mit getrawtransaction (der eigene Lese-Port der Heimat kennt es nicht)
-    let conf = if a.status == "sent" && !a.txid.is_empty() && crate::home::home().port.is_none() {
-        crate::rpc(&app.cfg, "getrawtransaction", json!([a.txid, 1])).ok().map(|v| v["confirmations"].as_u64().unwrap_or(0))
+    // Bestaetigungen vom eigenen ARCADE-Knoten (gettxheight)
+    let conf = if a.status == "sent" && !a.txid.is_empty() {
+        crate::arc::one("gettxheight", json!([a.txid])).ok().map(|v| v["confirmations"].as_u64().unwrap_or(0))
     } else {
         None
     };
@@ -403,12 +403,13 @@ mod tests {
     }
 
     #[test]
-    fn mainnet_and_foreign_addresses_refused() {
-        // Pepecoin-Mainnet P2PKH (Version 56) und Bitcoin: unlesbar fuer key_of
-        let main = crate::b58check(56, &[7u8; 20]);
-        assert!(outputs("coins", &main, 100, "").is_err());
+    fn only_arcade_addresses_are_paid() {
+        // Pepecoin Mainnet (56), Pepecoin Testnet (113), Kotia (46) und Bitcoin: hier wird nur auf ARCADE gezahlt
+        for v in [56u8, 113, 46] {
+            assert!(outputs("coins", &crate::b58check(v, &[7u8; 20]), 100, "").is_err());
+        }
         assert!(outputs("coins", "1BoatSLRHtKNngkdXEeobR76b53LETtpyT", 100, "").is_err());
-        let test = crate::b58check(crate::home::TEST.pkh, &[7u8; 20]);
-        assert_eq!(outputs("coins", &test, 100, "").unwrap().len(), 1);
+        let arc = crate::b58check(crate::home::home().pkh, &[7u8; 20]);
+        assert_eq!(outputs("coins", &arc, 100, "").unwrap().len(), 1);
     }
 }
