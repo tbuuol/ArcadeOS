@@ -18,7 +18,7 @@ async function get(url) {
 }
 // Krypto erst bei Bedarf, dann auf die Heimat-Chain der Arcade gestellt (Adressform, Signatur-Praefix: crypto.js setHome)
 async function loadC() {
-  const c = await import('../crypto.js?v=14');
+  const c = await import('../crypto.js?v=15');
   c.setHome(await get('/api/home').catch(() => null));
   return c;
 }

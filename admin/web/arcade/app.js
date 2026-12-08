@@ -6,9 +6,9 @@
 // die Seite scrollt nie, nur die Panels. v10 (Plan /state/log/user-ui-plan-v10-2026-11-30.md, 2026-12-01): je Bereich
 // das Wichtigste in die Mitte; eigene Bestaetigungs-Karte, Meldungen oben rechts, Werteleiste ueberall, Statuslaempchen,
 // leere Zustaende fuehren weiter; Nachrichten wie ein Messenger; Handy: Panel-Reiter unten.
-import * as C from './crypto.js?v=14';
-import * as W from './wallet.js?v=10';
-import * as O from './omni.js?v=5';
+import * as C from './crypto.js?v=15';
+import * as W from './wallet.js?v=11';
+import * as O from './omni.js?v=6';
 import { qrSvg } from './qr.js?v=1';
 // Die Heimat ist ARCADE (Plan arcade-heimat): Konto-Adressen in ARCADE-Form, Signaturen mit dem v1-Praefix (/api/home)
 const HOME = await fetch('/api/home', { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).catch(() => null);

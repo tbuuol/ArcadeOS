@@ -41,6 +41,9 @@ const b58 = b58c(sha256);
 const dsha = (b) => sha256(sha256(b));
 export const hash160 = (b) => ripemd160(sha256(b));
 export { bytesToHex, hexToBytes, wordlist };
+// Fuer wallet.js (Adressen aller Ketten, SegWit/Taproot-Signaturen): so wie im Bundle bis 2026-12-03 (ab9d8f4), das sie
+// beim Bauen zusaetzlich exportierte; seit dem Neubau 27e7f66 fehlten sie (Unlock leitete nichts mehr ab, 2026-12-08)
+export { HDKey, secp256k1, sha256, concatBytes, mnemonicToSeedSync as mnemonicToSeed, norm as normalizeWords };
 
 export function newWords() { return generateMnemonic(wordlist, 128); }
 export function validWords(words) { return validateMnemonic(norm(words), wordlist); }
