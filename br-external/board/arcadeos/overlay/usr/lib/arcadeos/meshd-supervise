@@ -10,6 +10,9 @@
 
 MESH_UID=1004
 MESH_GID=1001
+# wer an /run/meshd/ext.sock darf (SO_PEERCRED): root, arcadeos-admin (1001) und arcnode (1031, der ARCADE-Knoten,
+# Art "ac"). Der Socket ist 0660 Gruppe 1001, arcnode laeuft darum mit Gruppe 1001.
+EXT_UIDS=0,1001,1031
 child=""
 gone() { while kill -0 "$1" 2>/dev/null; do sleep 1; done; }
 trap '[ -n "$child" ] && { kill -TERM "$child" 2>/dev/null; gone "$child"; }; exit 0' TERM INT
@@ -23,7 +26,7 @@ while :; do
 	ln -sfn meshd/status.json /run/meshd.json
 	[ -p $FIFO ] || { rm -f $FIFO; mkfifo -m 600 $FIFO; }
 	logger -t meshd < $FIFO &
-	/usr/lib/arcadeos/runas $MESH_UID $MESH_GID /usr/sbin/meshd run --status /run/meshd/status.json > /dev/null 2> $FIFO &
+	MESHD_EXT_UIDS=$EXT_UIDS /usr/lib/arcadeos/runas $MESH_UID $MESH_GID /usr/sbin/meshd run --status /run/meshd/status.json > /dev/null 2> $FIFO &
 	child=$!
 	echo "$child" > /run/meshd.pid
 	wait "$child"

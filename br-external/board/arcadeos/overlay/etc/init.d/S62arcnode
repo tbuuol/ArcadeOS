@@ -1,0 +1,30 @@
+#!/bin/sh
+#
+# arcnode als Dienst: der eigene ARCADE-Knoten (Rust, eigenes Programm neben chaind; Knoten-Plan 2026-12-08), sofern
+# eingerichtet: /state/arcnode/start (Startskript des Geraets: Programm, Nutzer 1031; startet arcnode im Vordergrund
+# und gibt 3 zurueck, wenn Programm oder Daten fehlen). Er spricht ueber meshd (Art "ac"), darum nach S60meshd.
+# Abschalten: Datei /state/arcnode/disabled anlegen. Ueberwachung und Neustart: /usr/lib/arcadeos/node-supervise.
+# Beim Herunterfahren (rcK stoppt rueckwaerts) wird er vor meshd und vor dem Aushaengen beendet; node-stop wartet,
+# solange er noch schreibt.
+#
+
+NAME=arcnode PROC=arcnode START=/state/arcnode/start
+
+start() {
+	printf "Starting %s: " $NAME
+	if [ ! -x $START ]; then echo "nicht eingerichtet ($START)"; return 0; fi
+	if [ -f /state/$NAME/disabled ]; then echo "abgeschaltet (/state/$NAME/disabled)"; return 0; fi
+	rm -f /run/$NAME.stop
+	start-stop-daemon -S -b -m -p /run/$NAME-supervise.pid -x /usr/lib/arcadeos/node-supervise -- $NAME $START && echo "OK" || echo "FAIL"
+}
+
+stop() {
+	printf "Stopping %s: " $NAME
+	/usr/lib/arcadeos/node-stop $NAME $PROC
+}
+
+case "$1" in
+	start|stop) "$1";;
+	restart|reload) stop; start;;
+	*) echo "Usage: $0 {start|stop|restart|reload}"; exit 1;;
+esac
