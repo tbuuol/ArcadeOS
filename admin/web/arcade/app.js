@@ -120,10 +120,16 @@ let me = null;          // letzte Antwort von /api/me
 let busyNow = false;    // waehrend Senden/Entsperren nichts neu zeichnen
 let unread = 0;         // neue Nachrichten seit dem letzten Blick auf "Nachrichten"
 let lastBlock = 0;      // hoechster Block aus dem Verlauf (fuers Laufband)
-// Senden-Entwurf je Coin, nur in diesem Tab (User 2026-12-08): Empfaenger und Betrag bleiben beim Coin-Wechsel und
-// beim Entsperren stehen; "Send coins to @name" aus den Nachrichten traegt den @name fuer die gewaehlte Coin ein
+// Senden-Entwurf, nur in diesem Tab (User 2026-12-08): ein @name gilt auf jeder Coin und bleibt beim Coin-Wechsel
+// stehen (sendName); eine Adresse und der Betrag gehoeren zu ihrer Coin (drafts). "Send coins to @name" aus den
+// Nachrichten setzt den @name.
 const drafts = {};
+let sendName = '';
 const draft4 = (c) => (drafts[c] ??= { to: '', amount: '' });
+const draftTo = (c) => draft4(c).to || sendName;
+function setDraftTo(c, v) {
+  if (v.trim().startsWith('@')) { sendName = v; draft4(c).to = ''; } else { draft4(c).to = v; sendName = ''; }
+}
 let focusAmount = false;
 const area = () => { const a = location.hash.slice(1); return AREAS.some((x) => x[0] === a) ? a : 'wallet'; };
 
@@ -772,7 +778,7 @@ function sendFormChain() {
     <div class="row"><button type="button" id="csend" ${can ? '' : 'disabled'}>Next</button></div>
     ${can ? '' : `<p class="muted small">${a && !a.ready && a.confirmed ? 'Sending works again once the index is at most 6 blocks behind.' : 'Sending works once this address has a balance.'}</p>`}`;
   const d = draft4(curChain), chainNow = curChain;
-  $('#cto').value = d.to; if (d.amount) $('#cam').value = d.amount;
+  $('#cto').value = draftTo(chainNow); if (d.amount) $('#cam').value = d.amount;
   let ctoTimer = null;
   const checkCto = () => {
     const el = $('#ctom'), v = $('#cto')?.value.trim();
@@ -788,9 +794,9 @@ function sendFormChain() {
       } catch (e) { el.className = 'msg err small'; el.textContent = e.message; }
     }, 350);
   };
-  $('#cto').oninput = () => { d.to = $('#cto').value; checkCto(); };
+  $('#cto').oninput = () => { setDraftTo(chainNow, $('#cto').value); checkCto(); };
   $('#cam').oninput = () => { d.amount = $('#cam').value; };
-  if (d.to) checkCto();
+  if ($('#cto').value) checkCto();
   let min = 1;
   api(`/api/feehint?chain=${encodeURIComponent(curChain)}`).then((h) => {
     if (!$('#cfee')) return;
@@ -844,7 +850,7 @@ function sendFormChain() {
       if (!ok) { msg(box, 'Cancelled.', 'muted'); return; }
       const r = await api('/api/chainsend', { offer: offer.offer, hex: signed.hex });
       toast(`Sent: ${pep(paid)} ${offer.unit} (${String(r.txid).slice(0, 12)}…) – arrives with the next block.`);
-      $('#cto').value = ''; $('#ctom').textContent = ''; drafts[chainNow] = { to: '', amount: '' }; if (all) $('#call').click(); else $('#cam').value = '';
+      $('#cto').value = ''; $('#ctom').textContent = ''; drafts[chainNow] = { to: '', amount: '' }; sendName = ''; if (all) $('#call').click(); else $('#cam').value = '';
       setTimeout(() => { if (area() === 'wallet' && !busyNow) loadWallets(); }, 5000);
     } catch (e) { msg(box, e.message); toast(e.message, 'err'); } finally { busyNow = false; busy($('#csend'), false); }
   };
@@ -879,10 +885,10 @@ function sendFormTest() {
       <div class="row"><button type="button" id="psend" ${bal > 0 ? '' : 'disabled'}>Next</button><button type="button" class="alt hidden" id="pcancel">Send coins instead</button></div>
       ${bal > 0 ? '' : '<p class="muted small">Sending works once you have coins – see “First steps”.</p>'}`;
   const d = draft4(ACC);
-  $('#pto').value = d.to; $('#pam').value = d.amount;
+  $('#pto').value = draftTo(ACC); $('#pam').value = d.amount;
   $('#pam').oninput = () => { d.amount = $('#pam').value; };
   sendForm();
-  if (d.to) checkTo();
+  if ($('#pto').value) checkTo();
 }
 function sendForm() {
   const box = $('#sendbox');
@@ -890,7 +896,7 @@ function sendForm() {
   $('#pcancel').classList.toggle('hidden', !sendInsc);
   $('#sendwhat').textContent = sendInsc ? `Give away inscription “${sendInsc.name}” – it then belongs to the recipient.` : `Coins to an @name or a ${HN} address.`;
   $('#pcancel').onclick = () => { sendInsc = null; sendForm(); };
-  $('#pto').oninput = () => { draft4(ACC).to = $('#pto').value; checkTo(); };
+  $('#pto').oninput = () => { setDraftTo(ACC, $('#pto').value); checkTo(); };
   $('#psend').onclick = async () => {
     const to = $('#pto').value.trim(), amount = $('#pam').value.trim().replace(',', '.');
     if (!to) return msg(box, 'Please enter a recipient.');
@@ -907,7 +913,7 @@ function sendForm() {
       if (!r) return;
       msg(box, '', 'muted');
       toast(`Sent to ${whom} – arrives with the next block.`);
-      $('#pto').value = ''; $('#pam').value = ''; $('#ptom').textContent = ''; drafts[ACC] = { to: '', amount: '' }; sendInsc = null; sendForm();
+      $('#pto').value = ''; $('#pam').value = ''; $('#ptom').textContent = ''; drafts[ACC] = { to: '', amount: '' }; sendName = ''; sendInsc = null; sendForm();
       setTimeout(() => { if (area() === 'wallet' && !busyNow) home(); }, 4000);
     } catch (e) { msg(box, e.message); toast(e.message, 'err'); } finally { busyNow = false; busy($('#psend'), false); }
   };
@@ -1511,7 +1517,7 @@ function peerInfo() {
     <div class="kv">${k ? `<b>Address</b><span class="mono small brk">${esc(k.address)}</span><b>Messenger</b><span><span class="tag ok">Key published</span></span>`
       : conv.startsWith('@') ? '<b>Messenger</b><span class="muted small">Key is looked up when sending</span>' : '<b>Note</b><span class="muted small">No @name – you can only reply to an @name.</span>'}</div>
     ${conv.startsWith('@') ? '<div class="row"><button type="button" class="alt" id="paypeer">Send coins to ' + esc(conv) + '</button><p class="muted small">On the coin chosen in the wallet; on other coins than ARCADE when ' + esc(conv) + ' has proven an address there.</p></div>' : ''}</div>`;
-  if ($('#paypeer')) $('#paypeer').onclick = () => { draft4(curChain).to = conv; focusAmount = true; location.hash = 'wallet'; };
+  if ($('#paypeer')) $('#paypeer').onclick = () => { sendName = conv; draft4(curChain).to = ''; focusAmount = true; location.hash = 'wallet'; };
 }
 
 // Beim Laden: angemeldet (Sitzung) -> Konto; sonst Anmelden, oder die Apps, wenn #apps in der Adresse steht
