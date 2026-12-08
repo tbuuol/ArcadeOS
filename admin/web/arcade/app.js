@@ -630,7 +630,7 @@ function firstSteps() {
   const opened = store.get('arcade-recent-apps', []).length > 0;
   const steps = [
     { done: bal > 0 || !!me.faucet, t: 'Get coins', how: !me.faucet && bal === 0 && me.faucet_amount > 0 ? 'faucet' : 'copy' },
-    { done: !!me.held, t: `Claim @${me.held || (me.pending && me.pending.tag) || me.tag}`, wait: !!me.pending, how: 'claim', need: bal > 0 },
+    { done: !!me.held, t: `Claim @${me.held || (me.pending && me.pending.tag) || me.tag}`, wait: !!me.pending, how: 'claim', need: me.arc ? me.arc.confirmed > 0 : bal > 0 },
     { done: !!me.msgkey, t: 'Turn on messenger', how: 'msgs' },
     { done: opened, t: 'Open your first app', how: 'apps' },
   ];
@@ -638,7 +638,7 @@ function firstSteps() {
   const n = steps.filter((s) => s.done).length;
   el.innerHTML = `<div class="box"><h2>First steps <span class="muted small">${n} of ${steps.length}</span></h2><ol class="steps">${steps.map((s, i) => `<li class="${s.done ? 'done' : s.wait ? 'wait' : ''}">
       <span class="ck" aria-hidden="true">${s.done ? '✓' : i + 1}</span><span class="st">${esc(s.t)}${s.wait ? ' <span class="tag wait">in progress</span>' : ''}</span>
-      ${s.done || s.wait ? '' : `<button type="button" class="alt sm" data-how="${s.how}" ${s.how === 'claim' && !s.need ? 'disabled title="Get coins first"' : ''}>${{ faucet: `Starter coins (${esc(me.faucet_amount)} ${HU})`, copy: 'Copy address', claim: 'Claim', msgs: 'Go to messages', apps: 'Go to apps' }[s.how]}</button>`}</li>`).join('')}</ol></div>`;
+      ${s.done || s.wait ? '' : `<button type="button" class="alt sm" data-how="${s.how}" ${s.how === 'claim' && !s.need ? `disabled title="${me.arc ? `Names live on the ARCADE chain: send some tARC to ${esc(me.arc.address)} (the same key) first` : 'Get coins first'}"` : ''}>${{ faucet: `Starter coins (${esc(me.faucet_amount)} ${HU})`, copy: 'Copy address', claim: 'Claim', msgs: 'Go to messages', apps: 'Go to apps' }[s.how]}</button>`}</li>`).join('')}</ol></div>`;
   el.querySelectorAll('button[data-how]').forEach((b) => {
     b.onclick = async () => {
       const box = b.closest('.box');
@@ -1158,7 +1158,10 @@ async function claim(tag, btn) {
     msg(box, 'Building the transaction …', 'wait');
     const offer = await api('/api/claim', { tag });
     msg(box, '', 'muted');
-    if (!await confirmCard(box, `Claim @${offer.tag}?`, [['Fee', `${pep(offer.tx.fee)} ${HU}${HREAL ? ' (real money)' : ' (Testnet)'}`]], 'Claim')) { busy(btn, false); return msg(box, 'Cancelled.', 'muted'); }
+    const cu = unitOf(offer), creal = cu === HU && HREAL;
+    const crow = [['Fee', `${pep(offer.tx.fee)} ${cu}${creal ? ' (real money)' : ' (Testnet)'}`]];
+    if (cu === 'tARC') crow.unshift(['Chain', `ARCADE – names live there for the whole network (paid from ${offer.tx.from}, the same key)`]);
+    if (!await confirmCard(box, `Claim @${offer.tag}?`, crow, 'Claim')) { busy(btn, false); return msg(box, 'Cancelled.', 'muted'); }
     const hex = C.signTx(offer.tx, acct);
     await api('/api/send', { offer: offer.offer, hex });
     toast(`@${offer.tag} is being claimed – done with the next block.`);

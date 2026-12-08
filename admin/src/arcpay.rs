@@ -18,12 +18,17 @@ use crate::{now, App};
 const CLASS_C_MAX: usize = 4 + 1024;
 const FEE_PER_KB: u64 = 2 * arcade_arc::params::MIN_FEE_PER_KB;
 const DUST: u64 = arcade_arc::params::DUST;
+/// wie arcade-v1 crates/arcaded/src/claims.rs FEE_PER_KB, DUST
+const CLAIM_FEE_PER_KB: u64 = 1_000_000;
+const CLAIM_DUST: u64 = 1_000_000;
 /// so lange gelten eingereichte Transaktionen als unterwegs (danach zaehlt nur der Ledger)
 const PENDING_FOR: u64 = 3 * 3600;
 
-/// Eingereicht, noch nicht sicher im Ledger: (wann, Skript, verbrauchte Coins, Wechselgeld)
+/// Eingereicht, noch nicht sicher im Ledger: (wann, txid, @name eines Claims, Skript, verbrauchte Coins, Wechselgeld)
 struct Sent {
     at: u64,
+    txid: String,
+    claim: Option<String>,
     script: String,
     spent: Vec<(String, u32)>,
     change: Option<(String, u32, u64)>,
@@ -58,6 +63,22 @@ fn coins(script_hex: &str) -> Vec<(String, u32, u64)> {
 /// Unsignierte Transaktion von der ARCADE-Adresse des Kontos `account` (jede Form desselben Schluessels) mit einer
 /// Class-C-Ausgabe "arcd" + `data` (AnyData-Kopf schon vorn). Als Angebot gemerkt (wie fund(): send_offer sendet es).
 pub fn fund(app: &App, account: &str, data: &[u8], label: &str) -> Result<Value, (u16, String)> {
+    build(app, account, data, label, FEE_PER_KB, DUST, None)
+}
+
+/// Ein @name-Claim auf ARCADE (Plan names-nur-arcade): `data` = AnyData-Kopf + "INSC" 01 03 + Name, ohne "arcd".
+/// Gebuehr und Mindestrest wie arcade-v1 claims.rs (0.01 je kB, 0.01).
+pub fn fund_claim(app: &App, account: &str, data: &[u8], tag: &str) -> Result<Value, (u16, String)> {
+    build(app, account, data, tag, CLAIM_FEE_PER_KB, CLAIM_DUST, Some(tag))
+}
+
+/// Die eingereichten, noch nicht im Ledger stehenden Claims dieses Namens (txids), von dieser Box
+pub fn pending_claims(tag: &str) -> Vec<String> {
+    let t = now();
+    sent().lock().unwrap().iter().filter(|x| x.at + PENDING_FOR > t && x.claim.as_deref() == Some(tag)).map(|x| x.txid.clone()).collect()
+}
+
+fn build(app: &App, account: &str, data: &[u8], label: &str, fee_per_kb: u64, dust: u64, claim: Option<&str>) -> Result<Value, (u16, String)> {
     if crate::MARKER.len() + data.len() > CLASS_C_MAX {
         return Err((400, format!("too long for one ARCADE transaction ({} bytes, at most {})", data.len(), CLASS_C_MAX - crate::MARKER.len())));
     }
@@ -72,17 +93,17 @@ pub fn fund(app: &App, account: &str, data: &[u8], label: &str) -> Result<Value,
     for c in &list {
         inputs.push(json!({"txid": c.0, "vout": c.1, "script": mine, "amount": c.2}));
         total += c.2;
-        fee = (10 + inputs.len() as u64 * 148 + out_size + 34).div_ceil(1000) * FEE_PER_KB;
-        if total >= fee + DUST {
+        fee = (10 + inputs.len() as u64 * 148 + out_size + 34).div_ceil(1000) * fee_per_kb;
+        if total >= fee + dust {
             break;
         }
     }
-    if inputs.is_empty() || total < fee + DUST {
+    if inputs.is_empty() || total < fee + dust {
         let t = |v: u64| format!("{}.{:08}", v / crate::COIN, v % crate::COIN);
-        return Err((400, format!("Not enough tARC on {arc} (ARCADE, the same key as your account): about {} tARC needed, {} there.", t((fee + DUST).max(FEE_PER_KB)), t(total))));
+        return Err((400, format!("Not enough tARC on {arc} (ARCADE, the same key as your account): about {} tARC needed, {} there.", t((fee + dust).max(fee_per_kb)), t(total))));
     }
     let outputs = vec![json!({"value": 0, "script": op}), json!({"value": total - fee, "script": mine})];
-    let tx = json!({"version": 1, "locktime": 0, "inputs": inputs, "outputs": outputs, "fee": fee, "chain": crate::arc::NET, "from": arc});
+    let tx = json!({"version": 1, "locktime": 0, "inputs": inputs, "outputs": outputs, "fee": fee, "chain": crate::arc::NET, "from": arc, "claim": claim});
     let mut id = [0u8; 8];
     getrandom::getrandom(&mut id).ok();
     let id = hex::encode(id);
@@ -111,7 +132,7 @@ pub fn send(tx: &Value, hexs: &str) -> Result<String, (u16, String)> {
     let script = tx["outputs"].as_array().and_then(|o| o.last()).and_then(|o| o["script"].as_str()).unwrap_or("").to_string();
     let change = tx["outputs"].as_array().and_then(|o| o.last().map(|c| (o.len() - 1, c["value"].as_u64().unwrap_or(0))))
         .filter(|(_, v)| *v > 0).map(|(n, v)| (txid.clone(), n as u32, v));
-    sent().lock().unwrap().push(Sent { at: now(), script, spent: got.0, change });
+    sent().lock().unwrap().push(Sent { at: now(), txid: txid.clone(), claim: tx["claim"].as_str().map(str::to_string), script, spent: got.0, change });
     Ok(txid)
 }
 
@@ -122,11 +143,13 @@ mod tests {
     #[test]
     fn sent_coins_are_taken_and_change_offered_until_the_ledger_knows() {
         let s = "76a914".to_string() + &"07".repeat(20) + "88ac";
-        sent().lock().unwrap().push(Sent { at: now(), script: s.clone(), spent: vec![("aa".repeat(32), 0)], change: Some(("bb".repeat(32), 1, 5000)) });
+        sent().lock().unwrap().push(Sent { at: now(), txid: "t1".into(), claim: None, script: s.clone(), spent: vec![("aa".repeat(32), 0)], change: Some(("bb".repeat(32), 1, 5000)) });
         let c = coins(&s);
         assert_eq!(c, vec![("bb".repeat(32), 1, 5000)]);
         // das Wechselgeld weiter ausgegeben: nicht mehr da, das neue Wechselgeld schon
-        sent().lock().unwrap().push(Sent { at: now(), script: s.clone(), spent: vec![("bb".repeat(32), 1)], change: Some(("cc".repeat(32), 1, 4000)) });
+        sent().lock().unwrap().push(Sent { at: now(), txid: "t2".into(), claim: Some("bob".into()), script: s.clone(), spent: vec![("bb".repeat(32), 1)], change: Some(("cc".repeat(32), 1, 4000)) });
         assert_eq!(coins(&s), vec![("cc".repeat(32), 1, 4000)]);
+        assert_eq!(pending_claims("bob"), vec!["t2".to_string()]);
+        assert!(pending_claims("alice").is_empty());
     }
 }

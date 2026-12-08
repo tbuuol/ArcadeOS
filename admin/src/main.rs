@@ -502,10 +502,10 @@ fn indexer(app: Arc<App>) {
 /// Claims im Mempool fuer diesen Namen (noch nicht in einem Block)
 fn pending_claims(app: &App, tag: &str) -> Vec<String> {
     let mut out = Vec::new();
-    // der Lese-Port eines eigenen Knotens nennt wartende Transaktionen nicht einzeln (kein getrawtransaction): dann zaehlt
-    // erst der Block (ein zweiter Claim desselben Namens im selben Block verliert nach den Regeln)
-    if home::home().port.is_some() {
-        return out;
+    // Kotia: Claims gehen auf ARCADE; wartend kennt die Box nur ihre eigenen (arcpay.rs), sonst entscheidet der Block
+    // (ein zweiter Claim desselben Namens verliert nach den Regeln)
+    if home::is_kot() {
+        return arcpay::pending_claims(tag);
     }
     let Ok(ids) = rpc(&app.cfg, "getrawmempool", json!([])) else { return out };
     for id in ids.as_array().cloned().unwrap_or_default().iter().take(300) {
@@ -722,6 +722,13 @@ fn build_claim(app: &App, addr: &str, want: &str) -> Result<Value, (u16, String)
         return Err((503, "name index not ready yet".into()));
     }
     let data = tag_data(&tag, KIND_CLAIM);
+    // Kotia als Heimat: @names leben nur auf ARCADE (Plan names-nur-arcade) - Claim als ARCADE-Transaktion im
+    // v1-Format (arcade-ledger tags.rs claim_payload); arcpay setzt "arcd" selbst davor
+    if home::is_kot() {
+        let mut v = arcpay::fund_claim(app, addr, &data[MARKER.len()..], &tag)?;
+        v["tag"] = json!(tag);
+        return Ok(v);
+    }
     let op_return = op_return_script(&data);
     let mut v = fund(app, addr, vec![(0, op_return)], &tag)?;
     v["tag"] = json!(tag);

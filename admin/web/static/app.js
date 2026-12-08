@@ -200,7 +200,8 @@ function fundAndName() {
     try {
       msg(box, 'Baue die Transaktion …', 'wait');
       const offer = await api('/claim', { tag: $('#tg').value });
-      if (!confirm(`@${offer.tag} beanspruchen?\nGebühr: ${pep(offer.tx.fee)} ${(S.home && S.home.unit) || 'PEP'}${S.home && S.home.mainnet ? ' (echtes Geld)' : ' (Testnet)'}`)) { msg(box, 'Abgebrochen.', 'muted'); upd(); return; }
+      const arcc = offer.tx.chain === 'arctest';
+      if (!confirm(`@${offer.tag} beanspruchen?${arcc ? `\nKette: ARCADE (Namen gelten dort im ganzen Netz), bezahlt von ${offer.tx.from}` : ''}\nGebühr: ${pep(offer.tx.fee)} ${arcc ? 'tARC' : (S.home && S.home.unit) || 'PEP'}${!arcc && S.home && S.home.mainnet ? ' (echtes Geld)' : ' (Testnet)'}`)) { msg(box, 'Abgebrochen.', 'muted'); upd(); return; }
       const hex = C.signTx(offer.tx, acct);                 // signiert hier im Browser
       const sent = await api('/send', { offer: offer.offer, hex });
       await publishOwner($('#nm').value);
