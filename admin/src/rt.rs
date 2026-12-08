@@ -101,13 +101,13 @@ fn ask(mut h: Value, blob: &[u8]) -> Value {
 
 // ------------------------------------------------------------------ wer ist wer (mesh/service.py _vouch)
 //
-// Ein Spieler ist ein Gast (guest-<8 hex>, ohne Nachweis) oder seine Pepecoin-Testnet-Adresse mit einem Nachweis
+// Ein Spieler ist ein Gast (guest-<8 hex>, ohne Nachweis) oder seine Adresse (ARCADE-Form) mit einem Nachweis
 // cred = {"a": Adresse, "x": Ablauf, "s": Signatur}: sein Browser hat mit dem Schluessel der Adresse (wie
 // signmessage) die Worte cert_message(Netz, Knoten, Adresse, Ablauf) signiert - Knoten ist die Arcade, ueber die er
 // spielt. Ein Nachweis gilt hoechstens einen Tag (und eine Stunde Spiel). Fremde Mitglieder ohne gueltigen
 // Nachweis (und ohne Gastnamen) erreichen die App nie.
 
-/// Netz der Raeume (Pepecoin-Testnet: "arcade-" + Params.name der Arcades)
+/// Netz der Raeume, wie arcade-v1 realtime.rs (meshsvc::NET = "arcade-test")
 pub const NETWORK: &str = "arcade-test";
 const CERT_DAYS: u64 = 1;
 

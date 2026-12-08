@@ -54,9 +54,9 @@ const savedVault = () => { try { return JSON.parse(localStorage.getItem(VAULT) |
 // ------------------------------------------------------------------ Ablauf
 async function refresh() {
   try { S = await api('/status'); } catch (e) { view.innerHTML = `<div class="box"><p class="msg err">Box nicht erreichbar: ${esc(e.message)}</p></div>`; return; }
-  C.setHome(S.home);   // Adressen und Signaturen in der Form der Heimat-Chain (Kotia: K…, "kotia Signed Message")
+  C.setHome(S.home);   // Adressen und Signaturen in der Form der Heimat ARCADE (V1_SIGN_MAGIC wie arcade-v1)
   arcBanner();
-  $('#foot').textContent = `${S.version} · Knoten ${S.node_id ? S.node_id.slice(0, 12) + '…' : '?'} · ${(S.home && S.home.name) || 'Pepecoin-Testnet'} Block ${S.chain ? S.chain.blocks : '?'}`;
+  $('#foot').textContent = `${S.version} · Knoten ${S.node_id ? S.node_id.slice(0, 12) + '…' : '?'} · ARCADE Block ${S.names && S.names.height != null ? S.names.height : '?'}`;
   render();
 }
 
@@ -165,8 +165,8 @@ function unlock() {
 
 function fundAndName() {
   steps(1);
-  view.innerHTML = `<div class="box"><h2>Guthaben (${esc((S.home && S.home.name) || 'Pepecoin-Testnet')})</h2>
-      <p>Ein @name wird mit einer kleinen Transaktion beansprucht. Schick dafür etwas ${S.home && S.home.net === 'kot' ? 'KOT (0,1 reicht; echtes Geld)' : 'Testnet-PEP (0,1 reicht)'} an deine Admin-Adresse:</p>
+  view.innerHTML = `<div class="box"><h2>Guthaben (ARCADE)</h2>
+      <p>Ein @name wird mit einer kleinen Transaktion beansprucht. Schick dafür etwas tARC (0,01 reicht) an deine Admin-Adresse:</p>
       <p class="addr" id="ad">${esc(acct.address)}</p><div class="row"><button class="alt" id="cp">Adresse kopieren</button></div>
       <div class="kv" style="margin-top:12px"><b>Bestätigt</b><span id="bc">…</span><b>Unterwegs</b><span id="bu">…</span></div></div>
     <div class="box"><h2>Dein @name</h2>
@@ -179,7 +179,7 @@ function fundAndName() {
   let bal = 0, free = false, t = null;
   const upd = () => { $('#claim').disabled = !(free && bal > 0); };
   const loadBal = async () => {
-    try { const b = await api('/balance'); bal = b.confirmed + b.unconfirmed; $('#bc').textContent = `${pep(b.confirmed)} ${(S.home && S.home.unit) || 'PEP'}`; $('#bu').textContent = `${pep(b.unconfirmed)} ${(S.home && S.home.unit) || 'PEP'}`; upd(); } catch (e) { $('#bc').textContent = e.message; }
+    try { const b = await api('/balance'); bal = b.confirmed + b.unconfirmed; $('#bc').textContent = `${pep(b.confirmed)} tARC`; $('#bu').textContent = `${pep(b.unconfirmed)} tARC`; upd(); } catch (e) { $('#bc').textContent = e.message; }
   };
   loadBal(); timer = setInterval(loadBal, 10000);
   $('#tg').oninput = () => {
@@ -201,8 +201,8 @@ function fundAndName() {
     try {
       msg(box, 'Baue die Transaktion …', 'wait');
       const offer = await api('/claim', { tag: $('#tg').value });
-      const arcc = offer.tx.chain === 'arctest';
-      if (!confirm(`@${offer.tag} beanspruchen?${arcc ? `\nKette: ARCADE (Namen gelten dort im ganzen Netz), bezahlt von ${offer.tx.from}` : ''}\nGebühr: ${pep(offer.tx.fee)} ${arcc ? 'tARC' : (S.home && S.home.unit) || 'PEP'}${!arcc && S.home && S.home.mainnet ? ' (echtes Geld)' : ' (Testnet)'}`)) { msg(box, 'Abgebrochen.', 'muted'); upd(); return; }
+      if (offer.tx.chain !== 'arctest') throw new Error('Angebot nicht auf ARCADE - nichts gesendet');
+      if (!confirm(`@${offer.tag} beanspruchen?\nKette: ARCADE (Namen gelten dort im ganzen Netz), bezahlt von ${offer.tx.from}\nGebühr: ${pep(offer.tx.fee)} tARC (Testnet)`)) { msg(box, 'Abgebrochen.', 'muted'); upd(); return; }
       const hex = C.signTx(offer.tx, acct);                 // signiert hier im Browser
       const sent = await api('/send', { offer: offer.offer, hex });
       await publishOwner($('#nm').value);
@@ -215,7 +215,7 @@ function fundAndName() {
 // Besitz-Nachweis (dogecoin-arcade owner.py): "arcade-owner\n<netz>\n<knoten>\n<adresse>\n<ablauf>", signiert wie signmessage
 async function publishOwner(name) {
   const expires = Math.floor(Date.now() / 1000) + 400 * 86400 - 3600;
-  const words = `arcade-owner\n${(S.home && S.home.net) || 'test'}\n${S.node_id}\n${acct.address}\n${expires}`;
+  const words = `arcade-owner\n${(S.home && S.home.net) || 'arctest'}\n${S.node_id}\n${acct.address}\n${expires}`;
   await api('/owner', { expires, sig: C.signMessage(acct.priv, words), name });
 }
 
