@@ -652,7 +652,7 @@ function firstSteps() {
   const opened = store.get('arcade-recent-apps', []).length > 0;
   const steps = [
     { done: bal > 0, t: 'Get coins', how: 'copy' },
-    { done: !!me.held, t: `Claim @${me.held || (me.pending && me.pending.tag) || me.tag}`, wait: !!me.pending, how: 'claim', need: me.confirmed > 0 },
+    { done: !!me.held, t: `Claim @${me.held || (me.pending && me.pending.tag) || me.tag}`, wait: !me.held && !!me.pending, how: 'claim', need: me.confirmed > 0 },
     { done: !!me.msgkey, t: 'Turn on messenger', how: 'msgs' },
     { done: opened, t: 'Open your first app', how: 'apps' },
   ];

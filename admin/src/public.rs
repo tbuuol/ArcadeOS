@@ -371,7 +371,7 @@ fn me(app: &App, p: &Pub, pk: &str) -> Out {
         Err(_) => (0, 0),
     };
     ok(json!({"pubkey": pk, "tag": a["tag"], "held": held, "address": addr, "confirmed": conf, "unconfirmed": unconf,
-        "pending": a["pending"], "source": a["source"],
+        "pending": if held.is_some() { Value::Null } else { a["pending"].clone() }, "source": a["source"],
         "msgkey": app.msgs.lock().unwrap().keys.get(&addr).map(|k| json!({"pubkey": k.0, "height": k.1})), "names_ready": crate::names::ready(app), "home": crate::home::describe()}))
 }
 
@@ -392,7 +392,10 @@ fn send_public(app: &App, p: &Pub, pk: &str, b: &Value) -> Out {
         let own = crate::key_script(&addr).unwrap_or_default();
         let outs = tx["outputs"].as_array().cloned().unwrap_or_default();
         let paid: u64 = outs.iter().filter(|o| o["script"] != own.as_str()).map(|o| o["value"].as_u64().unwrap_or(0)).sum();
-        let to = outs.iter().find(|o| o["script"] != own.as_str() && !o["script"].as_str().unwrap_or("").starts_with("6a"))
+        // kein Empfaenger: Daten (OP_RETURN), der Class-B-Marker und die Multisig-Ausgaben einer Class-B-Nutzlast (eine
+        // Nachricht ist versiegelt - an wen, weiss die Box nicht)
+        let marker = hex::encode(crate::msgs::marker());
+        let to = outs.iter().find(|o| { let sc = o["script"].as_str().unwrap_or(""); sc != own && !sc.starts_with("6a") && sc != marker && !sc.ends_with("ae") })
             .and_then(|o| hex::decode(o["script"].as_str().unwrap_or("")).ok()).and_then(|s| script_address(&s));
         let kind = if label.starts_with('#') { label.trim_start_matches('#').to_string() } else { format!("@{label} claimed") };
         let entry = json!({"txid": txid, "at": now(), "kind": kind, "paid": paid, "fee": tx["fee"], "to": to,
@@ -498,15 +501,18 @@ fn history(app: &App, p: &Pub, pk: &str) -> Out {
     let heights = crate::arcpay::tx_heights(&ask);
     let at = |t: &str| heights.get(t).copied().flatten();
     let conf_of = |h: Option<u64>| h.map(|h| (tip + 1).saturating_sub(h));
+    let marker_addr = script_address(&crate::msgs::marker());
     let mut rows: Vec<Value> = inc.into_iter().map(|(t, s, conf)| {
         let h = at(&t);
         json!({"dir": "in", "txid": t, "sats": s, "confirmations": conf_of(h).unwrap_or(conf.min(1)), "height": h, "kind": "Received"})
     }).collect();
     for x in sent {
         let h = at(x["txid"].as_str().unwrap_or(""));
-        let tag = x["to"].as_str().and_then(|a| crate::names::tag_of(app, a));
+        // fruehere Eintraege nannten bei Class B den Marker als Empfaenger: der ist keiner
+        let to = x["to"].as_str().filter(|a| Some(*a) != marker_addr.as_deref());
+        let tag = to.and_then(|a| crate::names::tag_of(app, a));
         rows.push(json!({"dir": "out", "txid": x["txid"], "sats": x["paid"], "fee": x["fee"], "at": x["at"], "kind": x["kind"],
-            "to": x["to"], "to_tag": tag, "inscription": x["note"]["inscription"], "confirmations": conf_of(h), "height": h}));
+            "to": to, "to_tag": tag, "inscription": x["note"]["inscription"], "confirmations": conf_of(h), "height": h}));
     }
     let pending: u64 = coins.iter().filter(|c| c["confirmations"].as_u64() == Some(0)).map(|c| c["sats"].as_u64().unwrap_or(0)).sum();
     ok(json!({"address": addr, "tip": tip, "rows": rows, "unconfirmed_in": pending,
