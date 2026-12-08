@@ -77,6 +77,14 @@ pub fn start(dir: &Path) -> Result<(), String> {
     let mut index = Index::open(&dir.join("index"))?;
     let t1 = Instant::now();
     let (back, added) = catch_up(&chain, &mut index)?;
+    // Selbstpruefung: die unverbrauchten Coins des Index sind genau die Coin-Menge der Kette
+    {
+        let mut mine = index.all_coins();
+        let theirs: HashMap<_, _> = chain.coins().iter().map(|(op, c)| (*op, c.value)).collect();
+        let same = mine.len() == theirs.len() && mine.iter().all(|(op, v)| theirs.get(op) == Some(v));
+        mine.clear();
+        eprintln!("arcnode: index coins {} the chain's coin set ({} coins)", if same { "match" } else { "DO NOT MATCH" }, theirs.len());
+    }
     eprintln!("arcnode: index on disk: {back} blocks taken back, {added} added in {:.1} s, {} transactions", t1.elapsed().as_secs_f64(), index.txs());
     eprintln!("arcnode: {held} stored blocks read back in {:.1} s ({refused} no longer taken), tip {} {}", t0.elapsed().as_secs_f64(), chain.tip().height, chain.tip().id.to_hex());
     let st = State { chain, pool: Pool::new(POOL_BYTES), refused: HashSet::new(), index, store, waiting: None, since: Instant::now() };
@@ -104,25 +112,10 @@ pub fn catch_up<T: TimeProofs, S: Storage>(chain: &Chain<T, S>, index: &mut Inde
     Ok((back, (chain.tip().height + 1).saturating_sub(from)))
 }
 
-/// Block `id` des besten Zweigs in den Index (die Skripte seiner Eingaenge aus den Bloecken davor)
+/// Block `id` des besten Zweigs in den Index (die Ausgaben, die er verbraucht, stehen schon im Index)
 fn join_block<T: TimeProofs, S: Storage>(chain: &Chain<T, S>, index: &mut Index, id: &Hash256) -> Result<(), String> {
     let Some(b) = chain.block(id) else { return Ok(()) };
-    let mut prev: HashMap<(Hash256, u32), Vec<u8>> = HashMap::new();
-    for t in b.txs.iter().filter(|t| !t.is_coinbase()) {
-        for i in &t.inputs {
-            if let Some(s) = script_of(chain, index, &i.prevout.txid, i.prevout.vout) {
-                prev.insert((i.prevout.txid, i.prevout.vout), s);
-            }
-        }
-    }
-    index.join(*id, b.header.height, b.header.prev, &b.txs, &|t, v| prev.get(&(*t, v)).cloned())
-}
-
-/// Das Skript einer Ausgabe einer Transaktion des besten Zweigs
-fn script_of<T: TimeProofs, S: Storage>(chain: &Chain<T, S>, index: &Index, txid: &Hash256, vout: u32) -> Option<Vec<u8>> {
-    let (_, block) = index.tx(txid)?;
-    let b = chain.block(&block)?;
-    b.txs.iter().find(|t| t.txid == *txid)?.outputs.get(vout as usize).map(|o| o.script_pubkey.clone())
+    index.join(*id, b.header.height, b.header.prev, &b.txs)
 }
 
 /// Ob ein abgelehnter Block die Regeln brach (Schuld des Absenders), nicht nur zu frueh, zu alt oder ohne Vorgaenger kam

@@ -97,7 +97,7 @@ mod tests {
             assert!(matches!(c.accept(b, late), Ok(Accepted::Tip { .. })));
             let kept = c.block(&id).unwrap().clone();
             s.append(&kept).unwrap();
-            ix.join(id, kept.header.height, kept.header.prev, &kept.txs, &|_, _| None).unwrap();
+            ix.join(id, kept.header.height, kept.header.prev, &kept.txs).unwrap();
         }
         drop(s);
         let (_, blocks) = Store::open(&dir, &zero).unwrap();
@@ -109,7 +109,7 @@ mod tests {
         let mut ix2 = crate::index::Index::open(&dir.join("ix2")).unwrap();
         for h in 1..=again.tip().height {
             let b = again.block(&again.id_at(h).unwrap()).unwrap();
-            ix2.join(b.id(), h, b.header.prev, &b.txs, &|_, _| None).unwrap();
+            ix2.join(b.id(), h, b.header.prev, &b.txs).unwrap();
         }
         assert_eq!(ix2.txs(), ix.txs());
         assert!(dir.join("blocks.log").metadata().unwrap().len() > 0);
@@ -184,6 +184,12 @@ mod tests {
                 }
             }
         }
+        // die unverbrauchten Coins des Index sind genau die Coin-Menge der Kette
+        let mut mine = ix.all_coins();
+        mine.sort_by_key(|x| (x.0.txid.0, x.0.vout));
+        let mut theirs: Vec<_> = a.coins().iter().map(|(op, c)| (*op, c.value)).collect();
+        theirs.sort_by_key(|x| (x.0.txid.0, x.0.vout));
+        assert_eq!(mine, theirs);
         // nichts mehr zu tun
         assert_eq!(crate::node::catch_up(&a, &mut ix).unwrap(), (0, 0));
         let _ = std::fs::remove_dir_all(&dir);

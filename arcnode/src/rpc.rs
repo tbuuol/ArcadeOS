@@ -21,7 +21,7 @@ use crate::settings::{def, NET};
 
 /// Was der Share-Port beantwortet
 const SHARED: &[&str] = &[
-    "getblockcount", "getbestblockhash", "getblockhash", "getblock", "getblockheader", "getrawtransaction", "gettxout", "sendrawtransaction",
+    "getblockcount", "getbestblockhash", "getblockhash", "getblock", "getblockheader", "getrawtransaction", "gettxout", "getspender", "sendrawtransaction",
     "getrawmempool", "getmempoolinfo", "estimatefee", "estimatesmartfee", "getblockchaininfo", "arcade_headers", "arcade_coinscan",
 ];
 /// So viele Koepfe auf einmal (wie v1 LENT_HEADERS)
@@ -142,11 +142,17 @@ fn find_tx(st: &State, txid: &Hash256) -> Option<(Tx, Option<(u64, Hash256)>)> {
     st.pool.get(txid).map(|w| (w.tx.clone(), None))
 }
 
-/// Die unverbrauchten Coins eines Skripts: (Stelle, Wert, Hoehe, Coinbase)
-fn coins_of(st: &State, script: &[u8]) -> Vec<(OutPoint, u64, u64, bool)> {
-    let mut v: Vec<_> = st.chain.coins().iter().filter(|(_, c)| c.script == script).map(|(op, c)| (*op, c.value, c.height, c.coinbase)).collect();
-    v.sort_by_key(|x| (x.2, x.0.txid.0, x.0.vout));
-    v
+/// Die unverbrauchten Coins einer Adresse (Kennung ihres Skripts wie v1: P2PK zaehlt zur P2PKH-Adresse), aus dem Index
+fn coins_of(st: &State, script: &[u8]) -> Vec<crate::index::Coin> {
+    st.index.coins(script)
+}
+
+/// Wer eine Ausgabe ausgab: im besten Zweig {txid, vin, height}, sonst im Mempool {txid, mempool: true}, sonst null
+fn spent_by(st: &State, op: &OutPoint) -> Value {
+    match st.index.spender(op) {
+        Some((t, vin, h)) => json!({"txid": t.to_hex(), "vin": vin, "height": h}),
+        None => st.pool.spender(op).map_or(Value::Null, |t| json!({"txid": t.to_hex(), "mempool": true})),
+    }
 }
 
 fn addresses(p: &Value) -> Result<Vec<String>, (i64, String)> {
@@ -217,7 +223,11 @@ pub fn call(method: &str, p: &Value) -> R {
             if !verbose {
                 return Ok(json!(hex::encode(&t.raw)));
             }
-            let vout: Vec<Value> = t.outputs.iter().enumerate().map(|(n, o)| json!({"n": n, "value": o.value, "address": address_of(&o.script_pubkey), "script": hex::encode(&o.script_pubkey)})).collect();
+            // je Ausgabe, wer sie ausgab (im Block: Transaktion, Eingang, Hoehe; sonst im Mempool), wie v1 SPENDS
+            let vout: Vec<Value> = t.outputs.iter().enumerate().map(|(n, o)| {
+                let op = OutPoint { txid, vout: n as u32 };
+                json!({"n": n, "value": o.value, "address": address_of(&o.script_pubkey), "script": hex::encode(&o.script_pubkey), "spent_by": spent_by(&st, &op)})
+            }).collect();
             let mut v = json!({"hex": hex::encode(&t.raw), "txid": txid.to_hex(), "size": t.raw.len(), "confirmations": 0, "vout": vout});
             if let Some((h, bid)) = at {
                 v["blockhash"] = json!(bid.to_hex());
@@ -241,6 +251,11 @@ pub fn call(method: &str, p: &Value) -> R {
                 None => Ok(Value::Null),
             }
         }
+        "getspender" => {
+            let txid = hash_param(&param(0))?;
+            let vout = param(1).as_u64().and_then(|v| u32::try_from(v).ok()).ok_or_else(|| err(-8, "vout must be a number"))?;
+            Ok(spent_by(&node::st(), &OutPoint { txid, vout }))
+        }
         "gettxheight" => {
             let txid = hash_param(&param(0))?;
             let st = node::st();
@@ -257,9 +272,10 @@ pub fn call(method: &str, p: &Value) -> R {
             let mut out = Vec::new();
             for a in list {
                 let sc = script_for(&a).ok_or_else(|| err(-5, format!("Invalid address: {a}")))?;
-                for (op, value, h, cb) in coins_of(&st, &sc) {
+                for c in coins_of(&st, &sc) {
+                    let (op, value, h, cb) = (c.out, c.value, c.height, c.coinbase);
                     out.push(json!({"address": a, "txid": op.txid.to_hex(), "vout": op.vout, "value": value, "height": h,
-                                    "confirmations": tip - h + 1, "coinbase": cb, "script": hex::encode(&sc),
+                                    "confirmations": tip - h + 1, "coinbase": cb, "script": hex::encode(&c.script),
                                     "spent_in_mempool": st.pool.spender(&op).map(|t| t.to_hex())}));
                 }
             }
@@ -271,8 +287,8 @@ pub fn call(method: &str, p: &Value) -> R {
             let mut out = Vec::new();
             for a in list {
                 let sc = script_for(&a).ok_or_else(|| err(-5, format!("Invalid address: {a}")))?;
-                for (h, t) in st.index.history(&sc) {
-                    out.push(json!({"address": a, "txid": t.to_hex(), "height": h}));
+                for x in st.index.history(&sc) {
+                    out.push(json!({"address": a, "txid": x.txid.to_hex(), "height": x.height, "received": x.received, "spent": x.spent}));
                 }
             }
             Ok(json!({"height": st.chain.tip().height, "txs": out}))
@@ -288,7 +304,7 @@ pub fn call(method: &str, p: &Value) -> R {
                 let mut c = coins_of(&st, &sc);
                 c.truncate(left);
                 left -= c.len();
-                found.insert(a.clone(), json!(c.iter().map(|(op, v, h, _)| json!([op.txid.to_hex(), op.vout, v, h])).collect::<Vec<_>>()));
+                found.insert(a.clone(), json!(c.iter().map(|x| json!([x.out.txid.to_hex(), x.out.vout, x.value, x.height])).collect::<Vec<_>>()));
                 heights.insert(a, json!(tip));
             }
             Ok(json!({"coins": found, "height": heights, "waiting": [], "next": 0}))
