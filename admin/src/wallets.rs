@@ -491,16 +491,14 @@ fn named(p: &ChainParams, given: &Value) -> Vec<(String, String, Vec<u8>)> {
 
 /// Je Kette: die genannten Adressen mit Guthaben (je Adresse) und das Total. `addrs`: {chain: {legacy, nested, native}}
 /// (vom Browser). ARCADE: die Konto-Adresse, auch ohne Nennung.
-pub fn list(app: &App, account: &str, addrs: &Value) -> Value {
+pub fn list(app: &App, _account: &str, addrs: &Value) -> Value {
     let cp = chain_params();
     let mut out = Vec::new();
     for c in cp["chains"].as_array().cloned().unwrap_or_default() {
         let net = c["chain"].as_str().unwrap_or("").to_string();
         let Ok((p, src)) = chain_of(&net) else { continue };
-        let mut given = addrs.get(&net).cloned().unwrap_or(Value::Null);
-        if net == crate::arc::NET && given.get("legacy").is_none() {
-            given = json!({"legacy": crate::home::norm(account)});
-        }
+        // Adressen nur aus dem Browser (aus den 12 Woertern abgeleitet, nach dem Unlock) - auch fuer ARCADE (Nutzer 2026-12-08)
+        let given = addrs.get(&net).cloned().unwrap_or(Value::Null);
         let ns = named(p, &given);
         let mut row = c.clone();
         if ns.is_empty() {

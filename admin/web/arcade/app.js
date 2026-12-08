@@ -149,7 +149,7 @@ function showPanel(k) {
 // Kopfleiste rechts: wer, Guthaben, Abmelden klein daneben (E)
 function head() {
   $('#who').innerHTML = me
-    ? `<b>@${esc(me.held || (me.pending && me.pending.tag) || me.tag)}</b><small>${pep(me.confirmed)} ${HU}${me.unconfirmed ? ` · +${pep(me.unconfirmed)}` : ''}</small><button type="button" class="link out" id="hdrout">Sign out</button>`
+    ? `<b>@${esc(me.held || (me.pending && me.pending.tag) || me.tag)}</b><small>${accOpen() ? `${pep(me.confirmed)} ${HU}${me.unconfirmed ? ` · +${pep(me.unconfirmed)}` : ''}` : 'wallet locked'}</small><button type="button" class="link out" id="hdrout">Sign out</button>`
     : '<b>Guest</b><small>not signed in</small>';
   if ($('#hdrout')) $('#hdrout').onclick = logout;
   ticker();
@@ -159,7 +159,7 @@ function ticker() {
   const it = events.map((e) => `<b class="${e.kind}">${esc(e.text)}</b>`);
   if (me) {
     it.push(`Account <b>@${esc(me.held || me.tag)}</b>${me.held ? '' : ' (not claimed yet)'}`);
-    it.push(`Balance <b>${pep(me.confirmed)}</b> ${HU}${me.unconfirmed ? ` · pending <b>${pep(me.unconfirmed)}</b>` : ''}`);
+    it.push(accOpen() ? `Balance <b>${pep(me.confirmed)}</b> ${HU}${me.unconfirmed ? ` · pending <b>${pep(me.unconfirmed)}</b>` : ''}` : 'Wallet <b>locked</b> – unlock it in the wallet');
     it.push(unread ? `Messages <b>${unread}</b> new` : 'Messages: nothing new');
     if (lastBlock) it.push(`Latest block in history <b>${lastBlock.toLocaleString('en-US')}</b>`);
   } else {
@@ -376,6 +376,7 @@ async function home() {
   }
   if (!lampKnown) lamp('ok', 'connected');
   const a = area();
+  if (!wallets && a !== 'wallet') loadWallets();   // Kopfzeile: Guthaben erst, wenn die Adressen abgeleitet sind
   if (a === 'msgs') unread = 0;
   ({ wallet: walletArea, msgs: msgsArea, apps: appsArea, arcade: arcadeArea })[a]();
   const sig = (m) => JSON.stringify([m.held, m.pending, m.confirmed, m.unconfirmed, m.msgkey, m.tag]);
@@ -422,8 +423,10 @@ function curType() {
 }
 const curAddr = () => (cw()?.addresses || []).find((a) => a.type === curType()) || null;
 const curUnit = () => cw()?.unit || cp()?.unit || (curChain === ACC ? HU : '');
-// ARCADE (Legacy) ist die Konto-Adresse: dort Verlauf, Sammlung und Senden an @name
-const isAccount = () => curChain === ACC && curType() === 'legacy';
+// ARCADE (Legacy) ist die Konto-Adresse: dort Verlauf, Sammlung und Senden an @name. Wie jede Kette erst nach dem Unlock
+// (Nutzer 2026-12-08: alles erst nach Unlock): der Browser hat die Adresse aus den 12 Woertern abgeleitet und sie ist die des Kontos
+const isAccount = () => curChain === ACC && curType() === 'legacy' && accOpen();
+let accMode = null;       // mit welcher Ansicht walletArea zuletzt gebaut hat (Konto oder Muenzen)
 
 // Token (OmniLite) nur auf Litecoin-Testnet: zweiter Reiter der Muenzliste "Coins | Tokens" (omni.js, Plan v3 2026-12-06)
 const hasTokens = () => curChain === 'ltctest';
@@ -452,9 +455,16 @@ function coinTabs() {
   show();
 }
 
+// Ist das Konto (ARCADE) entsperrt: der Browser hat seine Adresse aus den Woertern abgeleitet und sie passt zum Konto?
+function accOpen() {
+  const w = (wallets?.wallets || []).find((x) => x.chain === ACC);
+  return !!(me && w && !w.needs_unlock && (w.addresses || []).some((a) => a.type === 'legacy' && a.address === me.address));
+}
+
 function walletArea() {
   if (curChain !== ACC && wallets && !cw()) curChain = ACC;
   const acc = isAccount();
+  accMode = acc;
   layout('wallet', ['Account', acc ? 'History' : 'Coins', 'Send'], 'L');
   P.L.innerHTML = `<div class="box" id="acctbox"><h2>Account</h2>
       <label id="chainlbl">Chain</label><div id="chainsel" class="csel"></div>
@@ -523,7 +533,7 @@ function drawChainSelect() {
   // Eigenes Menue mit 2 Ebenen (User 2026-12-02): Eigene Knoten / Geliehene Knoten, darin Mainnet / Testnet
   const sel = $('#chainsel');
   if (!sel) return;
-  const list = wallets?.wallets?.length ? wallets.wallets : [{ chain: ACC, name: `${HN} (Arcade account)`, unit: HU, ready: true, total: me.confirmed, testnet: true }];
+  const list = wallets?.wallets?.length ? wallets.wallets : [{ chain: ACC, name: `${HN} (Arcade account)`, unit: HU, needs_unlock: true, testnet: true }];
   const bal = (w) => (w.needs_unlock ? 'unlock' : w.total != null && (w.ready || w.total || (w.addresses || []).some((x) => x.confirmed != null)) ? `${pep(w.total)} ${w.unit}` : w.source === 'borrowed' ? 'being read …' : '…');
   const cur = list.find((w) => w.chain === curChain) || list[0];
   const item = (w) => `<button type="button" role="option" class="csel-item${w.chain === cur.chain ? ' on' : ''}" aria-selected="${w.chain === cur.chain}" data-chain="${esc(w.chain)}"><span>${esc(w.name)}</span><span class="csel-bal">${esc(bal(w))}</span></button>`;
@@ -625,6 +635,7 @@ function drawRecv() {
 function firstSteps() {
   const el = $('#steps');
   if (!el) return;
+  if (!accOpen()) { el.innerHTML = ''; return; }   // ohne Unlock kein Guthaben, also auch keine Schritte dazu
   const bal = me.confirmed + me.unconfirmed;
   const opened = store.get('arcade-recent-apps', []).length > 0;
   const steps = [
@@ -688,7 +699,10 @@ async function loadWallets() {
   clearTimeout(walletsTimer);
   let addrs;
   try { addrs = await myAddrs(); wallets = await api('/api/wallets', { addrs }); } catch { return; }
+  if (me) head();
   if (area() !== 'wallet' || !$('#chainsel')) return;
+  // ARCADE gerade entsperrt (oder gesperrt): andere Ansicht (Konto <-> Muenzen), also neu aufbauen
+  if (accMode !== isAccount()) return walletArea();
   drawChainSelect();
   drawTypes();
   if (!isAccount()) {
