@@ -674,7 +674,12 @@ fn step() -> Result<bool, String> {
         let mut l = led().lock().unwrap();
         let Some(h) = l.height else { break };
         let mine = l.ids.get(&h).copied();
-        let now = if h <= tip { crate::arc::id_at(h as u64).map(|i| i.0) } else { None };
+        // der eigene Knoten ist noch nicht so weit (er synchronisiert, z.B. nach einem Neustart) oder antwortet nicht:
+        // warten, nichts zuruecknehmen (sonst liest der Ledger jedes Mal von vorn)
+        if h > tip {
+            return Ok(false);
+        }
+        let now = Some(crate::arc::id_at(h as u64).ok_or("ARCADE node: no block id")?.0);
         if mine.is_some() && mine == now {
             break;
         }

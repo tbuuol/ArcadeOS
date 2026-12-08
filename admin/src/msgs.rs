@@ -318,7 +318,8 @@ fn step_arc(app: &App, path: &PathBuf, marker: &[u8]) -> Result<bool, String> {
         let mut m = app.msgs.lock().unwrap();
         // der zuletzt gelesene Block ist nicht mehr der an seiner Hoehe (Reorg) oder die Koepfe stehen tiefer
         let moved = m.height >= start && m.hash != [0; 32] && arc_id(m.height).is_some_and(|id| id != m.hash);
-        if moved || tip < m.height {
+        // steht der eigene Knoten tiefer (er synchronisiert noch), wird gewartet, nicht neu gelesen
+        if moved {
             let back = tip.min(m.height).saturating_sub(20).max(start);
             let hash = if back > start { arc_id(back - 1).unwrap_or([0; 32]) } else { [0; 32] };
             log(&format!("Messenger (ARCADE): Kette hat sich geaendert, lese ab Block {back} neu"));

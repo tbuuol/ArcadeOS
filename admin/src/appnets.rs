@@ -228,6 +228,10 @@ fn step(n: &Net, o: &One, marker: &[u8]) -> Result<bool, String> {
         return Ok(false);
     }
     if tip < height {
+        // ARCADE vom eigenen Knoten: er synchronisiert noch (z.B. nach einem Neustart) -> warten, nicht zuruecknehmen
+        if n.src == Src::Arc {
+            return Ok(false);
+        }
         // die Quelle steht tiefer (Reorg oder anderer Teiler): ein Stueck zurueck und neu anschliessen
         let back = tip.saturating_sub(10).max(n.params.index_start.saturating_sub(1));
         let mut g = o.ix.lock().unwrap();
