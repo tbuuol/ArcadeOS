@@ -118,7 +118,31 @@ Bei Widerspruch gilt der Code von arcade-v1. „Martin“ in den Quellen ist der
 - Query-Werte kommen URL-kodiert (`%40owner%2Fname`).
 
 **Bewusst nicht (Entscheidungen des Users):**
-- Selbst hosten der ARCADE-Chain: nur Idee, wir **bleiben beim Leihen** (2026-12-07).
+- ~~Selbst hosten der ARCADE-Chain~~: seit 2026-12-08 läuft der eigene Knoten `arcnode` (RPC 127.0.0.1:47710).
 - Unsere Blobs an andere ausliefern (`bq` beantworten): noch nicht.
 - Schreiben (Push, Fork, Issues): Stufe 3, eigener Plan nötig.
-- Kotia als Hauptkette für eigene Inhalte, ARCADE für Nachrichten/Feed: Richtung des Users, noch nicht geplant.
+- ~~Kotia als Hauptkette~~: ersetzt, ARCADE ist seit 2026-12-08 die einzige Heimat (§8). Kotia bleibt Wallet-Kette und App-Quelle.
+
+## 8. ARCADE als Heimat (Plan `/state/log/arcade-heimat-plan-2026-12-08.md`, Stand 2026-12-08)
+
+ARCADE testnet ist die einzige Heimat des Admins. Pepecoin testnet und Kotia sind keine Heimat mehr.
+
+- **Heimat:** `admin/src/home.rs` nimmt Name, Einheit (tARC) und Versionsbytes aus `arc::params()`. Ein Schlüssel = eine
+  Person: Adressen werden über den hash160 verglichen, Konten werden in ARCADE-Form geführt. Signiert wird wie
+  arcade-v1 mit `V1_SIGN_MAGIC` = „Pepecoin Signed Message:\n“ (Besitz-Nachweis `arcade-owner\narctest\n…`).
+- **Lesen:** Guthaben, Verlauf, @names, Inschriften und Apps kommen aus dem eigenen Ledger (`arcgit.rs`) und `appnets.rs`
+  „arctest“. Bestätigungen kommen von arcnode `gettxheight`. Der tPEP-Indexer (chain.rs, utxo.rs, appindex.rs-Läufer)
+  und der Faucet sind weg. `txread.rs` und `insc.rs` behalten das neutrale Tx-Lesen und die Inschrift-Regeln.
+- **Schreiben** (`arcpay.rs`, alles wie arcade-v1.20261130): Die Box baut die unsignierte Transaktion, der Browser
+  signiert, die Box prüft das Angebot und reicht bei arcnode ein (`arcwrite::broadcast`).
+  - Gebühr: 2 × MIN_FEE_PER_KB = 0,002 tARC je kB, **anteilig** (`fee_for_size`).
+  - Größe: wie `estimate_size`, 10 + 148 je Eingabe + (9 + Skript) je Ausgabe, Wechselgeld mitgezählt.
+  - Mindestrest: DUST = 0,001.
+  - Daten: Class C bis 1028 Bytes (`ARCADE_CLASS_C_MAX`). Darüber nimmt v1 Class B, arcpay lehnt ab.
+  - Claim wie `build_claim`: höchstens 80 Bytes, Wechselgeld immer.
+  - Inschrift-Übertragung: Datenausgabe `INSC 01 02 txid`, dann DUST an den Empfänger, Wechselgeld zuletzt.
+  - Class-B-Ausgaben (Tausch-Bündel): je 0,01.
+- **Bleibt:** tPEP ist weiter eine leihbare Chain (Wallet, `borrow.rs`). Ein Kotia-Testnet gibt es nicht. Tausche sind
+  zu (`TRADES_OPEN = false`). Die Room-Network-Kennung bleibt „arcade-test“ wie in v1.
+- **Web:** `arcade/app.js` hat ARCADE als Konto-Eintrag „arctest“. `crypto.js` nutzt als Vorgabe ARCADE (0x53) mit
+  V1_SIGN_MAGIC. Die Bundles baut esbuild aus `web/src/crypto.js` in der chroot `/work/admin-js`.
