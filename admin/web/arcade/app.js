@@ -135,15 +135,7 @@ const area = () => { const a = location.hash.slice(1); return AREAS.some((x) => 
 
 // Modus-Reiter, leere Panels, Handy-Reiter. names: Titel fuer links/Mitte/rechts; first: welches Panel das Handy zeigt (G)
 function layout(active, names, first = 'M') {
-  const items = me ? AREAS : [['apps', 'Apps'], ['in', 'Sign in']];
-  $('#modes').innerHTML = items.map(([k, t]) => `<button type="button" data-a="${k}" class="${k === active ? 'on' : ''}">${esc(t)}${k === 'msgs' && unread ? ` <span class="badge">${unread}</span>` : ''}</button>`).join('');
-  $('#modes').querySelectorAll('button').forEach((b) => {
-    b.onclick = () => {
-      if (b.dataset.a === 'in') return start();
-      if (location.hash.slice(1) === b.dataset.a) return me ? home() : guest();
-      location.hash = b.dataset.a;   // hashchange zeichnet
-    };
-  });
+  navMenu(active);
   ['L', 'M', 'R'].forEach((k) => { P[k].innerHTML = ''; P[k].scrollTop = 0; });
   $('#MS').innerHTML = '';
   $('#MS').classList.add('hidden');
@@ -151,6 +143,44 @@ function layout(active, names, first = 'M') {
   $('#ptabs').querySelectorAll('button').forEach((b) => { b.onclick = () => showPanel(b.dataset.p); });
   showPanel(first);
   head();
+}
+// Bereiche als Dropdown im Kopf (User 2026-12-08: Platz): der Knopf zeigt den aktuellen Bereich (und neue Nachrichten),
+// das Menue haengt am body (der Kopf ist ein Glas-Panel mit clip-path, das schnitte es ab) und schliesst bei Klick
+// daneben, Escape oder Auswahl
+function navMenu(active) {
+  const items = me ? AREAS : [['apps', 'Apps'], ['in', 'Sign in']];
+  const cur = items.find(([k]) => k === active) || items[0];
+  const badge = (k) => (k === 'msgs' && unread ? ` <span class="badge">${unread}</span>` : '');
+  const anyNew = me && unread && active !== 'msgs';
+  $('#modes').innerHTML = `<button type="button" class="navbtn" id="navbtn" aria-haspopup="menu" aria-expanded="false">${esc(cur[1])}${anyNew ? ` <span class="badge">${unread}</span>` : ''}<span class="caret" aria-hidden="true">▾</span></button>`;
+  const btn = $('#navbtn');
+  const close = () => { document.querySelector('.navmenu')?.remove(); btn.setAttribute('aria-expanded', 'false'); document.removeEventListener('pointerdown', outside, true); document.removeEventListener('keydown', esc_); };
+  const outside = (e) => { if (!e.target.closest('.navmenu, #navbtn')) close(); };
+  const esc_ = (e) => { if (e.key === 'Escape') { close(); btn.focus(); } };
+  btn.onclick = () => {
+    if (document.querySelector('.navmenu')) return close();
+    const m = document.createElement('div');
+    m.className = 'navmenu';
+    m.setAttribute('role', 'menu');
+    m.innerHTML = items.map(([k, t]) => `<button type="button" role="menuitem" data-a="${k}" class="${k === active ? 'on' : ''}">${esc(t)}${badge(k)}</button>`).join('');
+    document.body.append(m);
+    const r = btn.getBoundingClientRect();
+    m.style.top = `${Math.round(r.bottom + 4)}px`;
+    m.style.minWidth = `${Math.round(r.width)}px`;
+    m.style.left = `${Math.round(Math.max(8, Math.min(r.left, innerWidth - m.offsetWidth - 8)))}px`;
+    btn.setAttribute('aria-expanded', 'true');
+    m.querySelectorAll('button').forEach((b) => {
+      b.onclick = () => {
+        close();
+        if (b.dataset.a === 'in') return start();
+        if (location.hash.slice(1) === b.dataset.a) return me ? home() : guest();
+        location.hash = b.dataset.a;   // hashchange zeichnet
+      };
+    });
+    m.querySelector('button.on, button')?.focus();
+    document.addEventListener('pointerdown', outside, true);
+    document.addEventListener('keydown', esc_);
+  };
 }
 function showPanel(k) {
   document.body.dataset.panel = k;
@@ -1449,8 +1479,7 @@ async function pollMsgs(m, draw = false) {
   if (fresh) {
     if (area() !== 'msgs') {
       unread += fresh;
-      const b = $('#modes button[data-a="msgs"]');
-      if (b) b.innerHTML = `Messages <span class="badge">${unread}</span>`;
+      navMenu(area());   // der Knopf zeigt die Zahl neuer Nachrichten
     }
     toast(fresh === 1 ? 'New message' : `${fresh} new messages`);
   }

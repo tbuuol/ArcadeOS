@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>LiteWorldsQuest ArcadeOS</title>
-<link rel="stylesheet" href="style.css?v=25">
+<link rel="stylesheet" href="style.css?v=26">
 <script src="theme.js?v=9"></script>
 </head>
 <body data-panel="M">
@@ -14,9 +14,8 @@
       <svg class="emblem" viewBox="-50 -50 100 100" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-linejoin="round"><circle r="46" stroke-width="1.5" stroke-dasharray="3 5" class="spin"/><path d="M0-38L33-19V19L0 38L-33 19V-19Z" stroke-width="3"/><circle r="9" stroke-width="3"/><path d="M0-9V-38M0 9V38M-7.8-4.5L-33-19M7.8 4.5L33 19M7.8-4.5L33-19M-7.8 4.5L-33 19" stroke-width="2"/></g></svg>
       <div class="title-wrap"><h1 class="glitch" id="title">LiteWorldsQuest · <em>Arcade</em></h1><div class="sub">ArcadeOS · Account in the Arcade network · ARCADE testnet</div></div>
     </div>
-    <nav class="modes" id="modes" aria-label="Sections"></nav>
+    <nav class="navsel" id="modes" aria-label="Sections"></nav>
     <div class="hdr-right">
-      <div class="lamp wait" id="lamp" role="status" aria-live="polite"><i aria-hidden="true"></i><span>checking …</span></div>
       <div class="who" id="who"></div>
       <div class="clock"><b id="clk">--:--:--</b><small id="date"></small></div>
       <div class="switch" role="group" aria-label="Theme"><button type="button" data-t="atlantis" aria-pressed="true">Atlantis</button><button type="button" data-t="oasis" aria-pressed="false">Oasis</button></div>
@@ -26,9 +25,9 @@
   <section class="panel core" id="pm"><div class="scroll" id="M"><div class="box"><p class="muted">Loading …</p></div></div><div class="stats hidden" id="MS"></div></section>
   <section class="panel side" id="pr"><div class="scroll" id="R"></div></section>
   <nav class="ptabs" id="ptabs" aria-label="Panels"></nav>
-  <footer class="foot panel"><span class="live">LIVE</span><div class="ticker"><div class="tk" id="tk"></div></div><span class="node">ArcadeOS · Keys stay in the browser</span></footer>
+  <footer class="foot panel"><span class="live">LIVE</span><div class="ticker"><div class="tk" id="tk"></div></div><div class="lamp wait" id="lamp" role="status" aria-live="polite"><i aria-hidden="true"></i><span>checking …</span></div><span class="node">ArcadeOS · Keys stay in the browser</span></footer>
 </div>
 <div class="toasts" id="toasts" aria-live="polite"></div>
-<script type="module" src="app.js?v=48"></script>
+<script type="module" src="app.js?v=49"></script>
 </body>
 </html>
