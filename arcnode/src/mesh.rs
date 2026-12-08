@@ -471,7 +471,7 @@ fn on_answer(peer: &str, f: &Value, blob: &[u8]) {
         }
         p.parts.take().expect("just used").1
     };
-    let (mut gained, mut reached) = (false, None);
+    let (mut gained, mut reached, mut refused) = (false, None, false);
     for raw in split_blocks(&data).unwrap_or_default() {
         let block = match Block::decode(&raw) {
             Ok(b) => b,
@@ -489,6 +489,7 @@ fn on_answer(peer: &str, f: &Value, blob: &[u8]) {
                 reached = Some(id);
             }
             Err(e) => {
+                refused = true;
                 let tip = node::st().chain.tip().height;
                 eprintln!("arcnode: a block from {} wasn't taken: {e} (its height {bh}, our tip {tip})", short(peer));
                 if node::broke_rules(&e) {
@@ -504,7 +505,10 @@ fn on_answer(peer: &str, f: &Value, blob: &[u8]) {
         let got_want = wants.is_some_and(|w| have(&w));
         let mut m = mesh();
         let p = m.peers.entry(peer.to_string()).or_default();
-        if got_want {
+        // den gewollten Block haben wir, oder sein Zweig wurde abgelehnt (z.B. eine Arcade auf alten Regeln):
+        // dann wartet dieser Knoten nicht mehr auf ihn (sonst hiesse er nie "synchron"); nennt sie einen neuen
+        // Kopf, wird wieder gefragt
+        if got_want || refused {
             p.wants = None;
         }
         let moved = reached.is_some_and(|r| p.reached != Some(r));
