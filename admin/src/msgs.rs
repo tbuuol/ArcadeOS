@@ -336,9 +336,22 @@ fn fake_pubkey(obf: &[u8]) -> Option<Vec<u8>> {
 pub fn class_b_outputs(from: &str, pubkey: &[u8], arcm: &[u8]) -> Result<Vec<(u64, String)>, String> {
     let mut payload = ANYDATA_HEAD.to_vec();
     payload.extend_from_slice(arcm);
+    if payload.len().div_ceil(30) > MAX_PACKETS {
+        return Err(format!("message too long ({} bytes, at most {})", arcm.len(), MAX_PACKETS * 30 - 4));
+    }
+    class_b_payload(from, pubkey, &payload)
+}
+
+/// Class-B-Ausgaben einer ganzen Nutzlast (AnyData-Kopf schon vorn), wie v1 tx.rs arcade_outputs im Class-B-Zweig:
+/// Marker, dann 1-aus-3-Multisig (`pubkey` zuerst, zwei verschleierte Datenschluessel), je 0.01; hoechstens
+/// 255 * 30 Bytes (v1 CLASS_B_MAX). `from` = Absender-Adresse auf der Chain (Schluessel der Verschleierung).
+pub fn class_b_payload(from: &str, pubkey: &[u8], payload: &[u8]) -> Result<Vec<(u64, String)>, String> {
     let n = payload.len().div_ceil(30);
     if n > MAX_PACKETS {
-        return Err(format!("message too long ({} bytes, at most {})", arcm.len(), MAX_PACKETS * 30 - 4));
+        return Err(format!("too long for one ARCADE transaction ({} bytes, at most {})", payload.len(), MAX_PACKETS * 30));
+    }
+    if pubkey.len() != 33 {
+        return Err("the account's public key is missing".into());
     }
     let hashes = obfuscation(from, n);
     let mut fakes = Vec::new();

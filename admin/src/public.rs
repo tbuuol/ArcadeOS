@@ -630,7 +630,7 @@ fn message(app: &App, p: &Pub, pk: &str, b: &Value) -> Out {
         p.accounts.lock().unwrap()[pk]["coinpub"] = json!(hex::encode(&cp));
         p.save(app);
     }
-    match crate::arcpay::fund(app, &addr, &msgs::anydata_bytes(&payload), "#Message") {
+    match crate::arcpay::fund_with(app, &addr, &msgs::anydata_bytes(&payload), Some(&cp), "#Message") {
         Ok(v) => ok(v),
         Err((c, e)) => bad(c, e),
     }

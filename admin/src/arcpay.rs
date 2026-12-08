@@ -8,7 +8,8 @@
 //! arcaded msgsvc.rs send_payloads_arc, walletsvc.rs, claims.rs fees_of): Gebuehr das Doppelte des Mindestsatzes je kB
 //! ANTEILIG (fee_for_size: ARCADE zaehlt nicht je angefangenem kB), Groesse geschaetzt wie estimate_size
 //! (10 + 148 je Eingabe + 9 + Skript je Ausgabe, Wechselgeld mit 25 Bytes mitgezaehlt), Mindestrest arcade_arc DUST.
-//! Eine Nutzlast = eine Class-C-Ausgabe ("arcd" + AnyData + Nutzlast, hoechstens ARCADE_CLASS_C_MAX = 1028 Bytes).
+//! Eine Nutzlast wie v1 arcade_outputs: Class C ("arcd" + AnyData + Nutzlast), wenn das hoechstens ARCADE_CLASS_C_MAX
+//! = 1028 Bytes sind, sonst Class B (Marker + 1-aus-3-Multisig mit dem Schluessel des Kontos, je 0.01, bis 255*30).
 //! Ein @name-Claim wie build_claim: hoechstens 80 Bytes, Wechselgeld immer (Eingaben - Gebuehr).
 //! Damit zwei Sendungen kurz nacheinander nicht dieselben Coins nehmen: was diese Box gerade eingereicht hat, gilt
 //! als verbraucht, und sein Wechselgeld als verfuegbar (unbestaetigt), bis der Ledger (arcgit.rs) den Block kennt.
@@ -74,7 +75,26 @@ pub fn account_coins(script_hex: &str) -> Vec<(String, u32, u64, bool)> {
 /// Unsignierte Transaktion von der ARCADE-Adresse des Kontos `account` (jede Form desselben Schluessels) mit einer
 /// Class-C-Ausgabe "arcd" + `data` (AnyData-Kopf schon vorn). Als Angebot gemerkt (wie fund(): send_offer sendet es).
 pub fn fund(app: &App, account: &str, data: &[u8], label: &str) -> Result<Value, (u16, String)> {
-    build(app, account, vec![(0, data_output(data, CLASS_C_MAX)?)], label, None)
+    fund_with(app, account, data, None, label)
+}
+
+/// Wie `fund`, aber wie v1 arcade_outputs: passt "arcd" + `data` nicht in ARCADE_CLASS_C_MAX, wird es Class B mit
+/// `pubkey` (komprimiert, der Schluessel der Konto-Adresse) als erstem Multisig-Schluessel.
+pub fn fund_with(app: &App, account: &str, data: &[u8], pubkey: Option<&[u8]>, label: &str) -> Result<Value, (u16, String)> {
+    build(app, account, payload_outputs(account, data, pubkey)?, label, None)
+}
+
+/// Die Ausgaben einer Nutzlast: Class C, wenn sie passt, sonst (mit Schluessel) Class B
+fn payload_outputs(account: &str, data: &[u8], pubkey: Option<&[u8]>) -> Result<Vec<(u64, String)>, (u16, String)> {
+    let Some(pk) = pubkey.filter(|_| crate::MARKER.len() + data.len() > CLASS_C_MAX) else {
+        return Ok(vec![(0, data_output(data, CLASS_C_MAX)?)]);
+    };
+    let h = crate::home::key_hash(account).ok_or((400, "P2PKH addresses only".to_string()))?;
+    if pk.len() != 33 || crate::hash160(pk) != h {
+        return Err((400, "the public key does not belong to this account".into()));
+    }
+    let from = crate::home::arc_address(account).ok_or((400, "no ARCADE address".to_string()))?;
+    crate::msgs::class_b_payload(&from, pk, data).map_err(|e| (400, e))
 }
 
 /// Unsignierte Transaktion von der ARCADE-Adresse des Kontos mit diesen Ausgaben (Wert, Skript hex): eine Zahlung, eine
@@ -190,6 +210,46 @@ pub fn tx_heights(txids: &[String]) -> std::collections::HashMap<String, Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// v1 arcade_outputs: bis 1028 Bytes Class C, darueber Class B - Marker und Datenschluessel genau wie v1
+    /// (arcl/extract.rs = v1 extract.rs class_b_marker/class_b_keys), je 0.01, eigener Schluessel zuerst
+    #[test]
+    fn class_b_like_v1_above_class_c_max() {
+        let sk = k256::SecretKey::from_slice(&[5u8; 32]).unwrap();
+        let pk = k256::elliptic_curve::sec1::ToEncodedPoint::to_encoded_point(&sk.public_key(), true).as_bytes().to_vec();
+        let account = crate::home::address(&crate::hash160(&pk));
+        let small = crate::msgs::anydata_bytes(&vec![1u8; 1024 - 4]);
+        let outs = payload_outputs(&account, &small, Some(&pk)).unwrap();
+        assert_eq!(outs.len(), 1);
+        assert!(outs[0].1.starts_with("6a"));
+        let big = crate::msgs::anydata_bytes(&(0..3000u32).map(|i| (i * 7) as u8).collect::<Vec<_>>());
+        assert!(payload_outputs(&account, &big, None).is_err(), "ohne Schluessel kein Class B");
+        assert!(payload_outputs(&account, &big, Some(&[2u8; 33])).is_err(), "fremder Schluessel");
+        let outs = payload_outputs(&account, &big, Some(&pk)).unwrap();
+        let keys = crate::arcl::extract::class_b_keys(&big, &account);
+        assert_eq!(outs.len(), 1 + keys.len().div_ceil(2));
+        assert!(outs.iter().all(|o| o.0 == 1_000_000));
+        let m = crate::home::decode(&crate::arcl::extract::class_b_marker(crate::arc::params())).unwrap().1;
+        assert_eq!(outs[0].1, format!("76a914{}88ac", hex::encode(m)));
+        let mut i = 0;
+        for o in &outs[1..] {
+            let s = hex::decode(&o.1).unwrap();
+            assert_eq!(&s[..2], &[0x51, 33]);
+            assert_eq!(&s[2..35], &pk[..]);
+            let n = (s.len() - 35 - 2) / 34;
+            assert_eq!(s[s.len() - 2], 0x51 + n as u8);
+            assert_eq!(*s.last().unwrap(), 0xae);
+            for j in 0..n {
+                let k = &s[35 + 34 * j + 1..35 + 34 * j + 34];
+                assert_eq!(&k[..32], &keys[i][..32], "Datenschluessel {i} wie v1");
+                assert!(k256::PublicKey::from_sec1_bytes(k).is_ok());
+                i += 1;
+            }
+        }
+        assert_eq!(i, keys.len());
+        let too_big = crate::msgs::anydata_bytes(&vec![0u8; 255 * 30]);
+        assert!(payload_outputs(&account, &too_big, Some(&pk)).is_err());
+    }
 
     #[test]
     fn fees_like_v1_on_arcade() {
