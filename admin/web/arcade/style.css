@@ -209,6 +209,10 @@ h1 em { font-style:normal; color:var(--pri); }
   font:var(--head-weight) .78rem var(--head); letter-spacing:.16em; text-transform:uppercase; }
 .navmenu button:hover, .navmenu button:focus-visible { background:rgba(var(--pri-rgb), .14); outline:none; }
 .navmenu button.on { color:var(--pri); background:rgba(var(--pri-rgb), .18); }
+.navmenu .navtheme { display:none; align-items:center; gap:4px; margin-top:4px; padding:8px 16px 6px; border-top:1px solid var(--edge-soft); }
+.navmenu .navtheme span { flex:1; font:.7rem var(--mono); color:var(--muted); letter-spacing:.12em; text-transform:uppercase; }
+.navmenu .navtheme button { width:auto; padding:.6em 1em; font-size:.72rem; letter-spacing:.14em; color:var(--muted); }
+.navmenu .navtheme button[aria-pressed="true"] { background:var(--acc); color:#0b0614; box-shadow:0 0 16px var(--acc); }
 .foot .lamp { padding-left:14px; border-left:1px solid var(--edge-soft); }
 /* Modus-Reiter (wie KONTROLLE · ENERGIE · …) */
 .modes { display:flex; gap:4px; margin-left:auto; }
@@ -386,6 +390,8 @@ button.card:hover { filter:none; }
   .sub, .clock, .who { display:none; }
   .navsel { order:3; width:100%; margin:0; }
   .navbtn { width:100%; }
+  .top .switch { display:none; }
+  .navmenu .navtheme { display:flex; }
   .modes { order:3; width:100%; margin:0; overflow-x:auto; scrollbar-width:none; }
   .modes::-webkit-scrollbar { display:none; }
   .modes button { flex:1 0 auto; padding:.55em .8em; font-size:.72rem; letter-spacing:.1em; }

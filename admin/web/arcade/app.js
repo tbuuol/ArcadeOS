@@ -162,14 +162,23 @@ function navMenu(active) {
     const m = document.createElement('div');
     m.className = 'navmenu';
     m.setAttribute('role', 'menu');
-    m.innerHTML = items.map(([k, t]) => `<button type="button" role="menuitem" data-a="${k}" class="${k === active ? 'on' : ''}">${esc(t)}${badge(k)}</button>`).join('');
+    m.innerHTML = items.map(([k, t]) => `<button type="button" role="menuitem" data-a="${k}" class="${k === active ? 'on' : ''}">${esc(t)}${badge(k)}</button>`).join('')
+      // am Handy steckt der Stil-Schalter im Menue (der im Kopf ist dort ausgeblendet); theme.js bleibt der Schalter
+      + `<div class="navtheme" role="group" aria-label="Theme"><span>Style</span>${[...document.querySelectorAll('.top .switch button')]
+        .map((b) => `<button type="button" data-t="${esc(b.dataset.t)}" aria-pressed="${b.getAttribute('aria-pressed')}">${esc(b.textContent)}</button>`).join('')}</div>`;
     document.body.append(m);
     const r = btn.getBoundingClientRect();
     m.style.top = `${Math.round(r.bottom + 4)}px`;
     m.style.minWidth = `${Math.round(r.width)}px`;
     m.style.left = `${Math.round(Math.max(8, Math.min(r.left, innerWidth - m.offsetWidth - 8)))}px`;
     btn.setAttribute('aria-expanded', 'true');
-    m.querySelectorAll('button').forEach((b) => {
+    m.querySelectorAll('.navtheme button').forEach((b) => {
+      b.onclick = () => {
+        document.querySelector(`.top .switch button[data-t="${b.dataset.t}"]`)?.click();
+        m.querySelectorAll('.navtheme button').forEach((o) => o.setAttribute('aria-pressed', String(o === b)));
+      };
+    });
+    m.querySelectorAll('button[data-a]').forEach((b) => {
       b.onclick = () => {
         close();
         if (b.dataset.a === 'in') return start();
@@ -177,7 +186,7 @@ function navMenu(active) {
         location.hash = b.dataset.a;   // hashchange zeichnet
       };
     });
-    m.querySelector('button.on, button')?.focus();
+    m.querySelector('button.on, button[data-a]')?.focus();
     document.addEventListener('pointerdown', outside, true);
     document.addEventListener('keydown', esc_);
   };
