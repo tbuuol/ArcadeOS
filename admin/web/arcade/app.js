@@ -670,11 +670,11 @@ async function copy(text, btn, sel = $('#myaddr')) {
 }
 
 // Alle Ketten (User 2026-12-01): die Adressen leitet DIESER Browser aus den 12 Woertern ab (wallet.js, wie die Standard-
-// Wallets), die Box bekommt nur die oeffentlichen Adressen. Gemerkt in diesem Browser (oeffentlich), damit die Anzeige
-// nach dem Neuladen ohne Passwort geht; beim Abmelden geloescht.
-// v2: Coin-Types nach SLIP-44 (2026-12-01); die frueher gemerkten Adressen (alle Mainnets mit 3) werden verworfen
-// v4: Kotia auf m/44'/10'/0'/0/0 (Electrum-Kotia, 2026-12-01)
-const addrsName = (a) => `arcade-addrs:v4:${a}`;
+// Wallets), die Box bekommt nur die oeffentlichen Adressen. Alles erst nach Unlock (User 2026-12-08): die Adressen
+// liegen nur im Speicher dieses Tabs, nach dem Neuladen ist das Wallet wieder gesperrt. Frueher im Browser gemerkte
+// Adressen (arcade-addrs:*) werden geloescht.
+try { Object.keys(localStorage).filter((k) => k.startsWith('arcade-addrs:')).forEach((k) => localStorage.removeItem(k)); } catch { /* egal */ }
+const memAddrs = new Map();
 async function loadParams() {
   if (!chainParams) chainParams = await api('/api/chainparams');
   return chainParams;
@@ -682,12 +682,11 @@ async function loadParams() {
 async function myAddrs() {
   if (!me) return {};
   await loadParams();
-  try { for (const v of ['', 'v2:', 'v3:']) localStorage.removeItem(`arcade-addrs:${v}${me.address}`); } catch { /* egal */ }
-  let have = store.get(addrsName(me.address), {});
+  let have = memAddrs.get(me.address) || {};
   const missing = (chainParams.chains || []).some((c) => !have[c.chain]);
   if (acct && missing) {
     have = W.allAddresses(acct.words, chainParams.chains || []);
-    store.set(addrsName(me.address), have);
+    memAddrs.set(me.address, have);
   }
   // nur die waehlbaren Typen gehen an die Box (Taproot bleibt im Browser, fuer spaeter)
   const send = {};
