@@ -994,6 +994,12 @@ pub fn height() -> Option<u32> {
     led().lock().unwrap().height
 }
 
+/// Steht der Ledger auf dem letzten bekannten ARCADE-Block? (fuer names.rs: @names leben bei Kotia nur hier)
+pub fn caught_up() -> bool {
+    let Some(tip) = crate::arc::status()["headers"].as_u64() else { return false };
+    height().is_some_and(|h| h as u64 >= tip)
+}
+
 /// Der @tag einer ARCADE-Adresse
 pub fn tag_of_address(a: &str) -> Option<String> {
     tag_of(&mut led().lock().unwrap(), a)

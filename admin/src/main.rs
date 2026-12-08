@@ -989,11 +989,9 @@ fn main() {
             let st = app.cfg.state.clone();
             std::thread::spawn(move || chain::run(st));
         }
-        let a = app.clone();
-        if home::is_kot() {
-            // @names der Heimat Kotia (names.rs); der Pepecoin-Testnet-Index laeuft nur als Heimat test
-            std::thread::spawn(move || names::run(a));
-        } else {
+        // @names: bei Kotia nur auf ARCADE (arcgit.rs, names.rs); der Pepecoin-Testnet-Index laeuft nur als Heimat test
+        if !home::is_kot() {
+            let a = app.clone();
             std::thread::spawn(move || indexer(a));
         }
         let a = app.clone();

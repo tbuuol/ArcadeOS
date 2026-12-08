@@ -30,8 +30,6 @@ pub struct Home {
     pub p2sh: u8,
     /// Praefix von Core "signmessage" auf dieser Chain
     pub sig_magic: &'static str,
-    /// erster Block, ab dem @names gelesen werden
-    pub tag_start: u64,
     pub params: Option<&'static ChainParams>,
     /// Lese-Port des eigenen Knotens (None: die bisherige Kettenquelle rpc()/chain.rs)
     pub port: Option<&'static str>,
@@ -49,7 +47,6 @@ pub static TEST: Home = Home {
     pkh: 113,
     p2sh: 196,
     sig_magic: "Pepecoin Signed Message:\n",
-    tag_start: 1_496_133,
     params: None,
     port: None,
     fee_per_kb: crate::COIN / 100,
@@ -67,7 +64,6 @@ pub static KOT: Home = Home {
     pkh: 46,
     p2sh: 45,
     sig_magic: "kotia Signed Message:\n",
-    tag_start: 1_530_000,
     params: Some(&arcade_chain::params::KOTIA_MAIN),
     port: Some("127.0.0.1:44884"),
     fee_per_kb: 10_000,
@@ -141,11 +137,6 @@ pub fn arc_address(addr: &str) -> Option<String> {
     Some(b58check(crate::arc::params().p2pkh_version, &key_hash(addr)?))
 }
 
-/// Ist das eine Adresse der Heimat (P2PKH oder P2SH)? Andere Netze (Mainnets anderer Chains, Testnetze) nicht.
-pub fn is_home_address(addr: &str) -> bool {
-    decode(addr).is_some_and(|(v, _)| v == home().pkh || v == home().p2sh)
-}
-
 /// Das Ausgabe-Skript (hex) einer Adresse der Heimat: P2PKH oder P2SH. Adressen anderer Netze: None (dorthin wird
 /// von hier nicht gezahlt).
 pub fn script_of(addr: &str) -> Option<String> {
@@ -184,7 +175,6 @@ mod tests {
         assert_eq!(norm(&kot), pep);
         assert_eq!(norm(&arc), pep);
         assert_eq!(arc_address(&kot).as_deref(), Some(arc.as_str()));
-        assert!(is_home_address(&pep) && !is_home_address(&kot));
         // Bitcoin-Mainnet-Adresse: keine bekannte Chain
         assert_eq!(key_hash(&b58check(0, &h)), None);
         assert_eq!(norm("kaputt"), "kaputt");
