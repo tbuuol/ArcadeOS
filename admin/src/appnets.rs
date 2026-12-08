@@ -464,6 +464,11 @@ mod tests {
     }
 }
 
+/// Das Zustands-Verzeichnis gleich beim Start setzen (swaps.rs liest es, bevor run() laeuft)
+pub(crate) fn set_state_dir(p: &std::path::Path) {
+    let _ = state_dir().set(p.to_path_buf());
+}
+
 /// Eine Datei im Zustands-Verzeichnis der Admin (arcgit.rs)
 pub(crate) fn state_path(name: &str) -> PathBuf {
     state_dir().get().cloned().unwrap_or_default().join(name)

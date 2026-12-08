@@ -21,14 +21,31 @@ pub struct BuiltIn {
     pub default_on: bool,
 }
 
-pub const BUILTIN: &[BuiltIn] = &[BuiltIn {
-    id: "lwq",
-    image: "/lwq-cover.svg",
-    name: "LiteWorldsQuest",
-    url: "/lwq-beta/client/",
-    about: "The role-playing game of this arcade (runs here on the box, not inscribed).",
-    default_on: true,
-}];
+pub const BUILTIN: &[BuiltIn] = &[
+    BuiltIn {
+        id: "lwq",
+        image: "/lwq-cover.svg",
+        name: "LiteWorldsQuest",
+        url: "/lwq-beta/client/",
+        about: "The role-playing game of this arcade (runs here on the box, not inscribed).",
+        default_on: true,
+    },
+    // nur ein Schalter, keine App-Karte (url leer): swaps.rs enabled()
+    BuiltIn {
+        id: "swaps",
+        image: "",
+        name: "Atomic Swaps (Testnet)",
+        url: "",
+        about: "HTLC swaps between tARC, tLTC and tBTC on this box's own nodes; the box never holds keys or coins.",
+        default_on: true,
+    },
+];
+
+/// Ist dieser eingebaute Schalter an? (ohne App, z. B. "swaps")
+pub fn builtin_on(id: &str) -> bool {
+    let v: Value = std::fs::read_to_string(crate::appnets::state_path("apps.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({}));
+    BUILTIN.iter().find(|b| b.id == id).is_some_and(|b| is_on(&v, id, b.default_on))
+}
 
 fn path(app: &App) -> std::path::PathBuf {
     app.cfg.state.join("apps.json")
@@ -117,7 +134,7 @@ fn card_images(txid: &str) -> (Option<String>, Option<String>) {
 /// Fuer die Nutzer-Seite und das App-Fenster: nur die eingeschalteten
 pub fn public_list(app: &App) -> Value {
     let v = settings(app);
-    let mut list: Vec<Value> = BUILTIN.iter().filter(|b| is_on(&v, b.id, b.default_on)).map(|b| json!({"id": b.id, "name": b.name, "url": b.url, "about": b.about, "cover": b.image, "icon": b.image})).collect();
+    let mut list: Vec<Value> = BUILTIN.iter().filter(|b| !b.url.is_empty() && is_on(&v, b.id, b.default_on)).map(|b| json!({"id": b.id, "name": b.name, "url": b.url, "about": b.about, "cover": b.image, "icon": b.image})).collect();
     // eingeschriebene, die der Betreiber eingeschaltet hat: Karte und die Seite, die Spielen oeffnet (play, sonst die Karte)
     let names = crate::names::all_by_addr(app);
     for (net, c, id) in inscribed() {

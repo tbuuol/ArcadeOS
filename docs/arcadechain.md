@@ -146,3 +146,26 @@ ARCADE testnet ist die einzige Heimat des Admins. Pepecoin testnet und Kotia sin
   zu (`TRADES_OPEN = false`). Die Room-Network-Kennung bleibt „arcade-test“ wie in v1.
 - **Web:** `arcade/app.js` hat ARCADE als Konto-Eintrag „arctest“. `crypto.js` nutzt als Vorgabe ARCADE (0x53) mit
   V1_SIGN_MAGIC. Die Bundles baut esbuild aus `web/src/crypto.js` in der chroot `/work/admin-js`.
+
+## 9. Atomic Swaps (Testnet) – Nutzlast "SWAP" (Plan `/state/log/swap-plan-2026-12-08.md`, Stand 2026-12-08)
+
+HTLC-Tausch zwischen tARC (arctest), tLTC (ltctest) und tBTC (btctest), nur auf den eigenen Knoten der Box, nur
+innerhalb einer Arcade. Die Box haelt keine Schluessel: Browser rechnet Skript/Adresse/Betraege/Zeitsperren selbst nach
+und signiert; die Box sendet nur, was signiert ist (vorab signierte Refunds und das Abholen des Makers).
+
+AnyData-Nutzlast (wie `A://`, `INSC`), alle Zahlen big-endian; Chain-Kennung 1 = arctest, 2 = ltctest, 3 = btctest:
+
+| op | Name | Inhalt nach `"SWAP" 01 op` | Regeln im Ledger (admin/src/arcgit.rs `swap`) |
+|---|---|---|---|
+| 01 | Angebot | x u8, n u64, y u8, m u64, dmin u16 (Stunden), pubA 33 B, exp u32 (ARCADE-Hoehe) | Absender hat @name; x ≠ y; dmin 2–48; h < exp ≤ h + 7 Tage; je Maker hoechstens EIN offenes, nicht abgelaufenes Angebot |
+| 02 | Annahme | offer txid 32 B, H 32 B, d u16, pubB 33 B, lock txid 32 B, vout u32, T_B u32 | Angebot offen und h ≤ exp; Annehmer hat @name und ist nicht der Maker; dmin ≤ d ≤ 48 |
+| 03 | Rueckzug | offer txid 32 B | nur der Maker, nur offen |
+
+txids stehen in Anzeige-Reihenfolge (wie im Explorer). Tabellen: `swap` (txid -> Zeile), `swap_by` (Adresse|00|txid).
+
+HTLC (P2SH auf ARCADE, P2WSH auf tLTC/tBTC):
+`OP_IF OP_SIZE 32 OP_EQUALVERIFY OP_SHA256 <H> OP_EQUALVERIFY <Empfaenger> OP_ELSE <T> OP_CLTV OP_DROP <Refund> OP_ENDIF OP_CHECKSIG`.
+Ablauf: B (Taker) sperrt m von y fuer A mit T_B ≈ 2d+2 h und schreibt die Annahme; A sperrt n von x fuer B mit
+T_A ≈ d h (binnen 2 h, nur wenn bis T_B noch T_A + max(4 h, d/2) bleibt); B holt mit S ab; die Box setzt S in A's
+vorab signiertes Abholen ein. Zeitsperren in Bloecken mit 25 % Aufschlag. Schluessel je Swap: m/24946'/1'/idx'
+(idx = 31 Bit aus sha256(label)); S = HMAC-SHA256(Taker-Schluessel, offer txid). Code: admin/src/swaps.rs, web/arcade/swap.js.

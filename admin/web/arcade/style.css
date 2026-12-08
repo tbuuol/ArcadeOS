@@ -590,3 +590,28 @@ h4.oh { font-size:.85rem; margin-top:14px; color:var(--muted); text-transform:up
 .onlymob { display:none; }
 @media (max-width:700px) { .onlymob { display:inline-block; } }
 .ohelp { margin:.4em 0 .8em; padding:8px 10px; background:rgba(var(--acc-rgb), .06); border-left:2px solid var(--acc); line-height:1.45; }
+
+/* Atomic Swaps (swap.js): Knopf + laufende Swaps in der Account-Box, Maske ueber der ganzen Seite */
+.swapsec { margin-top:14px; padding-top:10px; border-top:1px solid var(--edge-soft); }
+.swapsec > button { width:100%; }
+.swapcard { margin-top:12px; padding:10px 12px; border:1px solid var(--edge-soft); border-left:3px solid var(--acc); background:var(--panel2); }
+.swapcard .kv { margin:8px 0 0; }
+.swapcard .kv span { overflow-wrap:anywhere; }
+#swapmask { position:fixed; inset:0; z-index:55; display:flex; justify-content:center; align-items:flex-start; overflow-y:auto; overflow-x:hidden;
+  padding:max(16px, env(safe-area-inset-top)) 16px 16px; background:rgba(0,0,0,.72); backdrop-filter:blur(3px); }
+.swapwin { width:min(760px, 100%); min-width:0; background:var(--bg1); border:1px solid var(--edge); box-shadow:0 12px 40px rgba(0,0,0,.6); padding:14px 16px 18px; }
+.swaphead { display:flex; align-items:center; justify-content:space-between; gap:10px; }
+.swaphead h2 { margin:0; font:var(--head-weight) 1.2rem var(--head); letter-spacing:var(--head-track); text-transform:uppercase; color:var(--pri); }
+.swaphead .x { padding:.2em .5em; background:none; color:var(--muted); box-shadow:none; clip-path:none; font:700 1.4rem/1 var(--body); }
+.swapbody { min-width:0; overflow-wrap:anywhere; }
+.swapbody h3 { margin:16px 0 6px; font:var(--head-weight) .95rem var(--head); letter-spacing:.1em; text-transform:uppercase; color:var(--acc); }
+.swapbody p, .swapbody li { line-height:1.5; }
+.swapbody ul, .swapbody ol { padding-left:1.3em; margin:6px 0; }
+.timeline li { margin:0 0 8px; padding-left:4px; }
+.timeline li::marker { color:var(--acc); font-weight:700; }
+.swapoffer { padding:10px 0; border-bottom:1px solid var(--edge-soft); }
+.swapoffer p { margin:0; }
+.swapoffer .row { margin-top:8px; }
+.takecard:not(:empty) { margin-top:10px; padding:10px 12px; border-left:2px solid var(--pri); background:rgba(var(--pri-rgb), .05); }
+.swapform .row2 { display:grid; grid-template-columns:minmax(0, 1fr) minmax(0, 1fr); gap:8px; }
+@media (max-width:520px) { .swapform .row2 { grid-template-columns:1fr; } .swapwin { padding:12px; } }

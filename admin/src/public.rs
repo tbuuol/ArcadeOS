@@ -719,12 +719,38 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
         ("POST", "/api/signup") => signup(app, p, r),
         ("POST", "/api/login") => login(app, p, r),
         ("POST", "/api/recover") => recover(app, p, r),
+        // Web Push (swaps.rs): der Service Worker quittiert eine Zustellung (ohne Anmeldung; nur die zufaellige id zaehlt)
+        ("POST", "/api/push/ack") => {
+            if !p.limit(&format!("pushack:{}", r.ip), 600, 3600) {
+                return bad(429, "too many requests");
+            }
+            ok(crate::swaps::ack(r.body))
+        }
         ("POST", "/api/logout") => {
             p.end_session(&r.cookie);
             (200, json!({"ok": true}), Some(String::new()))
         }
         (_, path) if path.starts_with("/api/") => {
             let Some(pk) = me_pk else { return bad(401, "please sign in") };
+            // Lebenszeichen fuer die Erreichbarkeit im Swap-Markt (swaps.rs, 3 h)
+            if let Some(a) = p.accounts.lock().unwrap()[pk.as_str()]["address"].as_str() {
+                crate::swaps::seen(a);
+            }
+            // Atomic Swaps (Testnet, swaps.rs): Markt, Angebot, Annehmen, Sperren, vorsignierte Ausgaben, Push-Abo
+            if path == "/api/swaps" || path.starts_with("/api/swaps/") {
+                if !p.limit(&format!("swaps:{pk}"), 1200, 3600) {
+                    return bad(429, "too many requests");
+                }
+                let addr = p.accounts.lock().unwrap()[pk.as_str()]["address"].as_str().unwrap_or("").to_string();
+                if addr.is_empty() {
+                    return bad(409, "this account has no address");
+                }
+                let op = path.strip_prefix("/api/swaps").unwrap_or("").trim_start_matches('/');
+                return match crate::swaps::api(app, &addr, r.method, op, r.query, r.body) {
+                    Ok(v) => ok(v),
+                    Err((c, e)) => bad(c, e),
+                };
+            }
             // Speicher eingeschriebener Seiten (pagestore.rs), vom App-Fenster fuer die Seite gefragt
             if let Some(t) = path.strip_prefix("/api/storage/") {
                 let t = t.to_ascii_lowercase();

@@ -9,6 +9,7 @@
 import * as C from './crypto.js?v=15';
 import * as W from './wallet.js?v=11';
 import * as O from './omni.js?v=6';
+import * as S from './swap.js?v=1';
 import { qrSvg } from './qr.js?v=1';
 // Die Heimat ist ARCADE (Plan arcade-heimat): Konto-Adressen in ARCADE-Form, Signaturen mit dem v1-Praefix (/api/home)
 const HOME = await fetch('/api/home', { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
@@ -504,6 +505,18 @@ function coinTabs() {
   show();
 }
 
+
+// Atomic Swaps (Testnet, swap.js): in der Account-Box nur der Knopf "Atomic swap" und – solange Muenzen gesperrt
+// sind – die Swap-Adressen mit Stand und naechstem Schritt; die Maske (Erklaerung, Angebote, neues Angebot) liegt darueber.
+let swapReady = false;
+function swapSection() {
+  if (!swapReady) {
+    swapReady = true;
+    S.setup({ api, esc, msg, toast, confirmCard, unlock, acct: () => acct, wallets: () => wallets, chainParams: () => chainParams,
+      setBusy: (on) => { busyNow = on; }, busy: () => busyNow });
+  }
+  if (!busyNow && !document.getElementById('swapmask')) S.accountSection($('#swapsec'));
+}
 // Ist das Konto (ARCADE) entsperrt: der Browser hat seine Adresse aus den Woertern abgeleitet und sie passt zum Konto?
 function accOpen() {
   const w = (wallets?.wallets || []).find((x) => x.chain === ACC);
@@ -518,7 +531,7 @@ function walletArea() {
   P.L.innerHTML = `<div class="box" id="acctbox"><h2>Account</h2>
       <label id="chainlbl">Chain</label><div id="chainsel" class="csel"></div>
       <div class="chips" id="types"></div>
-      <div id="kbody"></div><p class="muted small" id="offered"></p></div>
+      <div id="kbody"></div><p class="muted small" id="offered"></p><div id="swapsec"></div></div>
     <div id="steps"></div>`;
   P.M.innerHTML = acc
     ? `<div class="box"><div class="tabs" id="wt"><button type="button" data-t="hist">History</button><button type="button" data-t="coll">Collection</button></div>
@@ -555,6 +568,7 @@ function walletArea() {
     if (hasTokens()) coinTabs();
   }
   firstSteps();
+  swapSection();
   loadWallets();
   if (focusAmount && $('#sendform') && ($('#pam') || $('#cam'))) {
     focusAmount = false;
@@ -574,6 +588,7 @@ function walletRefresh() {
   }
   if ($('#coins')) loadCoins();
   firstSteps();
+  swapSection();
   loadWallets();
   if (hasTokens() && coinTab === 'tokens' && $('#tokens')) O.tokensRefresh($('#tokens'));
 }

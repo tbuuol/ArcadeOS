@@ -48,6 +48,8 @@ mod arcl;
 mod arcwrite;
 mod home;
 mod names;
+mod swaps;
+mod webpush;
 use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
 use ripemd::Ripemd160;
 use serde_json::{json, Value};
@@ -649,6 +651,7 @@ fn main() {
         .unwrap_or_else(|| json!({"operator": null, "name": "", "pending": null, "owner": null}));
     let app = Arc::new(App { cfg, admin: Mutex::new(admin), nonces: Default::default(), offers: Default::default(), msgs: Default::default() });
     // ADMIN_ONLY=share: nur das Teilen (Tests mit eigener meshd-Instanz; keine Indizes)
+    appnets::set_state_dir(&app.cfg.state);
     if env("ADMIN_ONLY", "") != "share" {
         app.write_about();
         let a = app.clone();
@@ -668,6 +671,8 @@ fn main() {
     std::thread::spawn(move || share::run(a));
     // ARCADE: den eigenen Knoten (arcnode) beobachten, ob er erreichbar ist und was er warnt (arc.rs)
     std::thread::spawn(arc::run);
+    // Atomic Swaps (Testnet): Wachposten fuer Sperren, Secret, Abholen und Refunds (swaps.rs)
+    std::thread::spawn(swaps::run);
     // Raeume fuer App-Fenster (rt.rs; Caddy: /rt/* der Arcade-Seite)
     let a = app.clone();
     let rl = env("ADMIN_RT_LISTEN", "127.0.0.1:8099");

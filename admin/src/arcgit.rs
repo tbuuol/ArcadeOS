@@ -49,6 +49,9 @@ const REPO_EVENT: &str = "repo_event";
 const A_WALLET: &str = "a_wallet";
 /// unverbrauchte Ausgaben: txid(32)|vout u32 -> Wert u64 | Skript
 const UTXO: &str = "utxo";
+/// Atomic Swaps: txid des Angebots -> Zeile (swap()); Adresse|00|txid -> leer (Maker und Annehmer)
+const SWAP: &str = "swap";
+const SWAP_BY: &str = "swap_by";
 
 type Changes = Vec<(Vec<u8>, Option<Vec<u8>>)>;
 
@@ -487,6 +490,9 @@ fn any_data(l: &mut Led, c: &Ctx, r: &Rtx, data: &[u8]) -> Result<(), String> {
     if data.len() >= 5 && &data[..4] == b"A://" {
         return wallets(l, c, r, data);
     }
+    if data.len() >= 6 && &data[..4] == crate::swaps::MAGIC {
+        return swap(l, c, r, data);
+    }
     if data.len() >= 6 && &data[..4] == repos::MARKER {
         return repo(l, c, r);
     }
@@ -531,6 +537,81 @@ fn wallets(l: &mut Led, c: &Ctx, r: &Rtx, data: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+
+/// Atomic Swaps (Testnet, swaps.rs): "SWAP" 01 01 Angebot / 02 Annahme / 03 Rueckzug.
+/// Ein Angebot braucht einen @tag; je Maker hoechstens EIN offenes, nicht abgelaufenes Angebot (Phase 1).
+/// Annehmen: offen, nicht abgelaufen, nicht der Maker selbst, Annehmer mit @tag, Frist d >= dmin.
+fn swap(l: &mut Led, c: &Ctx, r: &Rtx, data: &[u8]) -> Result<(), String> {
+    use crate::swaps::{offer_ok, parse, take_ok, Rec};
+    let Some(rec) = parse(data) else { return Ok(()) };
+    let me = r.atx.sender.clone();
+    if tag_of(l, &me).is_none() {
+        return Err("a swap needs an @name".into());
+    }
+    match rec {
+        Rec::Offer { x, n, y, m, dmin, pubk, exp } => {
+            if !offer_ok(x, n, y, m, dmin, &pubk, exp, c.h) {
+                return Err("swap offer out of bounds".into());
+            }
+            let by = [k(), me.as_bytes().to_vec(), vec![0]].concat();
+            for (key, _) in l.scan(SWAP_BY, &by) {
+                let id = &key[by.len()..];
+                if let Some(o) = l.jget(SWAP, &[k(), id.to_vec()].concat()) {
+                    if o["state"] == "open" && o["exp"].as_u64().unwrap_or(0) > c.h as u64 {
+                        return Err("one open swap offer per maker".into());
+                    }
+                }
+            }
+            let id = r.txid.clone();
+            l.jput(SWAP, &[k(), id.as_bytes().to_vec()].concat(), &json!({
+                "id": id, "maker": me, "x": x, "n": n, "y": y, "m": m, "dmin": dmin, "pub": hex::encode(pubk),
+                "exp": exp, "state": "open", "h": c.h, "time": c.time}));
+            l.put(SWAP_BY, &[by, id.as_bytes().to_vec()].concat(), &[]);
+        }
+        Rec::Take { offer, h, d, pubk, lock, vout, t } => {
+            let id = hex::encode(offer);
+            let key = [k(), id.as_bytes().to_vec()].concat();
+            let Some(mut o) = l.jget(SWAP, &key) else { return Err("no such swap offer".into()) };
+            if o["state"] != "open" || o["exp"].as_u64().unwrap_or(0) < c.h as u64 {
+                return Err("swap offer not open".into());
+            }
+            if o["maker"] == me.as_str() {
+                return Err("the maker cannot take their own offer".into());
+            }
+            if !take_ok(d, o["dmin"].as_u64().unwrap_or(u64::MAX) as u16, &pubk) {
+                return Err("swap take out of bounds".into());
+            }
+            o["state"] = json!("taken");
+            o["take"] = json!({"taker": me, "H": hex::encode(h), "d": d, "pub": hex::encode(pubk),
+                "lock": hex::encode(lock), "vout": vout, "T": t, "t": c.time, "h": c.h, "txid": r.txid});
+            l.jput(SWAP, &key, &o);
+            l.put(SWAP_BY, &[k(), me.as_bytes().to_vec(), vec![0], id.as_bytes().to_vec()].concat(), &[]);
+        }
+        Rec::Cancel { offer } => {
+            let id = hex::encode(offer);
+            let key = [k(), id.as_bytes().to_vec()].concat();
+            let Some(mut o) = l.jget(SWAP, &key) else { return Err("no such swap offer".into()) };
+            if o["maker"] != me.as_str() || o["state"] != "open" {
+                return Err("only the maker can withdraw an open offer".into());
+            }
+            o["state"] = json!("cancelled");
+            o["cancel"] = json!({"h": c.h, "txid": r.txid});
+            l.jput(SWAP, &key, &o);
+        }
+    }
+    Ok(())
+}
+
+/// Alle SWAP-Angebote des Ledgers (Zeilen wie swap() sie schreibt; "id" = txid des Angebots)
+pub fn swap_rows() -> Vec<Value> {
+    let l = led().lock().unwrap();
+    l.scan(SWAP, &k()).into_iter().filter_map(|(_, v)| serde_json::from_slice(&v).ok()).collect()
+}
+
+/// Ein SWAP-Angebot nach txid
+pub fn swap_row(id: &str) -> Option<Value> {
+    led().lock().unwrap().jget(SWAP, &[k(), id.to_ascii_lowercase().as_bytes().to_vec()].concat())
+}
 fn utxo_key(txid: &[u8; 32], vout: u32) -> Vec<u8> {
     [txid.to_vec(), vout.to_be_bytes().to_vec()].concat()
 }
@@ -1197,6 +1278,68 @@ mod tests {
         assert!(l.get(UTXO, &utxo_key(&cb.txid.0, 0)).is_some());
     }
 
+
+    #[test]
+    fn swap_offers_one_per_maker_take_and_reorg() {
+        use crate::swaps::{encode, Rec};
+        let p = crate::arc::params();
+        tags::set_expiry(C, Some(expiry()));
+        let x = expiry();
+        let mut l = Led::default();
+        let pk = |n: u8| -> [u8; 33] {
+            let sk = k256::ecdsa::SigningKey::from_slice(&[n; 32]).unwrap();
+            sk.verifying_key().to_encoded_point(true).as_bytes().try_into().unwrap()
+        };
+        let any = |r: &Rec| crate::msgs::anydata_bytes(&encode(r));
+        let cb = tx_c(vec![], vec![(10 * 100_000_000, p2pkh(1)), (10 * 100_000_000, p2pkh(2)), (10 * 100_000_000, p2pkh(3))]);
+        let mut b = Block { id: arcade_chain::Hash256([1; 32]), header: arcade_chain::Header { version: 1, prev: arcade_chain::Hash256([0; 32]), merkle_root: arcade_chain::Hash256([0; 32]), time: 1_794_800_000, bits: 0, nonce: 0 }, auxpow: None, txs: vec![cb.clone()], sig: None, extra: vec![] };
+        connect(&mut l, p, x, 0, &b);
+        let mut next = |l: &mut Led, b: &mut Block, h: u32, txs: Vec<arcade_chain::Tx>| {
+            b.header.prev = b.id;
+            b.id = arcade_chain::Hash256([h as u8 + 1; 32]);
+            b.header.time += 150;
+            b.txs = txs;
+            connect(l, p, x, h, b);
+        };
+        // Block 1: @alice (1) und @bob (2); 3 bleibt ohne Namen
+        let ca = tx_c(vec![(cb.txid.0, 0)], vec![(0, opret(&tags::claim_payload("alice"))), (9 * 100_000_000, p2pkh(1))]);
+        let cbob = tx_c(vec![(cb.txid.0, 1)], vec![(0, opret(&tags::claim_payload("bobby"))), (9 * 100_000_000, p2pkh(2))]);
+        next(&mut l, &mut b, 1, vec![ca.clone(), cbob.clone()]);
+        // Block 2: Angebot von alice, ein zweites von alice (abgelehnt), eins von 3 ohne Namen (abgelehnt)
+        let offer = Rec::Offer { x: 1, n: 5_000_000, y: 2, m: 100_000, dmin: 6, pubk: pk(1), exp: 500 };
+        let o1 = tx_c(vec![(ca.txid.0, 1)], vec![(0, opret(&any(&offer))), (8 * 100_000_000, p2pkh(1))]);
+        let o2 = tx_c(vec![(o1.txid.0, 1)], vec![(0, opret(&any(&offer))), (7 * 100_000_000, p2pkh(1))]);
+        let o3 = tx_c(vec![(cb.txid.0, 2)], vec![(0, opret(&any(&offer))), (9 * 100_000_000, p2pkh(3))]);
+        next(&mut l, &mut b, 2, vec![o1.clone(), o2.clone(), o3.clone()]);
+        let id = o1.txid.to_hex();
+        assert_eq!(swap_rows_of(&l).len(), 1);
+        assert_eq!(l.jget(SWAP, &[k(), id.as_bytes().to_vec()].concat()).unwrap()["state"], "open");
+        // Block 3: bob nimmt an (d 4 < dmin 6: abgelehnt, dann d 8), alice selbst darf nicht
+        let raw_id = hex::decode(&id).unwrap();
+        let offer_b: [u8; 32] = raw_id.try_into().unwrap();
+        let take = |d: u16| Rec::Take { offer: offer_b, h: [9; 32], d, pubk: pk(2), lock: [4; 32], vout: 0, t: 2_900_000 };
+        let t_low = tx_c(vec![(cbob.txid.0, 1)], vec![(0, opret(&any(&take(4)))), (8 * 100_000_000, p2pkh(2))]);
+        let t_self = tx_c(vec![(o2.txid.0, 1)], vec![(0, opret(&any(&take(8)))), (6 * 100_000_000, p2pkh(1))]);
+        let t_ok = tx_c(vec![(t_low.txid.0, 1)], vec![(0, opret(&any(&take(8)))), (7 * 100_000_000, p2pkh(2))]);
+        next(&mut l, &mut b, 3, vec![t_low, t_self, t_ok.clone()]);
+        let row = l.jget(SWAP, &[k(), id.as_bytes().to_vec()].concat()).unwrap();
+        assert_eq!(row["state"], "taken");
+        assert_eq!(row["take"]["d"], 8);
+        assert_eq!(row["take"]["txid"], t_ok.txid.to_hex());
+        assert_eq!(row["take"]["H"], hex::encode([9u8; 32]));
+        // Block 4: Rueckzug nach der Annahme aendert nichts
+        let cancel = tx_c(vec![(o1.txid.0, 1)], vec![(0, opret(&any(&Rec::Cancel { offer: offer_b }))), (7 * 100_000_000, p2pkh(1))]);
+        next(&mut l, &mut b, 4, vec![cancel]);
+        assert_eq!(l.jget(SWAP, &[k(), id.as_bytes().to_vec()].concat()).unwrap()["state"], "taken");
+        // Reorg: Block 4 und 3 zurueck -> wieder offen
+        assert!(l.undo_top());
+        assert!(l.undo_top());
+        assert_eq!(l.jget(SWAP, &[k(), id.as_bytes().to_vec()].concat()).unwrap()["state"], "open");
+    }
+
+    fn swap_rows_of(l: &Led) -> Vec<Value> {
+        l.scan(SWAP, &k()).into_iter().filter_map(|(_, v)| serde_json::from_slice(&v).ok()).collect()
+    }
     #[test]
     fn query_values_are_decoded() {
         assert_eq!(decode("%40strawberry%2Farcade-v1"), "@strawberry/arcade-v1");

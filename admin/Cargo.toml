@@ -21,6 +21,14 @@ ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 arcade-chain = { path = "../chaind/vendor/arcade-chain" }
 # ARCADE Testnet (arctest) geliehen: die Regeln der Kette aus arcade-v1 (crates/arcade-arc), mit Chias echtem Zeitbeweis
 arcade-arc = { path = "../chaind/vendor/arcade-arc", features = ["vdf"] }
+# Web Push (RFC 8291/8292): VAPID-Schluessel, ECDH, aes128gcm
+p256 = { version = "0.13", default-features = false, features = ["ecdh", "ecdsa", "std"] }
+hkdf = "0.12"
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
+
+[dev-dependencies]
+# Test: HTLC-Ausgaben auf tLTC/tBTC durch Bitcoin Cores Skript-Pruefung
+bitcoinconsensus = { path = "../chaind/vendor/bitcoinconsensus" }
 
 [profile.release]
 opt-level = "s"

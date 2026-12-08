@@ -574,7 +574,7 @@ pub fn list(app: &App, _account: &str, addrs: &Value) -> Value {
 /// (Mindestgebuehr je 1000 vByte, Staub) je Kette. Standard beim Senden ist die MINDESTgebuehr (User 2026-12-01: "standard
 /// 1 sat/vByte und ein Feld zum Einstellen"); die Seite kann sie anheben. Mindest-Relay der Knoten: Litecoin/Bells 1 sat/vByte,
 /// DigiByte 100 (0.001 DGB/kB, v1 floor), Dogecoin-Familie 100 (Dogecoin Core 1.14.6: 0.001 DOGE/kB).
-fn fee_policy(net: &str) -> (u64, u64) {
+pub(crate) fn fee_policy(net: &str) -> (u64, u64) {
     match net {
         "ltc" | "ltctest" | "bel" | "btctest" => (1_000, 1_000),
         "dgb" | "dgbtest" => (100_000, 5_460),
