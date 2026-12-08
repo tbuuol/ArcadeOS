@@ -159,7 +159,7 @@ function showPanel(k) {
 // Kopfleiste rechts: wer, Guthaben, Abmelden klein daneben (E)
 function head() {
   $('#who').innerHTML = me
-    ? `<b>@${esc(me.held || (me.pending && me.pending.tag) || me.tag)}</b><small>${accOpen() ? `${pep(me.confirmed)} ${HU}${me.unconfirmed ? ` · +${pep(me.unconfirmed)}` : ''}` : 'wallet locked'}</small><button type="button" class="link out" id="hdrout">Sign out</button>`
+    ? `<b>@${esc(me.held || (me.pending && me.pending.tag) || me.tag)}</b>${accOpen() ? '' : '<small>wallet locked</small>'}<button type="button" class="link out" id="hdrout">Sign out</button>`
     : '<b>Guest</b><small>not signed in</small>';
   if ($('#hdrout')) $('#hdrout').onclick = logout;
   ticker();
@@ -533,6 +533,7 @@ function walletRefresh() {
     if ($('#hist')) loadHistory();
     if ($('#insc')) inscriptions();
   }
+  if ($('#coins')) loadCoins();
   firstSteps();
   loadWallets();
   if (hasTokens() && coinTab === 'tokens' && $('#tokens')) O.tokensRefresh($('#tokens'));
@@ -731,9 +732,14 @@ async function loadWallets() {
 }
 
 // Mitte: die unverbrauchten Muenzen der gewaehlten Adresse
+// Muenzen der gewaehlten Adresse, live (User 2026-12-08): mit dem Mempool (unbestaetigt), alle 15 s neu, solange die
+// Liste zu sehen ist und nichts gerade gesendet wird
+let coinsTimer = null;
 async function loadCoins() {
+  clearTimeout(coinsTimer);
   const el = $('#coins');
   if (!el) return;
+  coinsTimer = setTimeout(() => { if ($('#coins') && area() === 'wallet' && !busyNow && !document.hidden && !document.querySelector('.ask')) loadCoins(); }, 15000);
   const w = cw(), a = curAddr();
   if (!a) { el.innerHTML = `<p class="muted">${w?.needs_unlock ? 'Unlock first (in the account on the left).' : 'Loading …'}</p>`; return; }
   if (!a.ready && !a.sendable) { el.innerHTML = `<p class="muted">${esc(a.status || a.error || 'Loading …')}</p>`; return; }

@@ -209,7 +209,8 @@ h1 em { font-style:normal; color:var(--pri); }
 .who b { color:var(--ok); text-shadow:0 0 10px var(--ok); font-size:1.02rem; }
 .clock b { font-size:clamp(1rem, 1vw + .3rem, 1.55rem); }
 .who small, .clock small { font:.7rem var(--mono); color:var(--muted); letter-spacing:.12em; }
-.switch { display:flex; padding:3px; gap:3px; border:1px solid var(--edge-soft); background:rgba(0,0,0,.25);
+/* etwas Luft zwischen Uhr und Stil-Schalter (2026-12-08) */
+.switch { margin-left:clamp(8px, 1vw, 18px); display:flex; padding:3px; gap:3px; border:1px solid var(--edge-soft); background:rgba(0,0,0,.25);
   clip-path:polygon(10px 0, 100% 0, 100% calc(100% - 10px), calc(100% - 10px) 100%, 0 100%, 0 10px); }
 .switch button { border:0; border-radius:0; cursor:pointer; background:transparent; color:var(--muted); box-shadow:none; clip-path:none;
   font:var(--head-weight) .72rem var(--head); text-transform:uppercase; letter-spacing:.14em; padding:.6em 1em; }

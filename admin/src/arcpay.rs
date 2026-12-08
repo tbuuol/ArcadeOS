@@ -45,14 +45,49 @@ fn sent() -> &'static Mutex<Vec<Sent>> {
     S.get_or_init(Default::default)
 }
 
-/// Die verfuegbaren Coins eines Skripts auf ARCADE: (txid, vout, Wert)
+/// Die verfuegbaren Coins eines Skripts auf ARCADE zum Ausgeben: (txid, vout, Wert) - wie v1 plan_spend nur bestaetigte
+/// Coins und das eigene Wechselgeld, nicht fremde unbestaetigte Eingaenge
 fn coins(script_hex: &str) -> Vec<(String, u32, u64)> {
-    account_coins(script_hex).into_iter().map(|c| (c.0, c.1, c.2)).collect()
+    coins_of(script_hex, false).into_iter().map(|c| (c.0, c.1, c.2)).collect()
 }
 
-/// Die Coins eines Kontos auf ARCADE: (txid, vout, Wert, im Ledger = bestaetigt). Aus dem eigenen Ledger, ohne das,
-/// was diese Box gerade ausgegeben hat, plus das Wechselgeld ihrer eingereichten Transaktionen (unbestaetigt).
+/// Was der eigene ARCADE-Knoten im Mempool hat: txid -> (verbrauchte Ausgaben, Ausgaben (Wert, Skript hex)); hoechstens
+/// alle 5 s neu gefragt, jede Transaktion nur einmal geholt
+type MpTx = (Vec<(String, u32)>, Vec<(u64, String)>);
+fn mempool() -> std::collections::HashMap<String, MpTx> {
+    static M: OnceLock<Mutex<(u64, std::collections::HashMap<String, MpTx>)>> = OnceLock::new();
+    let m = M.get_or_init(Default::default);
+    let mut g = m.lock().unwrap();
+    if g.0 + 5 > now() {
+        return g.1.clone();
+    }
+    g.0 = now();
+    let Ok(ids) = crate::arc::call(&[("getrawmempool".to_string(), json!([]))]) else { return g.1.clone() };
+    let ids: Vec<String> = ids[0]["r"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect();
+    g.1.retain(|k, _| ids.contains(k));
+    let new: Vec<String> = ids.into_iter().filter(|t| !g.1.contains_key(t)).take(500).collect();
+    if !new.is_empty() {
+        let calls: Vec<(String, Value)> = new.iter().map(|t| ("getrawtransaction".to_string(), json!([t]))).collect();
+        if let Ok(answers) = crate::arc::call(&calls) {
+            for (t, a) in new.iter().zip(answers) {
+                let Some(raw) = a["r"].as_str().and_then(|h| hex::decode(h).ok()) else { continue };
+                let Ok(tx) = arcade_chain::Tx::parse_with(&raw, &crate::arc::params().format) else { continue };
+                g.1.insert(t.clone(), (tx.inputs.iter().map(|i| (i.prevout.txid.to_hex(), i.prevout.vout)).collect(),
+                    tx.outputs.iter().map(|o| (o.value, hex::encode(&o.script_pubkey))).collect()));
+            }
+        }
+    }
+    g.1.clone()
+}
+
+/// Die Coins eines Kontos auf ARCADE zum Anzeigen: (txid, vout, Wert, im Ledger = bestaetigt). Aus dem eigenen Ledger,
+/// ohne das, was im Mempool schon ausgegeben wird, plus das Wechselgeld eigener Sendungen und eingehende Coins aus dem
+/// Mempool (unbestaetigt) - so ist die Liste live, nicht erst mit dem naechsten Block.
 pub fn account_coins(script_hex: &str) -> Vec<(String, u32, u64, bool)> {
+    coins_of(script_hex, true)
+}
+
+fn coins_of(script_hex: &str, incoming: bool) -> Vec<(String, u32, u64, bool)> {
     let script = hex::decode(script_hex).unwrap_or_default();
     let mut all: Vec<(String, u32, u64, bool)> = crate::arcgit::coins_of(&script).into_iter().map(|c| (c.0, c.1, c.2, true)).collect();
     let mut s = sent().lock().unwrap();
@@ -66,6 +101,20 @@ pub fn account_coins(script_hex: &str) -> Vec<(String, u32, u64, bool)> {
             let spent_later = s.iter().any(|y| y.spent.iter().any(|(id, n)| *id == c.0 && *n == c.1));
             if !spent_later && !all.iter().any(|a| a.0 == c.0 && a.1 == c.1) {
                 all.push((c.0.clone(), c.1, c.2, false));
+            }
+        }
+    }
+    drop(s);
+    // der Mempool des eigenen Knotens: was dort ausgegeben wird, ist weg; was dort an dieses Skript geht, kommt dazu
+    let mp = mempool();
+    all.retain(|c| !mp.values().any(|(ins, _)| ins.iter().any(|(id, n)| *id == c.0 && *n == c.1)));
+    if incoming {
+        for (txid, (_, outs)) in &mp {
+            for (n, (v, sc)) in outs.iter().enumerate() {
+                let spent = mp.values().any(|(ins, _)| ins.iter().any(|(id, k)| id == txid && *k == n as u32));
+                if sc == script_hex && !spent && !all.iter().any(|a| a.0 == *txid && a.1 == n as u32) {
+                    all.push((txid.clone(), n as u32, *v, false));
+                }
             }
         }
     }
