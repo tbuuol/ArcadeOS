@@ -687,6 +687,29 @@ pub(crate) fn own_port(net: &str) -> Option<&'static str> {
     OWN.iter().find(|o| o.0 == net).map(|o| o.3)
 }
 
+/// Wohin eine Zahlung auf `net` an `to` geht: eine Adresse bleibt, ein @name (auf ARCADE gehalten) wird wie arcade-v1
+/// hometag.rs pay_address aufgeloest, nie geraten: auf ARCADE die Adresse des Halters; auf einer Coin, die Schluessel wie
+/// ARCADE ableitet (derselbe BIP44-Coin-Type, z.B. die Testnetze), derselbe Schluessel dort; sonst die Adresse, die der
+/// Halter auf dieser Coin bewiesen hat (A:// op 7, arcgit.rs proven_on). Ohne Beweis: die Worte, warum nicht.
+pub fn pay_to(app: &App, net: &str, to: &str) -> Result<String, String> {
+    let t = to.trim();
+    let Some(tag) = t.strip_prefix('@') else { return Ok(t.to_string()) };
+    let tag = tag.to_lowercase();
+    let holder = crate::names::holder(app, &tag).ok_or_else(|| format!("@{tag} is not claimed"))?.address;
+    if net == crate::arc::NET {
+        return Ok(holder);
+    }
+    let (p, _) = chain_of(net)?;
+    let arc = crate::arc::params();
+    if p.bip44_coin_type == arc.bip44_coin_type {
+        let (v, h) = crate::home::decode(&holder).ok_or_else(|| format!("@{tag}'s address doesn't read"))?;
+        let ver = if v == arc.p2pkh_version { p.p2pkh_version } else if v == arc.p2sh_version { p.p2sh_version } else { return Err(format!("@{tag}'s address doesn't read")) };
+        return Ok(crate::arcl::address::base58check(ver, &h));
+    }
+    crate::arcgit::proven_on(&holder, p.key)
+        .ok_or_else(|| format!("@{tag} hasn't proven a {} address (wallet proofs): paste their address, or ask them to publish one", p.name))
+}
+
 /// Ein Angebot merken wie pay_offer (omni.rs): /api/chainsend nimmt dann nur genau diese Transaktion
 pub(crate) fn store_offer(app: &App, net: &str, tx: &Value, account: &str) -> String {
     let mut id = [0u8; 8];
@@ -709,6 +732,8 @@ pub fn pay_offer(app: &App, account: &str, net: &str, from: &str, to: &str, amou
         return Err("The ARCADE account sends via /api/pay".into());
     }
     let (p, _) = chain_of(net)?;
+    let to_tag = to.trim().starts_with('@').then(|| to.trim().to_lowercase());
+    let to = &pay_to(app, net, to)?;
     let mine_s = hex::decode(script_to(p, from)?).unwrap_or_default();
     let kind = kind_of(&mine_s).ok_or("Sending from this address type is not possible here.")?;
     let mine = hex::encode(&mine_s);
@@ -763,7 +788,7 @@ pub fn pay_offer(app: &App, account: &str, net: &str, from: &str, to: &str, amou
         offers.clear();
     }
     offers.insert(id.clone(), (format!("#{net}"), tx.clone(), account.to_string()));
-    Ok(json!({"offer": id, "tx": tx, "from": from, "kind": kind, "unit": unit(net), "testnet": TESTNETS.contains(&net), "all": all, "min_rate": min_rate(net)}))
+    Ok(json!({"offer": id, "tx": tx, "from": from, "to": to, "to_tag": to_tag, "kind": kind, "unit": unit(net), "testnet": TESTNETS.contains(&net), "all": all, "min_rate": min_rate(net)}))
 }
 
 /// Die signierte Transaktion zum Angebot: pruefen (dieselben Eingaenge und Ausgaenge) und weitergeben

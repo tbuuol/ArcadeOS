@@ -37,6 +37,7 @@ mod viewer;
 mod sendreq;
 mod trade;
 mod wallets;
+mod walletproofs;
 mod omni;
 mod arc;
 mod appnets;

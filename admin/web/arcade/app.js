@@ -120,7 +120,11 @@ let me = null;          // letzte Antwort von /api/me
 let busyNow = false;    // waehrend Senden/Entsperren nichts neu zeichnen
 let unread = 0;         // neue Nachrichten seit dem letzten Blick auf "Nachrichten"
 let lastBlock = 0;      // hoechster Block aus dem Verlauf (fuers Laufband)
-let prefill = null;     // {to}: "Coins an @name senden" aus den Nachrichten
+// Senden-Entwurf je Coin, nur in diesem Tab (User 2026-12-08): Empfaenger und Betrag bleiben beim Coin-Wechsel und
+// beim Entsperren stehen; "Send coins to @name" aus den Nachrichten traegt den @name fuer die gewaehlte Coin ein
+const drafts = {};
+const draft4 = (c) => (drafts[c] ??= { to: '', amount: '' });
+let focusAmount = false;
 const area = () => { const a = location.hash.slice(1); return AREAS.some((x) => x[0] === a) ? a : 'wallet'; };
 
 // Modus-Reiter, leere Panels, Handy-Reiter. names: Titel fuer links/Mitte/rechts; first: welches Panel das Handy zeigt (G)
@@ -507,10 +511,11 @@ function walletArea() {
   }
   firstSteps();
   loadWallets();
-  if (prefill && acc) {
-    $('#pto').value = prefill.to; prefill = null; checkTo();
-    showPanel('R'); $('#pam').focus();
+  if (focusAmount && $('#sendform') && ($('#pam') || $('#cam'))) {
+    focusAmount = false;
+    showPanel('R'); ($('#pam') || $('#cam')).focus();
   }
+  if (acct) publishProofs();
 }
 
 // Wallet nach einem neuen Block auffrischen, ohne die Bereiche neu aufzubauen: Konto, Verlauf/Sammlung bzw. Muenzen und die
@@ -749,7 +754,8 @@ function txLink(chain, txid) {
   return base ? base + txid : null;
 }
 
-// Senden aus der gewaehlten Adresse (nur ihre Muenzen) an eine Adresse dieser Kette (jeder Typ; kein @name).
+// Senden aus der gewaehlten Adresse (nur ihre Muenzen) an eine Adresse dieser Kette (jeder Typ) oder an ein @name: die Box
+// loest es wie arcade-v1 auf (gleicher Schluessel, wo die Coin wie ARCADE ableitet, sonst die bewiesene Adresse).
 // Gebuehr: voreingestellt die Mindestgebuehr der Kette (User 2026-12-01), im Feld anhebbar; darunter ein Vorschlag aus dem
 // Mempool (eigener Knoten: Median; geliehen: Schaetzung des Teilers). "Alles senden": die ganze Adresse minus Gebuehr.
 function sendFormChain() {
@@ -758,12 +764,33 @@ function sendFormChain() {
   const can = (a?.ready || a?.sendable) && a.confirmed > 0;
   let all = false;
   el.innerHTML = `<p class="muted">${esc(unit)} from your ${esc(W.TYPE_NAMES[curType()])} address to a ${esc(name)} address.${mainnet ? ' <span class="tag warnt">real money</span>' : ''}</p>
-    <label for="cto">To (${esc(name)} address)</label><input id="cto" autocapitalize="none" spellcheck="false" placeholder="Address">
+    <label for="cto">To (@name or ${esc(name)} address)</label><input id="cto" autocapitalize="none" spellcheck="false" placeholder="@name or address">
+    <p class="msg muted small" id="ctom"></p>
     <label for="cam">Amount (${esc(unit)})</label><div class="inrow"><input id="cam" inputmode="decimal" placeholder="e.g. 0.5"><button type="button" class="alt sm" id="call" ${can ? '' : 'disabled'}>All</button></div>
     <label for="cfee">Fee (sat/vByte)</label><div class="inrow"><input id="cfee" inputmode="decimal" value=""><button type="button" class="link hidden" id="cfeeuse">Use suggestion</button></div>
     <p class="muted small feebox" id="cfeehint">Loading fee level …</p>
     <div class="row"><button type="button" id="csend" ${can ? '' : 'disabled'}>Next</button></div>
     ${can ? '' : `<p class="muted small">${a && !a.ready && a.confirmed ? 'Sending works again once the index is at most 6 blocks behind.' : 'Sending works once this address has a balance.'}</p>`}`;
+  const d = draft4(curChain), chainNow = curChain;
+  $('#cto').value = d.to; if (d.amount) $('#cam').value = d.amount;
+  let ctoTimer = null;
+  const checkCto = () => {
+    const el = $('#ctom'), v = $('#cto')?.value.trim();
+    if (!el) return;
+    clearTimeout(ctoTimer);
+    if (!v.startsWith('@')) { el.textContent = ''; return; }
+    ctoTimer = setTimeout(async () => {
+      try {
+        const r = await api(`/api/payto?chain=${encodeURIComponent(chainNow)}&to=${encodeURIComponent(v)}`);
+        if ($('#cto')?.value.trim() !== v) return;
+        el.className = `msg ${r.error ? 'err' : 'ok'} small`;
+        el.textContent = r.error || `${v} found ✓ · ${String(r.address).slice(0, 14)}…`;
+      } catch (e) { el.className = 'msg err small'; el.textContent = e.message; }
+    }, 350);
+  };
+  $('#cto').oninput = () => { d.to = $('#cto').value; checkCto(); };
+  $('#cam').oninput = () => { d.amount = $('#cam').value; };
+  if (d.to) checkCto();
   let min = 1;
   api(`/api/feehint?chain=${encodeURIComponent(curChain)}`).then((h) => {
     if (!$('#cfee')) return;
@@ -782,7 +809,7 @@ function sendFormChain() {
   $('#csend').onclick = async () => {
     const box = $('#sendbox'), to = $('#cto').value.trim(), amount = $('#cam').value.trim().replace(',', '.');
     const rate = Number(($('#cfee').value || String(min)).trim().replace(',', '.'));
-    if (!to) return msg(box, 'Please enter an address.');
+    if (!to) return msg(box, 'Please enter an @name or an address.');
     if (!all && (!/^\d*\.?\d{0,8}$/.test(amount || 'x') || !Number(amount))) return msg(box, 'Please enter an amount (with a dot, at most 8 decimal places) – or “All”.');
     if (!(rate > 0)) return msg(box, 'Please enter a fee in sat/vByte.');
     if (rate < min) return msg(box, `The fee must be at least ${String(min)} sat/vByte (otherwise the node will not take it).`);
@@ -807,8 +834,9 @@ function sendFormChain() {
       }
       msg(box, '', 'muted');
       const paid = offer.tx.outputs[0].value, total = paid + offer.tx.fee;
+      const whom = offer.to_tag ? `${offer.to_tag} (${offer.to})` : offer.to;
       const eff = (offer.tx.fee / signed.vsize).toFixed(2);
-      const ok = await confirmCard(box, `${offer.all ? 'All: ' : ''}Send ${pep(paid)} ${offer.unit} to ${to}?`,
+      const ok = await confirmCard(box, `${offer.all ? 'All: ' : ''}Send ${pep(paid)} ${offer.unit} to ${whom}?`,
         [['Chain', name], ['From', `${from} (${W.TYPE_NAMES[type]})`], ['Amount', `${pep(paid)} ${offer.unit}`],
           ['Size', `${signed.vsize} vByte`], ['Fee', `${pep(offer.tx.fee)} ${offer.unit} (${signed.vsize} × ${String(rate)} + 1 sat = ${eff} sat/vByte)`],
           ['Total', `${pep(total)} ${offer.unit}`], ...(offer.all ? [['After', 'the address is empty']] : [])],
@@ -816,7 +844,7 @@ function sendFormChain() {
       if (!ok) { msg(box, 'Cancelled.', 'muted'); return; }
       const r = await api('/api/chainsend', { offer: offer.offer, hex: signed.hex });
       toast(`Sent: ${pep(paid)} ${offer.unit} (${String(r.txid).slice(0, 12)}…) – arrives with the next block.`);
-      $('#cto').value = ''; if (all) $('#call').click(); else $('#cam').value = '';
+      $('#cto').value = ''; $('#ctom').textContent = ''; drafts[chainNow] = { to: '', amount: '' }; if (all) $('#call').click(); else $('#cam').value = '';
       setTimeout(() => { if (area() === 'wallet' && !busyNow) loadWallets(); }, 5000);
     } catch (e) { msg(box, e.message); toast(e.message, 'err'); } finally { busyNow = false; busy($('#csend'), false); }
   };
@@ -850,7 +878,11 @@ function sendFormTest() {
       <div id="amt"><label for="pam">Amount (${HU})</label><input id="pam" inputmode="decimal" placeholder="e.g. 0.5"></div>
       <div class="row"><button type="button" id="psend" ${bal > 0 ? '' : 'disabled'}>Next</button><button type="button" class="alt hidden" id="pcancel">Send coins instead</button></div>
       ${bal > 0 ? '' : '<p class="muted small">Sending works once you have coins – see “First steps”.</p>'}`;
+  const d = draft4(ACC);
+  $('#pto').value = d.to; $('#pam').value = d.amount;
+  $('#pam').oninput = () => { d.amount = $('#pam').value; };
   sendForm();
+  if (d.to) checkTo();
 }
 function sendForm() {
   const box = $('#sendbox');
@@ -858,7 +890,7 @@ function sendForm() {
   $('#pcancel').classList.toggle('hidden', !sendInsc);
   $('#sendwhat').textContent = sendInsc ? `Give away inscription “${sendInsc.name}” – it then belongs to the recipient.` : `Coins to an @name or a ${HN} address.`;
   $('#pcancel').onclick = () => { sendInsc = null; sendForm(); };
-  $('#pto').oninput = checkTo;
+  $('#pto').oninput = () => { draft4(ACC).to = $('#pto').value; checkTo(); };
   $('#psend').onclick = async () => {
     const to = $('#pto').value.trim(), amount = $('#pam').value.trim().replace(',', '.');
     if (!to) return msg(box, 'Please enter a recipient.');
@@ -875,7 +907,7 @@ function sendForm() {
       if (!r) return;
       msg(box, '', 'muted');
       toast(`Sent to ${whom} – arrives with the next block.`);
-      $('#pto').value = ''; $('#pam').value = ''; $('#ptom').textContent = ''; sendInsc = null; sendForm();
+      $('#pto').value = ''; $('#pam').value = ''; $('#ptom').textContent = ''; drafts[ACC] = { to: '', amount: '' }; sendInsc = null; sendForm();
       setTimeout(() => { if (area() === 'wallet' && !busyNow) home(); }, 4000);
     } catch (e) { msg(box, e.message); toast(e.message, 'err'); } finally { busyNow = false; busy($('#psend'), false); }
   };
@@ -1142,8 +1174,63 @@ async function unlock(box, why = 'To sign, I need your password once more:') {
     const w = await api(`/signin/${encodeURIComponent(m.tag)}`);
     acct = C.fullAccount(await C.arcadeOpen(w.blob, pw));
     msg(box, '', 'muted');
+    publishProofs();
     return true;
   } catch (e) { msg(box, e.message); return false; }
+}
+
+// Wallet-Beweise wie arcade-v1 (walletproofs.rs, A:// op 7): je Coin signiert die Legacy-Adresse des ersten Schluessels
+// (m/44'/<Coin-Type>'/0'/0/0), dass sie zur ARCADE-Adresse des Kontos gehoert; so zahlen andere an @name auf jeder Coin.
+// Nur nach dem Unlock (die Schluessel sind dann im Tab) und nur, wenn der Satz auf der Kette ein anderer ist; danach
+// hoechstens einmal je Stunde nachgesehen (v1 RESEND_AFTER). Die Box baut je Datensatz die Transaktion, der Browser
+// prueft, dass sie nur den Datensatz und das eigene Wechselgeld enthaelt, und signiert. Fehlt tARC: still, beim
+// naechsten Unlock wieder.
+let proofsAt = 0, proofsBusy = false;
+async function publishProofs() {
+  if (!acct || proofsBusy || Date.now() - proofsAt < 3600e3) return;
+  proofsBusy = true;
+  try {
+    const st = await api('/api/walletproofs');
+    if (st.known_from == null || st.tip + 1 < st.known_from) return;
+    const want = st.coins.map((c) => {
+      const cc = { chain: c.key, coin: c.coin, pkh: c.pkh, testnet: false };
+      const k = W.keyFor(acct.words, cc, 'legacy');
+      return { coin: c.key, address: W.addressOf(cc, 'legacy', k), priv: k.priv };
+    });
+    const have = new Set(st.proven.map((x) => `${x[0]} ${x[1]}`));
+    if (want.length === have.size && want.every((x) => have.has(`${x.coin} ${x.address}`))) { proofsAt = Date.now(); return; }
+    const te = new TextEncoder(), dsha = (b) => C.sha256(C.sha256(b)), magic = te.encode(st.magic);
+    const set = Math.max(Math.floor(Date.now() / 1000), st.set + 1);
+    const setBytes = new Uint8Array(8); new DataView(setBytes.buffer).setBigUint64(0, BigInt(set));
+    const parts = [];
+    for (let i = 0; i < want.length; i += st.max) parts.push(want.slice(i, i + st.max));
+    let used = new Set(), sent = 0;
+    for (const part of parts) {
+      const entries = part.map((x) => {
+        const m = te.encode(`ARCADE wallet proof: ${st.owner} holds ${x.coin} ${x.address}`);
+        const s = C.secp256k1.sign(dsha(C.concatBytes(Uint8Array.of(magic.length), magic, Uint8Array.of(m.length), m)), x.priv, { prehash: false, format: 'recovered' });
+        const coin = te.encode(x.coin), addr = te.encode(x.address);
+        return C.concatBytes(Uint8Array.of(coin.length), coin, Uint8Array.of(addr.length), addr, Uint8Array.of(31 + s[0]), s.subarray(1));
+      });
+      const body = C.bytesToHex(C.concatBytes(setBytes, ...entries));
+      let offer = null;
+      for (let n = 0; n < 20; n++) {
+        offer = await api('/api/walletproofs', { body });
+        if (!offer.tx.inputs.some((i) => used.has(`${i.txid}:${i.vout}`))) break;
+        offer = null;
+        await new Promise((res) => setTimeout(res, 3000));
+      }
+      if (!offer) throw new Error('the box does not know the previous record yet');
+      // nur der Datensatz (OP_RETURN mit genau diesem Koerper) und Wechselgeld an das eigene Konto
+      const own = offer.tx.inputs[0].script, other = offer.tx.outputs.filter((o) => o.script !== own);
+      if (offer.tx.chain !== ACC || other.length !== 1 || other[0].value !== 0 || !other[0].script.startsWith('6a') || !other[0].script.endsWith(body)) throw new Error('unexpected offer – nothing signed');
+      await api('/api/send', { offer: offer.offer, hex: C.signTx(offer.tx, acct) });
+      offer.tx.inputs.forEach((i) => used.add(`${i.txid}:${i.vout}`));
+      sent += 1;
+    }
+    proofsAt = Date.now();
+    toast(`Published proofs of your ${want.length} coin addresses on ARCADE (${sent} records) – others can now pay you by @name on every coin.`);
+  } catch (e) { console.warn('wallet proofs:', e.message); } finally { proofsBusy = false; }
 }
 
 // Angebot der Box pruefen lassen, in der eigenen Karte bestaetigen, signieren, senden.
@@ -1423,8 +1510,8 @@ function peerInfo() {
   el.innerHTML = `<div class="box"><h2>Contact</h2><p class="name small-name">${esc(conv)}</p>
     <div class="kv">${k ? `<b>Address</b><span class="mono small brk">${esc(k.address)}</span><b>Messenger</b><span><span class="tag ok">Key published</span></span>`
       : conv.startsWith('@') ? '<b>Messenger</b><span class="muted small">Key is looked up when sending</span>' : '<b>Note</b><span class="muted small">No @name – you can only reply to an @name.</span>'}</div>
-    ${conv.startsWith('@') ? '<div class="row"><button type="button" class="alt" id="paypeer">Send coins to ' + esc(conv) + '</button></div>' : ''}</div>`;
-  if ($('#paypeer')) $('#paypeer').onclick = () => { prefill = { to: conv }; location.hash = 'wallet'; };
+    ${conv.startsWith('@') ? '<div class="row"><button type="button" class="alt" id="paypeer">Send coins to ' + esc(conv) + '</button><p class="muted small">On the coin chosen in the wallet; on other coins than ARCADE when ' + esc(conv) + ' has proven an address there.</p></div>' : ''}</div>`;
+  if ($('#paypeer')) $('#paypeer').onclick = () => { draft4(curChain).to = conv; focusAmount = true; location.hash = 'wallet'; };
 }
 
 // Beim Laden: angemeldet (Sitzung) -> Konto; sonst Anmelden, oder die Apps, wenn #apps in der Adresse steht

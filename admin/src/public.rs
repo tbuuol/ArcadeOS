@@ -896,6 +896,26 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                     let to = r.query.split('&').find_map(|q| q.strip_prefix("to=")).map(|v| v.replace("%40", "@")).unwrap_or_default();
                     ok(key_of(app, &to))
                 }
+                // @name auf jeder Coin (wallets.rs pay_to, wie arcade-v1 pay_address)
+                ("GET", "/api/payto") => {
+                    let q = |k: &str| r.query.split('&').find_map(|x| x.strip_prefix(k)).map(|v| v.replace("%40", "@")).unwrap_or_default();
+                    match crate::wallets::pay_to(app, &q("chain="), &q("to=")) {
+                        Ok(a) => ok(json!({"address": a})),
+                        Err(e) => ok(json!({"error": e})),
+                    }
+                }
+                // Wallet-Beweise des Kontos (walletproofs.rs): Stand, und ein Datensatz als Angebot
+                ("GET", "/api/walletproofs") => {
+                    let addr = p.accounts.lock().unwrap()[pk.as_str()]["address"].as_str().unwrap_or("").to_string();
+                    ok(crate::walletproofs::info(&addr))
+                }
+                ("POST", "/api/walletproofs") => {
+                    let addr = p.accounts.lock().unwrap()[pk.as_str()]["address"].as_str().unwrap_or("").to_string();
+                    match crate::walletproofs::offer(app, &addr, r.body["body"].as_str().unwrap_or("")) {
+                        Ok(v) => ok(v),
+                        Err((c, e)) => bad(c, e),
+                    }
+                }
                 ("POST", "/api/announce") => announce(app, p, &pk, r.body),
                 ("POST", "/api/message") => message(app, p, &pk, r.body),
                 _ => bad(404, "unknown"),

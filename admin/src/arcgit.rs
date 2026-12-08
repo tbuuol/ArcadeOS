@@ -45,6 +45,8 @@ const REPO_MAINT: &str = "repo_maintainer";
 const REPO_LOG: &str = "repo_log";
 const REPO_ITEM: &str = "repo_item";
 const REPO_EVENT: &str = "repo_event";
+/// A:// op 7 (engine.rs A_WALLET): Autor|00|coin|00|Adresse -> {h, txid}; Autor|01 -> {set}
+const A_WALLET: &str = "a_wallet";
 /// unverbrauchte Ausgaben: txid(32)|vout u32 -> Wert u64 | Skript
 const UTXO: &str = "utxo";
 
@@ -483,7 +485,7 @@ fn tag(l: &mut Led, c: &Ctx, r: &Rtx) -> Result<(), String> {
 /// engine.rs any_data, beschraenkt auf das, was dieser Ledger fuehrt (A:// und Inschriften liest er nicht)
 fn any_data(l: &mut Led, c: &Ctx, r: &Rtx, data: &[u8]) -> Result<(), String> {
     if data.len() >= 5 && &data[..4] == b"A://" {
-        return Ok(());
+        return wallets(l, c, r, data);
     }
     if data.len() >= 6 && &data[..4] == repos::MARKER {
         return repo(l, c, r);
@@ -493,6 +495,38 @@ fn any_data(l: &mut Led, c: &Ctx, r: &Rtx, data: &[u8]) -> Result<(), String> {
     }
     if data[5] == 3 || data[5] == 4 || data[5] == tags::KIND_CHECKIN || data[5] == tags::KIND_COMMIT {
         return tag(l, c, r);
+    }
+    Ok(())
+}
+
+/// A:// op 7 wie engine.rs aproto (AOp::Wallets): unter der Hoehe von known_from unbekannt; jeder Beweis muss stimmen;
+/// ein hoeherer Satz ersetzt die Beweise des Autors, derselbe ergaenzt, ein niedrigerer aendert nichts
+fn wallets(l: &mut Led, c: &Ctx, r: &Rtx, data: &[u8]) -> Result<(), String> {
+    use crate::arcl::aproto;
+    let Some(rec) = aproto::parse_wallets(data) else { return Ok(()) };
+    if !aproto::known_from(crate::arc::NET).is_some_and(|f| c.h as u64 >= f) {
+        return Ok(());
+    }
+    let (set, proofs) = rec.map_err(str::to_string)?;
+    let me = r.atx.sender.clone();
+    if proofs.iter().any(|w| !aproto::wallet_proof_ok(&me, w)) {
+        return Ok(());
+    }
+    let pre = [k(), me.as_bytes().to_vec(), vec![0]].concat();
+    let set_key = [k(), me.as_bytes().to_vec(), vec![1]].concat();
+    match l.jget(A_WALLET, &set_key).and_then(|v| v["set"].as_u64()) {
+        Some(n) if set < n => return Ok(()),
+        Some(n) if set == n => {}
+        _ => {
+            for (key, _) in l.scan(A_WALLET, &pre) {
+                l.del(A_WALLET, &key);
+            }
+            l.jput(A_WALLET, &set_key, &json!({"set": set}));
+        }
+    }
+    for w in proofs {
+        let key = [pre.clone(), w.coin.as_bytes().to_vec(), vec![0], w.address.as_bytes().to_vec()].concat();
+        l.jput(A_WALLET, &key, &json!({"h": c.h, "txid": r.txid}));
     }
     Ok(())
 }
@@ -581,7 +615,7 @@ fn w32(o: &mut Vec<u8>, n: usize) {
 }
 
 fn save(l: &Led) {
-    let mut o = b"ARCGIT1\n".to_vec();
+    let mut o = b"ARCGIT2\n".to_vec();
     o.extend_from_slice(&l.height.unwrap_or(u32::MAX).to_le_bytes());
     w32(&mut o, l.ids.len());
     for (h, id) in &l.ids {
@@ -627,7 +661,7 @@ fn load() -> Option<Led> {
         i += n;
         Some(s)
     };
-    if take(8)? != b"ARCGIT1\n" {
+    if take(8)? != b"ARCGIT2\n" {
         return None;
     }
     let mut l = Led::default();
@@ -1013,6 +1047,30 @@ pub fn tag_of_address(a: &str) -> Option<String> {
 /// Wer den @tag auf ARCADE haelt: (ARCADE-Adresse, Hoehe des Claims); fuer names.rs (Kotia -> ARCADE)
 pub fn tag_holder(tag: &str) -> Option<(String, u32)> {
     tag_row(&mut led().lock().unwrap(), tag).map(|r| (r.address, r.block_height))
+}
+
+/// Die Wallet-Beweise, die die Kette fuer `owner` (ARCADE-Adresse) haelt: (coin, Adresse, Block) - walletproofs.rs proven
+pub fn proven(owner: &str) -> Vec<(String, String, u64)> {
+    let l = led().lock().unwrap();
+    let pre = [k(), owner.as_bytes().to_vec(), vec![0]].concat();
+    l.scan(A_WALLET, &pre).into_iter().filter_map(|(key, v)| {
+        let rest = key.get(pre.len()..)?;
+        let i = rest.iter().position(|b| *b == 0)?;
+        let coin = String::from_utf8(rest[..i].to_vec()).ok()?;
+        let address = String::from_utf8(rest[i + 1..].to_vec()).ok()?;
+        let h = serde_json::from_slice::<Value>(&v).ok()?["h"].as_u64().unwrap_or(0);
+        Some((coin, address, h))
+    }).collect()
+}
+
+/// Der zuletzt gueltige Satz von `owner` (0: keiner)
+pub fn proof_set(owner: &str) -> u64 {
+    led().lock().unwrap().jget(A_WALLET, &[k(), owner.as_bytes().to_vec(), vec![1]].concat()).and_then(|v| v["set"].as_u64()).unwrap_or(0)
+}
+
+/// Die neueste Adresse, die `owner` auf `coin` bewiesen hat - walletproofs.rs proven_on
+pub fn proven_on(owner: &str, coin: &str) -> Option<String> {
+    proven(owner).into_iter().filter(|(k, ..)| k == coin).max_by_key(|(.., h)| *h).map(|(_, a, _)| a)
 }
 
 /// Alle @tags auf ARCADE: (tag, ARCADE-Adresse) - fuer Listen, die viele Namen auf einmal brauchen
