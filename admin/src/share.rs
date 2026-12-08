@@ -47,7 +47,16 @@ pub const KNOWN: &[Chain] = &[
     Chain { node: "ltctest", net: "ltctest", name: "Litecoin Testnet", rpc: "127.0.0.1:19334" },
     Chain { node: "kotia", net: "kot", name: "Kotia", rpc: "127.0.0.1:44884" },
     Chain { node: "btctest", net: "btctest", name: "Bitcoin Testnet", rpc: "127.0.0.1:48334" },
+    // der eigene ARCADE-Knoten (arcnode, kein chaind; Share-Port ARCNODE_SHARE): da, wenn er eingerichtet ist
+    Chain { node: ARCNODE, net: "arctest", name: "ARCADE Testnet", rpc: "127.0.0.1:47711" },
 ];
+
+const ARCNODE: &str = "arcnode";
+
+/// Ob der eigene ARCADE-Knoten eingerichtet ist (sein Startskript, ADMIN_ARCNODE_START)
+fn arcnode_here() -> bool {
+    std::path::Path::new(&std::env::var("ADMIN_ARCNODE_START").unwrap_or_else(|_| "/state/arcnode/start".into())).exists()
+}
 
 /// Die Kettenliste des chaind (eine Zeile je Kette: `name = modul`), lesbar fuer alle
 fn chain_list_path() -> String {
@@ -63,7 +72,8 @@ fn listed(text: &str) -> Vec<String> {
 /// KNOWN, die in der Kettenliste des chaind stehen, in der Reihenfolge von KNOWN (die signierte Nachricht haengt daran).
 pub fn chains() -> Vec<&'static Chain> {
     let list = listed(&std::fs::read_to_string(chain_list_path()).unwrap_or_default());
-    KNOWN.iter().filter(|c| list.iter().any(|n| n == c.node)).collect()
+    let arc = arcnode_here();
+    KNOWN.iter().filter(|c| list.iter().any(|n| n == c.node) || (c.node == ARCNODE && arc)).collect()
 }
 
 /// Die Mesh-Namen der Chains, die hier laufen (Leihen zeigt sie nicht: wir haben sie selbst)
@@ -77,6 +87,13 @@ const SERVED: &[&str] = &[
     "getrawtransaction", "getrawmempool", "getmempoolentry", "getmempoolinfo", "gettxout", "getdifficulty",
     "sendrawtransaction", "estimatefee", "estimatesmartfee", "getnetworkinfo",
 ];
+
+/// Was ARCADE dazu beantwortet (wie arcade-v1 rpc.rs fuer einen Leiher: Koepfe ab einer Hoehe, Coins von Adressen)
+const SERVED_ARC: &[&str] = &["arcade_headers", "arcade_coinscan"];
+
+fn served(net: &str, m: &str) -> bool {
+    SERVED.contains(&m) || (net == crate::arc::NET && SERVED_ARC.contains(&m))
+}
 
 const CHUNK: usize = 48 * 1024;
 const RATE: f64 = 512.0 * 1024.0;
@@ -308,8 +325,17 @@ fn node_tip(chain: &Chain) -> (Value, Option<Value>) {
             let i = &a[0]["r"];
             let (blocks, headers) = (i["blocks"].as_u64().unwrap_or(0), i["headers"].as_u64().unwrap_or(0));
             let synced = i["initialblockdownload"] == false && blocks + 2 >= headers && blocks > 0;
-            let info = json!({"running": true, "blocks": blocks, "headers": headers, "synced": synced});
-            (info, synced.then(|| json!({"h": blocks, "b": i["bestblockhash"], "l": 1})))
+            let mut info = json!({"running": true, "blocks": blocks, "headers": headers, "synced": synced});
+            let mut tip = json!({"h": blocks, "b": i["bestblockhash"], "l": 1});
+            if chain.net == crate::arc::NET {
+                // wie die Arcades: ARCADE nennt im Angebot seinen Block 0; dazu fuer die Oberflaeche, was der Knoten warnt
+                tip["g"] = json!(crate::arc::block0_hex());
+                let s = crate::arc::status();
+                info["rules_update"] = s["node"]["rules"]["update"].clone();
+                info["waiting"] = s["node"]["waiting"].clone();
+                info["peers"] = s["node"]["peers"].clone();
+            }
+            (info, synced.then_some(tip))
         }
         Err(e) => (json!({"running": false, "error": e}), None),
     }
@@ -326,7 +352,7 @@ pub fn run(app: Arc<App>) {
         let path = std::env::var("ADMIN_MESHD_EXT").unwrap_or_else(|_| "/run/meshd/ext.sock".into());
         match UnixStream::connect(&path) {
             Ok(mut s) => {
-                let _ = s.write_all(&encode(&json!({"op": "hello", "kinds": ["cr", "ac"]}), b""));
+                let _ = s.write_all(&encode(&json!({"op": "hello", "kinds": ["cr"]}), b""));
                 *writer().lock().unwrap() = s.try_clone().ok();
                 st().lock().unwrap().linked = true;
                 log("teilen: mit meshd verbunden");
@@ -372,7 +398,6 @@ fn session(s: &mut UnixStream) -> std::io::Result<()> {
                     }
                     drop(g);
                     crate::borrow::on_down(peer);
-                    crate::arcblob::on_down(peer);
                 }
             }
             Some("links") => {
@@ -386,9 +411,8 @@ fn session(s: &mut UnixStream) -> std::io::Result<()> {
             }
             Some("frame") => {
                 let (Some(peer), f) = (h["peer"].as_str(), &h["h"]) else { continue };
-                // ARCADE-Chain (arcblob.rs): Antworten auf eigene Blob-Fragen; der Rest nur, wer die Kette spricht
+                // ARCADE-Rahmen ("ac") bekommt nur noch der eigene Knoten (arcnode) von meshd
                 if f["t"] == "ac" {
-                    crate::arcblob::on_frame(peer, f, blob);
                     continue;
                 }
                 match f["op"].as_str() {
@@ -464,7 +488,7 @@ fn on_request(peer: &str, f: &Value, blob: Vec<u8>) {
 fn answer(peer: &str, id: i64, net: &str, calls: Vec<(String, Value)>) {
     let Some(chain) = chains().into_iter().find(|c| c.net == net) else { return answer_err(peer, id, "unknown chain") };
     // nur SERVED; der Rest bekommt eine Absage an seiner Stelle
-    let asked: Vec<(String, Value)> = calls.iter().filter(|(m, _)| SERVED.contains(&m.as_str())).cloned().collect();
+    let asked: Vec<(String, Value)> = calls.iter().filter(|(m, _)| served(net, m)).cloned().collect();
     // hoechstens CORE_AT_ONCE Anfragen fremder Arcades zugleich am Knoten
     {
         let (m, c) = core_slots();
@@ -487,7 +511,7 @@ fn answer(peer: &str, id: i64, net: &str, calls: Vec<(String, Value)>) {
     let mut it = got.into_iter();
     let answers: Vec<Value> = calls
         .iter()
-        .map(|(m, _)| if SERVED.contains(&m.as_str()) { it.next().unwrap_or(json!({"e": [-32603, "no answer"]})) } else { json!({"e": [-32601, format!("a shared Core does not answer {m}")]}) })
+        .map(|(m, _)| if served(net, m) { it.next().unwrap_or(json!({"e": [-32603, "no answer"]})) } else { json!({"e": [-32601, format!("a shared Core does not answer {m}")]}) })
         .collect();
     let data = Value::Array(answers).to_string().into_bytes();
     if data.len() > MAX_ANSWER {
@@ -675,7 +699,3 @@ mod tests {
     }
 }
 
-/// Die Arcades, mit denen meshd gerade verbunden ist (fuer arcblob.rs)
-pub fn peers() -> Vec<String> {
-    st().lock().unwrap().peers.keys().cloned().collect()
-}

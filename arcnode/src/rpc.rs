@@ -21,7 +21,7 @@ use crate::settings::{def, NET};
 
 /// Was der Share-Port beantwortet
 const SHARED: &[&str] = &[
-    "getblockcount", "getbestblockhash", "getblockhash", "getblock", "getblockheader", "getrawtransaction", "sendrawtransaction",
+    "getblockcount", "getbestblockhash", "getblockhash", "getblock", "getblockheader", "getrawtransaction", "gettxout", "sendrawtransaction",
     "getrawmempool", "getmempoolinfo", "estimatefee", "estimatesmartfee", "getblockchaininfo", "arcade_headers", "arcade_coinscan",
 ];
 /// So viele Koepfe auf einmal (wie v1 LENT_HEADERS)
@@ -225,6 +225,21 @@ pub fn call(method: &str, p: &Value) -> R {
                 v["confirmations"] = json!(st.chain.tip().height - h + 1);
             }
             Ok(v)
+        }
+        "gettxout" => {
+            // wie Core: null, wenn verbraucht oder unbekannt; mit include_mempool (Standard) auch, wenn im Pool verbraucht
+            let txid = hash_param(&param(0))?;
+            let vout = param(1).as_u64().and_then(|v| u32::try_from(v).ok()).ok_or_else(|| err(-8, "vout must be a number"))?;
+            let mempool = param(2).as_bool().unwrap_or(true);
+            let op = OutPoint { txid, vout };
+            let st = node::st();
+            let tip = st.chain.tip();
+            match st.chain.coins().get(&op) {
+                Some(_) if mempool && st.pool.spender(&op).is_some() => Ok(Value::Null),
+                Some(c) => Ok(json!({"bestblock": tip.id.to_hex(), "confirmations": tip.height - c.height + 1, "value": c.value,
+                                     "scriptPubKey": {"hex": hex::encode(&c.script), "address": address_of(&c.script)}, "coinbase": c.coinbase})),
+                None => Ok(Value::Null),
+            }
         }
         "gettxheight" => {
             let txid = hash_param(&param(0))?;

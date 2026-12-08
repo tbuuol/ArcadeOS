@@ -58,16 +58,16 @@ fn params_of(net: &str) -> Option<&'static ChainParams> {
     crate::wallets::params(net)
 }
 
-/// Die Chains, die jetzt gelesen werden: alle eigenen Knoten, dazu jede geliehene (Leihen an), die kein eigener
-/// Knoten ist. Pepecoin Testnet nicht (appindex.rs).
+/// Die Chains, die jetzt gelesen werden: alle eigenen Knoten, ARCADE Testnet vom eigenen Knoten (arcnode), dazu jede
+/// geliehene (Leihen an), die kein eigener Knoten ist. Pepecoin Testnet nicht (appindex.rs).
 pub fn nets() -> Vec<Net> {
     let mut v: Vec<Net> = OWN.iter().filter_map(|(n, name, port)| Some(Net { net: n, name, params: params_of(n)?, src: Src::Own(port) })).collect();
+    v.push(Net { net: crate::arc::NET, name: "ARCADE Testnet", params: crate::arc::params(), src: Src::Arc });
     for l in crate::borrow::lendable() {
         if l.net == "test" || OWN.iter().any(|o| o.0 == l.net) || !crate::wallets::borrow_on(l.net) {
             continue;
         }
-        let src = if l.net == crate::arc::NET { Src::Arc } else { Src::Borrowed };
-        v.push(Net { net: l.net, name: l.name, params: l.params, src });
+        v.push(Net { net: l.net, name: l.name, params: l.params, src: Src::Borrowed });
     }
     v
 }
@@ -141,7 +141,7 @@ fn ask(n: &Net, calls: &[(String, Value)]) -> Result<Vec<Value>, String> {
 
 fn tip_of(n: &Net) -> Result<u32, String> {
     if n.src == Src::Arc {
-        // die Koepfe, denen arc.rs folgt (jeder selbst geprueft)
+        // die Hoehe des eigenen Knotens (jeder Block bis dahin voll geprueft)
         return crate::arc::status()["headers"].as_u64().map(|h| h as u32).ok_or_else(|| "ARCADE: no headers yet".into());
     }
     ask(n, &[("getblockcount".into(), json!([]))])?.first().and_then(Value::as_u64).map(|h| h as u32).ok_or_else(|| "getblockcount".into())
@@ -149,9 +149,7 @@ fn tip_of(n: &Net) -> Result<u32, String> {
 
 /// Die Bloecke `from..=to` als geparste Bloecke
 fn blocks(n: &Net, from: u32, to: u32) -> Result<Vec<Block>, String> {
-    let ids: Vec<String> = if n.src == Src::Arc {
-        (from..=to).map(|h| crate::arc::id_at(h as u64).map(|i| i.to_hex()).ok_or_else(|| format!("ARCADE: no header at {h}"))).collect::<Result<_, _>>()?
-    } else {
+    let ids: Vec<String> = {
         let calls: Vec<(String, Value)> = (from..=to).map(|h| ("getblockhash".to_string(), json!([h]))).collect();
         ask(n, &calls)?.into_iter().map(|v| v.as_str().map(String::from).ok_or_else(|| "getblockhash".to_string())).collect::<Result<_, _>>()?
     };
@@ -160,7 +158,7 @@ fn blocks(n: &Net, from: u32, to: u32) -> Result<Vec<Block>, String> {
     let mut out = Vec::with_capacity(raws.len());
     for (id, r) in ids.iter().zip(raws) {
         let raw = r.as_str().and_then(|s| hex::decode(s).ok()).ok_or("getblock: no hex")?;
-        // ARCADE: borrow.rs hat den Block schon gegen die gefolgten Koepfe geprueft (arc::check_block)
+        // ARCADE: der eigene Knoten (arcnode) hat den Block voll geprueft; er liegt auf seinem besten Zweig
         let b = if n.src == Src::Arc {
             // dazu die Blobs (Arcade Git: Manifeste und Git-Packs liegen dort), jeder als Datei
             let (b, blobs) = crate::arc::stored_with_blobs(&raw)?;
@@ -262,7 +260,7 @@ fn step(n: &Net, o: &One, marker: &[u8]) -> Result<bool, String> {
     for (i, b) in got.iter().enumerate() {
         let h = height + 1 + i as u32;
         // angeschlossen an den vorigen? (der erste Block nach dem Anfang hat nichts davor, gegen das er stehen muss)
-        // ARCADE: jeder Block ist schon der der gefolgten Koepfe an seiner Hoehe (arc::check_block)
+        // ARCADE: jeder Block ist der des besten Zweigs des eigenen Knotens an seiner Hoehe
         if n.src != Src::Arc && g.hash != [0; 32] && b.header.prev.0 != g.hash {
             log(&format!("App-Index {}: Reorg bei Block {h}, lese ein Stueck neu", n.net));
             let back = h.saturating_sub(20).max(n.params.index_start.saturating_sub(1));

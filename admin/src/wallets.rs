@@ -60,6 +60,10 @@ pub(crate) fn params(net: &str) -> Option<&'static ChainParams> {
     if net == "btctest" {
         return Some(&arcade_chain::params::BITCOIN_TEST4);
     }
+    // ARCADE Testnet: vom eigenen Knoten (arcnode), nicht leihbar
+    if net == crate::arc::NET {
+        return Some(crate::arc::params());
+    }
     crate::borrow::lendable().iter().find(|l| l.net == net).map(|l| l.params)
 }
 
@@ -158,6 +162,10 @@ enum Src {
 }
 
 pub(crate) fn borrow_on(net: &str) -> bool {
+    // ARCADE Testnet liest der Admin immer vom eigenen Knoten (arcnode), wie eine geliehene Chain ueber borrow::call
+    if net == crate::arc::NET {
+        return true;
+    }
     crate::borrow::status()["chains"].as_array().is_some_and(|a| a.iter().any(|c| c["net"] == net && c["borrow"] == true))
 }
 
@@ -185,6 +193,7 @@ fn account_name() -> &'static str {
 pub fn chain_params() -> Value {
     let mut nets: Vec<&str> = vec!["test"];
     nets.extend(OWN.iter().map(|o| o.0));
+    nets.push(crate::arc::NET);
     let st = crate::borrow::status();
     for c in st["chains"].as_array().cloned().unwrap_or_default() {
         let net = c["net"].as_str().unwrap_or("");
@@ -197,7 +206,7 @@ pub fn chain_params() -> Value {
         let segwit = p.format.segwit && p.bech32_hrp.is_some();
         Some(json!({"chain": net, "name": OWN.iter().find(|o| o.0 == *net).map(|o| o.1).unwrap_or(if *net == "test" { account_name() } else { p.name }),
             "unit": if *net == "test" { crate::home::home().unit } else { unit(net) }, "pkh": p.p2pkh_version, "p2sh": p.p2sh_version, "hrp": p.bech32_hrp, "segwit": segwit,
-            "testnet": if *net == "test" { !crate::home::home().mainnet } else { TESTNETS.contains(net) }, "account": *net == "test", "source": match src { Src::Test => if crate::home::home().port.is_none() && chain::borrowed().is_some() { "borrowed" } else { "own" }, Src::Own(_) => "own", Src::Borrowed => "borrowed" },
+            "testnet": if *net == "test" { !crate::home::home().mainnet } else { TESTNETS.contains(net) }, "account": *net == "test", "source": match src { Src::Test => if crate::home::home().port.is_none() && chain::borrowed().is_some() { "borrowed" } else { "own" }, Src::Own(_) => "own", Src::Borrowed if *net == crate::arc::NET => "own", Src::Borrowed => "borrowed" },
             "send": true}))
     }).collect();
     let mut offered = Vec::new();
@@ -391,7 +400,7 @@ fn scan(net: &str, addrs: &[(String, Vec<u8>)]) -> Vec<Entry> {
                 },
                 Err(_) => None,
             };
-            // ARCADE: der Block ist schon auf dem gefolgten Zweig geprueft (borrow.rs -> arc::check_block), hier nur in der
+            // ARCADE: der Block ist vom eigenen Knoten voll geprueft (arcnode), hier nur in der
             // Form der anderen Ketten gelesen
             let block = |r: Vec<u8>| if net == crate::arc::NET { crate::arc::stored(&r).ok() } else { Block::parse_with(&r, &p.format).ok() };
             let Some(b) = raw.and_then(block) else { e.unchecked += cs.len(); failed += cs.len(); continue };

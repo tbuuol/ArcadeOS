@@ -1025,7 +1025,7 @@ fn main() {
     // Teilen der Chain-Knoten mit anderen Arcades (standardmaessig nichts; share.rs)
     let a = app.clone();
     std::thread::spawn(move || share::run(a));
-    // ARCADE Testnet geliehen: den Koepfen ab Block 0 folgen, solange es freigeschaltet ist (arc.rs)
+    // ARCADE: den eigenen Knoten (arcnode) beobachten, ob er erreichbar ist und was er warnt (arc.rs)
     std::thread::spawn(arc::run);
     // Raeume fuer App-Fenster (rt.rs; Caddy: /rt/* der Arcade-Seite)
     let a = app.clone();

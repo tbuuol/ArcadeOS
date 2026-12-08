@@ -37,8 +37,6 @@ const FEE_PER_KB: u64 = 2 * arcade_arc::params::MIN_FEE_PER_KB;
 const DUST: u64 = arcade_arc::params::DUST;
 /// Class C: "arcd" + Nutzlast hoechstens (v1 ARCADE_CLASS_C_MAX)
 const CLASS_C_MAX: usize = 4 + 1024;
-/// Stueckgroesse der `bl`-Rahmen
-const PIECE: usize = 48_000;
 const MARKER: &[u8] = b"arcd";
 
 const PACK: &str = "application/x-git-packed-objects";
@@ -765,45 +763,23 @@ fn note(app: &App, id: &str, state: &str, step: &str, txids: &[String], err: Opt
     set(app, id, |x| x.progress = json!({"state": state, "step": step, "txids": txids, "error": err}));
 }
 
-/// Die Bytes der Blobs als `bl` an jeden Teiler der Kette (ein Teiler nimmt eine Transaktion nur, wenn die Bytes ihrer
-/// Blobs schon bei ihm sind: arcade-v1 arcsvc take_tx, BlobMissing)
+/// Die Bytes der Blobs zum eigenen Knoten (arcnode putblob): er haelt sie, bis die Transaktion kommt, und gibt sie mit ihr
+/// an die Arcades weiter ("bl" vor den Transaktionen; eine Arcade nimmt eine Transaktion nur, wenn die Bytes ihrer Blobs
+/// schon bei ihr sind: arcade-v1 arcsvc take_tx, BlobMissing)
 fn send_blobs(items: &[(Vec<u8>, String)]) -> Result<usize, String> {
-    let peers = crate::borrow::sharers(crate::arc::NET);
-    if peers.is_empty() {
-        return Err("no linked arcade shares the ARCADE chain".into());
-    }
-    let mut reached = 0;
-    for peer in &peers {
-        let mut ok = true;
-        for (bytes, _) in items {
-            let id = hex::encode(crate::arc::blob_id(bytes));
-            let pieces: Vec<&[u8]> = bytes.chunks(PIECE).collect();
-            let n = pieces.len();
-            for (i, c) in pieces.into_iter().enumerate() {
-                let h = crate::arc::ac_head("bl", json!({"id": id, "seq": i, "end": i + 1 == n}));
-                if !crate::share::send(peer, h, c) {
-                    ok = false;
-                    break;
-                }
-            }
-        }
-        if ok {
-            reached += 1;
+    for (bytes, _) in items {
+        let id = crate::arc::one("putblob", json!([hex::encode(bytes)])).map_err(|e| format!("the ARCADE node didn't take a blob: {e}"))?;
+        if id.as_str() != Some(hex::encode(crate::arc::blob_id(bytes)).as_str()) {
+            return Err("the ARCADE node named another blob id".into());
         }
     }
-    if reached == 0 {
-        return Err("meshd isn't connected".into());
-    }
-    Ok(reached)
+    Ok(items.len())
 }
 
+/// Eine signierte Transaktion an den eigenen Knoten (arcnode): er prueft sie gegen seine Coins, nimmt sie in seinen
+/// Mempool und gibt sie an die verbundenen Arcades weiter
 pub(crate) fn broadcast(hexs: &str) -> Result<String, String> {
-    let (_, a) = crate::borrow::call(crate::arc::NET, &[("sendrawtransaction".into(), json!([hexs]))])?;
-    let r = a.first().ok_or("no answer")?;
-    if let Some(e) = r.get("e").filter(|e| !e.is_null()) {
-        return Err(e.as_str().map(String::from).unwrap_or_else(|| e.to_string()));
-    }
-    Ok(r["r"].as_str().unwrap_or("").to_string())
+    crate::arc::one("sendrawtransaction", json!([hexs])).map(|r| r.as_str().unwrap_or("").to_string())
 }
 
 fn submit(app: &App, id: &str) {
@@ -817,7 +793,7 @@ fn submit(app: &App, id: &str) {
             if !blobs.is_empty() {
                 note(app, id, "working", if a.op == "push" { "publishing the packs" } else { "publishing the text" }, &txids, None);
                 send_blobs(&blobs)?;
-                // die Teiler halten die Bytes einen Moment, bis die Transaktion kommt
+                // der Knoten haelt die Bytes, bis die Transaktion kommt
                 std::thread::sleep(Duration::from_millis(1500));
             }
             // ein Push-Datensatz erst, wenn Packs und Manifest in einem Block sind (der Ledger prueft das Manifest)
@@ -838,7 +814,7 @@ fn submit(app: &App, id: &str) {
                 Ok(_) => {}
                 // schon da (z. B. ein zweiter Versuch): gut
                 Err(e) if e.contains("already") || e.contains("known") => {}
-                Err(e) => return Err(format!("the arcade lending ARCADE refused it: {e}")),
+                Err(e) => return Err(format!("the ARCADE node refused it: {e}")),
             }
             txids.push(txid);
             for (bytes, kind) in &blobs {
