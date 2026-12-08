@@ -831,6 +831,7 @@ function buildSectors(d) {
 // Ketten des chaind: eine Zeile je Kette (Kuerzel, Kachel Mainnet, Kachel Testnet). Init: gelb die Blockkoepfe,
 // gruen darueber die Bloecke auf der Platte (je bis zur Hoehe des Netzes); Live: die Bloecke sind da, der Strich unten
 // ist der Index des Moduls; Synchron: alles fertig und aktuell. Die Zahlen stehen im Tooltip.
+let arcWarned = null;   // die Regel-Version, die schon im Protokoll steht
 function buildChains(d) {
   const rows = arr(d.chains);
   if (!rows.length) { $('#chainBox').hidden = true; return 0; }
@@ -871,7 +872,43 @@ function buildChains(d) {
     return `<div class="sector ctile ${cls}"${attrs}${title}><i class="dot"></i><span class="nm">${esc(n.label)}</span><span class="stt">${stt}</span>` +
       `<span class="sub">${esc(sub)}</span></div>`;
   };
-  $('#chainTiles').innerHTML = rows.map(r => `<div class="cname">${esc(r.tab)}</div>` + arr(r.nets).map((n, _, all) => tile(n, all.length === 1)).join('')).join('');
+  // ARCADE-Knoten (arcnode, eigenes Programm): eine eigene Zeile "ARC" mit einer breiten Kachel. Gelb = synchronisiert
+  // noch, gruen = synchron, rot = gestoppt; eine angekuendigte Regel-Version, die er nicht kennt, faerbt sie rot und
+  // kommt einmal ins Protokoll (die Box braucht dann ein Update VOR dem genannten Block). Fehlt der Block (alter
+  // Sammler), keine Zeile.
+  const arcTile = (a) => {
+    let cls = '', stt = '', sub = '', attrs = ' style="grid-column:span 2"', tip = '';
+    const n = (x) => (+x || 0).toLocaleString('de-DE');
+    if (!a.configured) { cls = 'o'; stt = 'aus'; sub = 'nicht eingerichtet'; }
+    else if (!a.up && a.disabled) { cls = 'o'; stt = 'aus'; sub = 'abgeschaltet'; }
+    else if (!a.up) { cls = 'a'; stt = 'gestoppt'; sub = 'arcnode läuft nicht'; down++; }
+    else if (a.starting) { cls = 'w'; stt = 'startet'; }
+    else {
+      const pct = clamp(+a.pct || 0, 0, 100);
+      const peers = `${n(a.peers)} Arcade${a.peers === 1 ? '' : 's'}`;
+      if (a.update) {
+        cls = 'a'; stt = 'Regel-Update'; down++;
+        sub = `Version ${n(a.update.version)} ab Block ${n(a.update.from_block)} · noch ${n(a.update.blocks_left)} Blöcke · Update nötig`;
+      } else if (!a.synced) {
+        cls = 'sync ibd'; attrs = ` style="grid-column:span 2;--fill:${pct}%;--hfill:0%"`; stt = 'sync';
+        sub = `Block ${n(a.height)} von ${n(a.net)} · ${pct.toFixed(1).replace('.', ',')} % · ${peers}`;
+      } else {
+        cls = 'sync'; attrs = ` style="grid-column:span 2;--fill:100%"`; stt = 'synchron';
+        sub = `Block ${n(a.height)} · ${peers} · Mempool ${n(a.mempool)}${a.share ? ' · verleiht' : ''}`;
+      }
+      if (a.waiting) sub += ' · wartet';
+      tip = `Höhe ${a.height} · Netz ${a.net}&#10;Arcades verbunden ${a.linked}, sprechen ARCADE ${a.peers}${a.outdated ? ', veraltet ' + a.outdated : ''}${a.meshd ? '' : ' · meshd fehlt'}` +
+        `&#10;Mempool ${a.mempool} Tx (${a.mempool_kb} kB) · Platte ${a.disk_mb} MB&#10;Regeln: kennt bis ${a.rules_known}, aktiv ${a.rules_active}` +
+        `&#10;Verleihen ${a.share ? 'an' : 'aus'}${a.waiting ? '&#10;wartet: ' + esc(a.waiting) : ''}`;
+    }
+    if (a.update && arcWarned !== a.update.version) {
+      arcWarned = a.update.version;
+      addLog(`Regel-Version ${a.update.version} ab Block ${a.update.from_block} angekündigt – diese Box braucht ein Update`, 'ARCADE', true);
+    }
+    return `<div class="cname">ARC</div><div class="sector ctile ${cls}"${attrs} title="ARCADE-Knoten${tip ? '&#10;' + tip : ''}"><i class="dot"></i>` +
+      `<span class="nm">ARCADE</span><span class="stt">${stt}</span><span class="sub">${esc(sub)}</span></div>`;
+  };
+  $('#chainTiles').innerHTML = rows.map(r => `<div class="cname">${esc(r.tab)}</div>` + arr(r.nets).map((n, _, all) => tile(n, all.length === 1)).join('')).join('') + (d.arcnode ? arcTile(d.arcnode) : '');
   const conf = rows.flatMap(x => arr(x.nets)).filter(n => n.configured);
   $('#chainCode').textContent = `${conf.filter(n => n.up).length}/${conf.length}`;
   return down;

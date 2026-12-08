@@ -171,7 +171,7 @@ end
 -- Systemdienste. Seit 2026-11-30: kein WLAN mehr, dafuer der chaind-Kern (ein Prozess fuer alle Ketten).
 -- Die alten Einzel-Knoten (litecoind, kotiad, pepecoind ...) stehen nicht mehr hier: die Ketten zeigt `chains` (unten).
 local SERVICES = {
-	{ "SSH", "dropbear" }, { "Mesh", "meshd" }, { "Zeit (NTP)", "ntpd" }, { "chaind", "chaind" },
+	{ "SSH", "dropbear" }, { "Mesh", "meshd" }, { "Zeit (NTP)", "ntpd" }, { "chaind", "chaind" }, { "ARCADE-Knoten", "arcnode" },
 	{ "Watchdog", "watchdog" }, { "Syslog", "syslogd" }, { "Cron", "crond" }, { "Webserver", "httpd" }, { "Web", "caddy" },
 }
 
@@ -283,6 +283,45 @@ local function chains(now, running)
 		out[#out + 1] = { tab = t.tab, nets = nets }
 	end
 	return out
+end
+
+-- ARCADE-Knoten (arcnode, eigenes Programm, Knoten-Plan 2026-12-08 Schritt 9b). "Eingerichtet", wenn sein Startskript
+-- da ist; sein Stand alle SYNC_EVERY s per RPC "status" an 127.0.0.1:47710 (nur lokal, ohne Passwort; liest nur).
+-- Nur Zahlen und die Regel-Warnung, nichts Geheimes.
+local ARCNODE = { start = "/state/arcnode/start", disabled = "/state/arcnode/disabled",
+	ask = "timeout 5 curl -s --max-time 4 -H 'Content-Type: application/json' --data '{\"jsonrpc\":\"1.0\",\"id\":0,\"method\":\"status\",\"params\":[]}' http://127.0.0.1:47710/" }
+local arc_cache
+local function exists(p) local f = io.open(p, "r"); if f then f:close() end; return f ~= nil end
+local function val(x) if x == json.null then return nil end; return x end
+local function arcnode(now, running)
+	if not exists(ARCNODE.start) then arc_cache = nil; return { configured = false } end
+	local up = running["arcnode"] == true
+	if not up then arc_cache = nil; return { configured = true, up = false, disabled = exists(ARCNODE.disabled) } end
+	if arc_cache and now - arc_cache.t < SYNC_EVERY then return arc_cache.v end
+	local ok, d = pcall(json.decode, sh(ARCNODE.ask) or "")
+	local r = ok and type(d) == "table" and type(d.result) == "table" and d.result or nil
+	local v
+	if r and tonumber(r.height) then
+		local rules = type(r.rules) == "table" and r.rules or {}
+		local u = type(val(rules.update)) == "table" and rules.update or nil
+		local mp = type(r.mempool) == "table" and r.mempool or {}
+		v = { configured = true, up = true, height = tonumber(r.height), net = tonumber(r.net_height) or tonumber(r.height),
+			synced = r.synced == true, pct = tonumber(r.percent) or 0, meshd = r.meshd == true,
+			linked = tonumber(r.linked) or 0, peers = tonumber(r.peers) or 0, outdated = tonumber(val(r.outdated_peers)) or 0,
+			mempool = tonumber(mp.txs) or 0, mempool_kb = round((tonumber(mp.bytes) or 0) / 1024, 1), disk_mb = round((tonumber(r.disk_bytes) or 0) / 1048576, 1),
+			tip_age_s = tonumber(val(r.tip_age_s)), rules_known = tonumber(rules.known), rules_active = tonumber(val(rules.active)),
+			update = u and { version = tonumber(u.version), from_block = tonumber(u.from_block), blocks_left = tonumber(u.blocks_left) } or nil,
+			waiting = val(r.waiting) and tostring(r.waiting):sub(1, 200) or nil }
+	elseif arc_cache and arc_cache.v.height then
+		v = arc_cache.v   -- antwortet gerade nicht in 5 s: letzten Stand behalten
+	else
+		v = { configured = true, up = true, starting = true }
+	end
+	-- Verleihen an/aus: der Schalter des Admins (chains.json "share", nur dieser eine Wert wird gelesen)
+	local okc, c = pcall(json.decode, read("/state/arcade/chains.json") or "")
+	v.share = okc and type(c) == "table" and type(c.share) == "table" and c.share.arctest == true
+	arc_cache = { t = now, v = v }
+	return v
 end
 
 -- Kotia-Staking (nur wenn der Knoten laeuft), alle STAKE_EVERY s: Status aus getstakinginfo und die Stakes der
@@ -450,9 +489,10 @@ local function collect()
 	local running = {}
 	for _, c in ipairs(sec.comm or {}) do running[c] = true end
 	local services = {}
-	for _, s in ipairs(SERVICES) do
+	for _, s in ipairs(SERVICES) do if s[2] ~= "arcnode" or exists(ARCNODE.start) then   -- arcnode erst, wenn eingerichtet
 		local up = running[s[2]] == true
 		services[#services + 1] = { name = s[1], proc = s[2], up = up, sync = node_sync(s, up, now), index = up and idx[s[2]] or nil }
+	end
 	end
 
 	local procs = #(sec.comm or {})
@@ -479,7 +519,7 @@ local function collect()
 		mem = mem, disks = disks, drives = drives, state_mode = state_mode or "?",
 		temp_c = temp and round(temp, 1) or nil, power = power(),
 		net = net, gateway = gw, rx_bps = round(rx_rate), tx_bps = round(tx_rate),
-		services = services, chains = chains(now, running), stake = staking(now), mesh = mesh(), audit = audit(14), hist = hist,
+		services = services, chains = chains(now, running), arcnode = arcnode(now, running), stake = staking(now), mesh = mesh(), audit = audit(14), hist = hist,
 	}
 end
 
