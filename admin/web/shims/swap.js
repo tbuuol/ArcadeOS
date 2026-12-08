@@ -10,7 +10,7 @@
 // Both players must be in one arcade.realtime room and signed in with their @name (guests cannot trade).
 // A side is {inscription: id} or {coins: "1.5"}; a list on either side makes it a bundle (several things each way,
 // coins one way only). At least one side holds an inscription. Tokens are refused here: this arcade keeps no token
-// ledger. Pepecoin testnet only.
+// ledger. ARCADE (the home chain) only.
 // onTrade(fn): fn({type: 'trade', id, status, with, give, get, role, why, txid}); status: proposed, incoming,
 // accepted, signed, broadcast, settled, declined, cancelled, failed. give/get are always from YOUR side.
 // Not on this arcade yet: shops (shop, offer, accept, buy and the await* helpers reject with a reason).

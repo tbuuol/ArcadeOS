@@ -18,7 +18,7 @@ async function get(url) {
 }
 // Krypto erst bei Bedarf, dann auf die Heimat-Chain der Arcade gestellt (Adressform, Signatur-Praefix: crypto.js setHome)
 async function loadC() {
-  const c = await import('../crypto.js?v=13');
+  const c = await import('../crypto.js?v=14');
   c.setHome(await get('/api/home').catch(() => null));
   return c;
 }
@@ -386,7 +386,7 @@ async function walletAsk() {
   asking = (async () => {
     const name = appInfo.name || 'This app';
     const yes = await card(`${name} wants to see your wallet`, [
-      `${name}${appInfo.by ? ` by @${appInfo.by}` : ''} wants to know who is playing: your address${account.tag ? ` and @${account.tag}` : ''}, your balance (Pepecoin testnet) and how many inscriptions you own.`,
+      `${name}${appInfo.by ? ` by @${appInfo.by}` : ''} wants to know who is playing: your address${account.tag ? ` and @${account.tag}` : ''}, your balance (ARCADE, testnet) and how many inscriptions you own.`,
       'The app cannot spend anything with this. You can revoke your consent in the bar at the top at any time.',
     ], 'Yes, show', 'No');
     if (!yes) return { wallet: false, status: 'declined' };
@@ -486,9 +486,9 @@ function sendCard(r, offer) {
     const add = (tag, text, cls) => { const e = document.createElement(tag); e.textContent = text; if (cls) e.className = cls; c.append(e); return e; };
     add('h2', `${name} wants to send ${r.kind === 'inscription' ? 'an inscription' : 'coins'}`);
     add('p', `To: ${r.to_tag ? `@${r.to_tag} (${r.to_address})` : r.to_address}`);
-    add('p', r.kind === 'inscription' ? `Inscription: ${r.name || r.inscription}` : `Amount: ${pep(r.sats)} PEP (Testnet)`);
+    add('p', r.kind === 'inscription' ? `Inscription: ${r.name || r.inscription}` : `Amount: ${pep(r.sats)} tARC (Testnet)`);
     if (r.label || r.note) add('p', `The app says: ${[r.label, r.note].filter(Boolean).join(' – ')}`);
-    if (tx) add('p', `Fee: ${pep(fee)} PEP · total ${pep(total)} PEP from your balance`);
+    if (tx) add('p', `Fee: ${pep(fee)} tARC · total ${pep(total)} tARC from your balance`);
     const why = add('p', offer ? '' : 'The box could not build the transaction.');
     let pw = null;
     if (offer && !acct) {
@@ -624,7 +624,7 @@ async function repoRequests() {
 // Nachrichtenschluessel des anderen (crypto.js boxSeal), in Stuecken zu 360 Zeichen. Der andere oeffnet es im
 // Browser, seine Box prueft es gegen die Absprache, er signiert seine Inputs, seine Box fuegt zusammen und sendet.
 // Jeder sagt in SEINEM Fenster Ja (Karte, Passwort fuer den Tresor); die App hoert nur Zustaende. Eine Transaktion:
-// beide Seiten bewegen sich oder keine. Nur Spieler mit @name-Nachweis im Raum, keine Gaeste; nur Pepecoin-Testnet.
+// beide Seiten bewegen sich oder keine. Nur Spieler mit @name-Nachweis im Raum, keine Gaeste; nur ARCADE (die Heimat).
 // Das versiegelte Teilstueck ist unser eigenes Format ({kind: 'arcadeos-trade'}): ein Spieler auf einer anderen
 // Arcade kann es nicht lesen und bekommt 'failed'.
 const TRADE = '\u001farcade-trade:', TRADE_PIECE = 360, TRADE_PIECES = 64, TRADE_WATCH = 30 * 60 * 1000;
@@ -677,7 +677,7 @@ async function sideWords(l) {
       return `Inscription #${j.number}${nm}`;
     } catch { return `Inscription ${l.inscription.slice(0, 10)}…`; }
   }
-  if (l.coins) return `${l.coins} PEP (Testnet)`;
+  if (l.coins) return `${l.coins} tARC (Testnet)`;
   return 'something';
 }
 async function tradeWords(t) {
@@ -739,7 +739,7 @@ function tradeCard(title, lead, prepare, yesText) {
 }
 
 function feeLine(r, t) {
-  return `Network fee ${pep(r.fee)} PEP, paid by ${r.fee_by === 'you' ? 'you' : whoIs(t.peer)}. Your balance changes by ${pepSigned(r.net)} PEP.`;
+  return `Network fee ${pep(r.fee)} tARC, paid by ${r.fee_by === 'you' ? 'you' : whoIs(t.peer)}. Your balance changes by ${pepSigned(r.net)} tARC.`;
 }
 
 // Zuerst signieren: bauen lassen, eigene Inputs signieren, versiegelt an den anderen. `before`: was vor den
@@ -750,7 +750,7 @@ async function tradeSign(t, title, before) {
     if (!s || a.address !== s.me.address) throw new Error('You are not playing as this account in this room.');
     const key = await get(`/api/key?to=${encodeURIComponent(t.peer.address)}`);
     if (!key.pubkey) throw new Error(`${whoIs(t.peer)} has not published a messaging key yet; without it the signed half cannot be sealed.`);
-    const b = await post('/api/trades/build', { card: id, with: t.peer.address, give: t.give, get: t.get, coinpub: a.pub, chain: 'test' });
+    const b = await post('/api/trades/build', { card: id, with: t.peer.address, give: t.give, get: t.get, coinpub: a.pub, chain: 'arctest' });
     const mine = '76a914' + C.bytesToHex(C.hash160(C.hexToBytes(a.pub))) + '88ac', ins = (b.tx && b.tx.inputs) || [];
     if (!ins.length || ins[0].script !== mine || ins.every((i) => i.script === mine)) throw new Error('The box built something unexpected - nothing signed.');
     return {
@@ -786,12 +786,12 @@ async function tradeFinish(t) {
       if (!open || open.kind !== 'arcadeos-trade' || open.id !== t.id || open.a !== t.peer.address || open.b !== a.address || typeof open.raw !== 'string') {
         throw new Error('This signed half does not belong to this trade with this player.');
       }
-      const c = await post('/api/trades/check', { card: id, with: t.peer.address, give: t.give, get: t.get, raw: open.raw, chain: 'test' });
+      const c = await post('/api/trades/check', { card: id, with: t.peer.address, give: t.give, get: t.get, raw: open.raw, chain: 'arctest' });
       return {
         lines: [feeLine(c, t), 'Your arcade checked: exactly this trade, only coins from the two of you, and its index moves both sides.'],
         go: async () => {
           const raw_b = C.signTxPart(c.tx, a);
-          txid = (await post('/api/trades/send', { card: id, with: t.peer.address, give: t.give, get: t.get, raw: open.raw, raw_b, chain: 'test' })).txid;
+          txid = (await post('/api/trades/send', { card: id, with: t.peer.address, give: t.give, get: t.get, raw: open.raw, raw_b, chain: 'arctest' })).txid;
         },
       };
     }, 'Yes, trade');
@@ -882,7 +882,7 @@ async function swapDoor(m) {
   }
   if (['shop', 'offer', 'accept', 'status', 'replies'].includes(m.op)) throw new Error('shops are not available on this arcade yet: trades between players are');
   if (!account || !account.tag) throw new Error('trades are signed with your own key: sign in with your @name first');
-  if (m.chain && !['test', 'pep-test', 'pepecoin-test'].includes(String(m.chain))) throw new Error('only Pepecoin testnet: this arcade does not trade on mainnet');
+  if (m.chain && !['arctest'].includes(String(m.chain))) throw new Error('only ARCADE: this arcade trades on its home chain only');
   if (m.op === 'trade') {
     const peerId = String(m.with || ''), room = roomWith(peerId);
     if (!room) throw new Error('that player is not in a room with you');

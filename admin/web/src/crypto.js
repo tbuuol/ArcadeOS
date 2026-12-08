@@ -2,8 +2,8 @@
 // verlassen den Browser nie; die Box bekommt nur oeffentliche Schluessel, Adressen und fertige Signaturen.
 //
 // Gleich wie die Arcade-Wallets (dogecoin-arcade coins.js), damit dieselben Woerter dort dasselbe Konto sind:
-//   BIP39 (englisch, 128 Bit) -> BIP32 m/44'/1'/0'/0/0 (SLIP-44 1 fuer Test-Chains) -> P2PKH, Version 113 (Pepecoin-Testnet)
-//   Nachrichten wie Core "signmessage" mit "Pepecoin Signed Message:\n"
+//   BIP39 (englisch, 128 Bit) -> BIP32 m/44'/1'/0'/0/0 (SLIP-44 1 fuer Test-Chains) -> P2PKH, Version 0x53 (ARCADE-Testnet, die Heimat)
+//   Nachrichten wie arcade-v1 signmessage mit V1_SIGN_MAGIC "Pepecoin Signed Message:\n" (das v1-Praefix, auch auf ARCADE)
 //   Transaktionen: Legacy-P2PKH, SIGHASH_ALL
 //
 // Gebuendelt mit esbuild aus @noble/hashes, @noble/curves, @scure/base, @scure/bip32, @scure/bip39 (MIT, Paul Miller).
@@ -23,12 +23,13 @@ import { hmac } from '@noble/hashes/hmac.js';
 import { sha512 } from '@noble/hashes/sha2.js';
 import { ed25519, x25519 } from '@noble/curves/ed25519.js';
 
-export const NETWORK = { name: 'test', pubkeyhash: 113, path: "m/44'/1'/0'/0/0" };
+export const NETWORK = { name: 'arctest', pubkeyhash: 0x53, path: "m/44'/1'/0'/0/0" };
+// V1_SIGN_MAGIC (admin home.rs): arcade-v1 signiert auf jeder Kette mit diesem Praefix
 export let MAGIC = 'Pepecoin Signed Message:\n';
 
-/** Die Heimat-Chain der Arcade (GET /api/home: {net, pkh, sig_magic}): Adressen in ihrer Form, Nachrichten mit ihrem
+/** Die Heimat der Arcade, ARCADE (GET /api/home: {net, pkh, sig_magic}): Adressen in ihrer Form, Nachrichten mit ihrem
  *  Praefix. Der Schluessel bleibt derselbe (NETWORK.path), nur die Schreibweise der Adresse und das Praefix wechseln:
- *  ein Schluessel = eine Person auf allen Chains. Ohne Aufruf: Pepecoin Testnet wie bisher. */
+ *  ein Schluessel = eine Person auf allen Chains. Ohne Aufruf: ARCADE-Testnet (die Vorgabe oben). */
 export function setHome(h) {
   if (!h || !Number.isInteger(h.pkh) || typeof h.sig_magic !== 'string') return;
   NETWORK.name = String(h.net || NETWORK.name);

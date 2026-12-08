@@ -6,19 +6,17 @@
 // die Seite scrollt nie, nur die Panels. v10 (Plan /state/log/user-ui-plan-v10-2026-11-30.md, 2026-12-01): je Bereich
 // das Wichtigste in die Mitte; eigene Bestaetigungs-Karte, Meldungen oben rechts, Werteleiste ueberall, Statuslaempchen,
 // leere Zustaende fuehren weiter; Nachrichten wie ein Messenger; Handy: Panel-Reiter unten.
-import * as C from './crypto.js?v=13';
-import * as W from './wallet.js?v=9';
+import * as C from './crypto.js?v=14';
+import * as W from './wallet.js?v=10';
 import * as O from './omni.js?v=5';
 import { qrSvg } from './qr.js?v=1';
-// Die Heimat-Chain dieser Arcade (Kotia): Konto-Adressen in ihrer Form, Nachrichten mit ihrem Signatur-Praefix
+// Die Heimat ist ARCADE (Plan arcade-heimat): Konto-Adressen in ARCADE-Form, Signaturen mit dem v1-Praefix (/api/home)
 const HOME = await fetch('/api/home', { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
 C.setHome(HOME);
-const HU = (HOME && HOME.unit) || 'tPEP';                  // Einheit der Heimat-Chain (KOT)
-const HN = (HOME && HOME.name) || 'Pepecoin testnet';      // ihr Name
-const HREAL = !!(HOME && HOME.mainnet);                       // echtes Geld?
-const HMONEY = HREAL ? 'real money' : 'not real money';
-// Nachrichten und Schluessel gehen mit Kotia als Heimat auf ARCADE (tARC), alles andere auf die Heimat
-const unitOf = (offer) => (offer && (offer.chain === 'arctest' || (offer.tx && offer.tx.chain === 'arctest')) ? 'tARC' : HU);
+const HU = 'tARC';                 // Einheit der Heimat
+const HN = 'ARCADE';               // ihr Name
+const HMONEY = 'not real money';   // ARCADE ist ein Testnet
+const ACC = 'arctest';             // das Konto der Arcade in der Kettenliste (/api/wallets "account")
 
 const $ = (s) => document.querySelector(s);
 const P = { L: $('#L'), M: $('#M'), R: $('#R') };   // Inhalte der drei Panels
@@ -36,7 +34,7 @@ const store = {   // nur kleine Merker dieses Browsers (zuletzt geoeffnete Apps)
 };
 
 // Kettenabhaengige Aufrufe stellen das Laempchen (A4): gelingen sie -> synchron; 5xx / "baut noch auf" -> wird geholt
-const CHAINISH = /^\/(api\/(history|msgs|pay|message|key|faucet|send|claim|announce)|r\/)/;
+const CHAINISH = /^\/(api\/(history|msgs|pay|message|key|send|claim|announce)|r\/)/;
 async function api(path, body) {
   let r;
   try {
@@ -168,7 +166,7 @@ function ticker() {
     it.push('Play as a guest, no account needed');
   }
   if (appsCache) it.push(`Apps <b>${appsCache.length}</b>`);
-  it.push(HREAL ? `Network <b>${esc(HN)}</b> · own node, every block checked here` : 'Network <b>Pepecoin testnet</b> · borrowed via the Arcade mesh');
+  it.push(`Network <b>${HN}</b> · own node, every block checked here`);
   it.push('Keys stay in your browser');
   const row = it.map((x) => `<span>◆ ${x}</span>`).join('');
   $('#tk').innerHTML = row + row;   // doppelt: laeuft nahtlos
@@ -380,7 +378,7 @@ async function home() {
   const a = area();
   if (a === 'msgs') unread = 0;
   ({ wallet: walletArea, msgs: msgsArea, apps: appsArea, arcade: arcadeArea })[a]();
-  const sig = (m) => JSON.stringify([m.held, m.pending, m.confirmed, m.unconfirmed, m.faucet, m.msgkey, m.tag]);
+  const sig = (m) => JSON.stringify([m.held, m.pending, m.confirmed, m.unconfirmed, m.msgkey, m.tag]);
   let was = sig(me);
   timer = setInterval(async () => {
     if (document.hidden || document.querySelector('.ask') || busyNow) return;
@@ -408,7 +406,8 @@ let walletTab = 'hist';   // hist | coll
 let histFilter = 'all';   // all | in | out
 // Gewaehlte Kette und Adresse (User 2026-12-01): Dropdown fuer die Kette, darunter der Adresstyp (Legacy / Nested SegWit /
 // Native SegWit, wo die Kette SegWit hat). Konto, Mitte, Senden und Empfangen gelten fuer genau diese Adresse.
-let curChain = store.get('arcade-chain', 'test');
+// frueher hiess das Konto "test" (tPEP, heute nur noch leihbar): einmal auf ARCADE umstellen
+let curChain = ((c) => (c === 'test' ? ACC : c))(store.get('arcade-chain', ACC));
 let wallets = null;       // letzte Antwort von /api/wallets
 let chainParams = null;   // /api/chainparams
 // Testnet oder echtes Geld: sagt die Box je Kette ("testnet", aus TESTNETS in admin/src/wallets.rs); unbekannt = echtes Geld
@@ -422,9 +421,9 @@ function curType() {
   return types.includes(t) ? t : types[0];
 }
 const curAddr = () => (cw()?.addresses || []).find((a) => a.type === curType()) || null;
-const curUnit = () => cw()?.unit || cp()?.unit || (curChain === 'test' ? HU : '');
-// "test" (Legacy) ist die Konto-Adresse auf der Heimat (Kotia; frueher tPEP): dort Verlauf, Sammlung und Senden an @name wie bisher
-const isAccount = () => curChain === 'test' && curType() === 'legacy';
+const curUnit = () => cw()?.unit || cp()?.unit || (curChain === ACC ? HU : '');
+// ARCADE (Legacy) ist die Konto-Adresse: dort Verlauf, Sammlung und Senden an @name
+const isAccount = () => curChain === ACC && curType() === 'legacy';
 
 // Token (OmniLite) nur auf Litecoin-Testnet: zweiter Reiter der Muenzliste "Coins | Tokens" (omni.js, Plan v3 2026-12-06)
 const hasTokens = () => curChain === 'ltctest';
@@ -454,7 +453,7 @@ function coinTabs() {
 }
 
 function walletArea() {
-  if (curChain !== 'test' && wallets && !cw()) curChain = 'test';
+  if (curChain !== ACC && wallets && !cw()) curChain = ACC;
   const acc = isAccount();
   layout('wallet', ['Account', acc ? 'History' : 'Coins', 'Send'], 'L');
   P.L.innerHTML = `<div class="box" id="acctbox"><h2>Account</h2>
@@ -524,7 +523,7 @@ function drawChainSelect() {
   // Eigenes Menue mit 2 Ebenen (User 2026-12-02): Eigene Knoten / Geliehene Knoten, darin Mainnet / Testnet
   const sel = $('#chainsel');
   if (!sel) return;
-  const list = wallets?.wallets?.length ? wallets.wallets : [{ chain: 'test', name: HREAL ? `${HN} (Arcade account)` : 'Pepecoin Testnet', unit: HU, ready: true, total: me.confirmed, testnet: !HREAL }];
+  const list = wallets?.wallets?.length ? wallets.wallets : [{ chain: ACC, name: `${HN} (Arcade account)`, unit: HU, ready: true, total: me.confirmed, testnet: true }];
   const bal = (w) => (w.needs_unlock ? 'unlock' : w.total != null && (w.ready || w.total || (w.addresses || []).some((x) => x.confirmed != null)) ? `${pep(w.total)} ${w.unit}` : w.source === 'borrowed' ? 'being read …' : '…');
   const cur = list.find((w) => w.chain === curChain) || list[0];
   const item = (w) => `<button type="button" role="option" class="csel-item${w.chain === cur.chain ? ' on' : ''}" aria-selected="${w.chain === cur.chain}" data-chain="${esc(w.chain)}"><span>${esc(w.name)}</span><span class="csel-bal">${esc(bal(w))}</span></button>`;
@@ -629,8 +628,8 @@ function firstSteps() {
   const bal = me.confirmed + me.unconfirmed;
   const opened = store.get('arcade-recent-apps', []).length > 0;
   const steps = [
-    { done: bal > 0 || !!me.faucet, t: 'Get coins', how: !me.faucet && bal === 0 && me.faucet_amount > 0 ? 'faucet' : 'copy' },
-    { done: !!me.held, t: `Claim @${me.held || (me.pending && me.pending.tag) || me.tag}`, wait: !!me.pending, how: 'claim', need: me.arc ? me.arc.confirmed > 0 : bal > 0 },
+    { done: bal > 0, t: 'Get coins', how: 'copy' },
+    { done: !!me.held, t: `Claim @${me.held || (me.pending && me.pending.tag) || me.tag}`, wait: !!me.pending, how: 'claim', need: me.confirmed > 0 },
     { done: !!me.msgkey, t: 'Turn on messenger', how: 'msgs' },
     { done: opened, t: 'Open your first app', how: 'apps' },
   ];
@@ -638,14 +637,11 @@ function firstSteps() {
   const n = steps.filter((s) => s.done).length;
   el.innerHTML = `<div class="box"><h2>First steps <span class="muted small">${n} of ${steps.length}</span></h2><ol class="steps">${steps.map((s, i) => `<li class="${s.done ? 'done' : s.wait ? 'wait' : ''}">
       <span class="ck" aria-hidden="true">${s.done ? '✓' : i + 1}</span><span class="st">${esc(s.t)}${s.wait ? ' <span class="tag wait">in progress</span>' : ''}</span>
-      ${s.done || s.wait ? '' : `<button type="button" class="alt sm" data-how="${s.how}" ${s.how === 'claim' && !s.need ? `disabled title="${me.arc ? `Names live on the ARCADE chain: send some tARC to ${esc(me.arc.address)} (the same key) first` : 'Get coins first'}"` : ''}>${{ faucet: `Starter coins (${esc(me.faucet_amount)} ${HU})`, copy: 'Copy address', claim: 'Claim', msgs: 'Go to messages', apps: 'Go to apps' }[s.how]}</button>`}</li>`).join('')}</ol></div>`;
+      ${s.done || s.wait ? '' : `<button type="button" class="alt sm" data-how="${s.how}" ${s.how === 'claim' && !s.need ? `disabled title="Names live on the ARCADE chain: get some tARC first (they must be in a block)"` : ''}>${{ copy: 'Copy address', claim: 'Claim', msgs: 'Go to messages', apps: 'Go to apps' }[s.how]}</button>`}</li>`).join('')}</ol></div>`;
   el.querySelectorAll('button[data-how]').forEach((b) => {
     b.onclick = async () => {
       const box = b.closest('.box');
-      if (b.dataset.how === 'faucet') {
-        busy(b, true);
-        try { await api('/api/faucet', {}); toast('Starter coins on the way – they arrive with the next block.'); setTimeout(home, 3000); } catch (e) { msg(box, e.message); busy(b, false); }
-      } else if (b.dataset.how === 'copy') copy(me.address, b);
+      if (b.dataset.how === 'copy') copy(me.address, b);
       else if (b.dataset.how === 'claim') claim(me.tag, b);
       else location.hash = b.dataset.how;
     };
@@ -893,7 +889,7 @@ function drawHistory() {
   const el = $('#hist');
   if (!el || !histRows) return;
   if (!histRows.length) {
-    el.innerHTML = `<div class="empty"><p>Nothing has happened yet.</p><p class="muted">${me.faucet ? 'Share your address or your @name, and the first incoming coins show up here.' : 'Get your starter coins (left, “First steps”) or share your address.'}</p>
+    el.innerHTML = `<div class="empty"><p>Nothing has happened yet.</p><p class="muted">Share your address or your @name, and the first incoming coins show up here.</p>
       <div class="row"><button type="button" class="alt" id="hcopy">Copy address</button></div></div>`;
     $('#hcopy').onclick = (e) => copy(me.address, e.target);
     return;
@@ -1025,7 +1021,7 @@ async function arcadeArea() {
     <div class="box"><h2>This arcade</h2>
       <div class="kv"><b>Address</b><span class="mono">${esc(location.host)}</span>
       <b>System</b><span>ArcadeOS</span>
-      <b>Network</b><span>${HREAL ? `${esc(HN)} · own node, every block checked here` : "Pepecoin testnet · borrowed via the Arcade mesh, every block checked here"}</span>
+      <b>Network</b><span>${HN} · own node, every block checked here</span>
       <b>Apps</b><span id="arcapps">…</span></div></div>`;
   P.R.innerHTML = `<div class="box" id="pwbox"><h2>Change password</h2>
       <p class="muted">Your wallet is re-encrypted here in the browser with the new password. Your 12 words stay the same.</p>
@@ -1142,8 +1138,8 @@ async function unlock(box, why = 'To sign, I need your password once more:') {
 async function signAndSend(box, offer, what, lines = [], note = '') {
   const own = offer.tx.inputs[0].script;
   const spent = offer.tx.inputs.reduce((a, i) => a + i.amount, 0) - offer.tx.outputs.filter((o) => o.script === own).reduce((a, o) => a + o.value, 0);
-  const u = unitOf(offer), real = u === HU && HREAL;
-  const rows = [...lines, ['Fee', `${pep(offer.tx.fee)} ${u}`], ['Total', `${pep(spent)} ${u}${real ? ' (real money)' : ' (Testnet)'}`]];
+  if (offer.tx.chain !== ACC) throw new Error('The offer is not on ARCADE – nothing sent.');
+  const rows = [...lines, ['Fee', `${pep(offer.tx.fee)} ${HU}`], ['Total', `${pep(spent)} ${HU} (Testnet)`]];
   if (note) rows.push(['Note', note]);
   if (!await confirmCard(box, what, rows)) { msg(box, 'Cancelled.', 'muted'); return null; }
   const hex = C.signTx(offer.tx, acct);
@@ -1158,9 +1154,8 @@ async function claim(tag, btn) {
     msg(box, 'Building the transaction …', 'wait');
     const offer = await api('/api/claim', { tag });
     msg(box, '', 'muted');
-    const cu = unitOf(offer), creal = cu === HU && HREAL;
-    const crow = [['Fee', `${pep(offer.tx.fee)} ${cu}${creal ? ' (real money)' : ' (Testnet)'}`]];
-    if (cu === 'tARC') crow.unshift(['Chain', `ARCADE – names live there for the whole network (paid from ${offer.tx.from}, the same key)`]);
+    if (offer.tx.chain !== ACC) throw new Error('The offer is not on ARCADE – nothing sent.');
+    const crow = [['Chain', 'ARCADE – names live there for the whole network'], ['Fee', `${pep(offer.tx.fee)} ${HU} (Testnet)`]];
     if (!await confirmCard(box, `Claim @${offer.tag}?`, crow, 'Claim')) { busy(btn, false); return msg(box, 'Cancelled.', 'muted'); }
     const hex = C.signTx(offer.tx, acct);
     await api('/api/send', { offer: offer.offer, hex });
@@ -1170,7 +1165,7 @@ async function claim(tag, btn) {
 }
 
 // ------------------------------------------------------------------ C: Nachrichten wie ein Messenger – Conversations · Chat + Schreiben · Gegenueber
-// Nachrichten liegen verschluesselt auf der Chain (Kotia als Heimat: ARCADE, bezahlt in tARC; sonst Pepecoin Testnet). Der Browser probiert jede, ob sie an dich geht;
+// Nachrichten liegen verschluesselt auf der Chain (auf ARCADE, der Heimat, bezahlt in tARC). Der Browser probiert jede, ob sie an dich geht;
 // die Box sieht nie, was drinsteht oder an wen. Gesendetes zeigt die eigene Kopie IN DER CHAIN (an den eigenen Schluessel,
 // wie arcade-v1); weder die Box noch der Browser speichern Kopien (User 2026-12-01). Alte Browser-Kopien werden geloescht.
 try { Object.keys(localStorage).filter((k) => k.startsWith('arcade-sent:')).forEach((k) => localStorage.removeItem(k)); } catch { /* egal */ }
@@ -1208,8 +1203,8 @@ function allMessages() {
 
 async function msgsArea() {
   layout('msgs', ['Conversations', 'Chat', 'Contact'], conv ? 'M' : 'L');
-  // Kotia als Heimat: Nachrichten kosten tARC auf der ARCADE-Adresse desselben Schluessels (me.arc)
-  const bal = me.arc ? me.arc.confirmed : me.confirmed + me.unconfirmed;
+  // Nachrichten kosten tARC auf der Konto-Adresse (ARCADE)
+  const bal = me.confirmed + me.unconfirmed;
   const mk = msgKey(me);
   if (!mk) {
     P.L.innerHTML = '<div class="box"><h2>Conversations</h2><p class="muted">Visible once opened.</p></div>';
@@ -1228,7 +1223,7 @@ async function msgsArea() {
       <div id="towrap"><label for="to">To</label><div class="at"><input id="to" autocapitalize="none" spellcheck="false" placeholder="name"></div><p class="msg muted small" id="tom"></p></div>
       <label for="tx" class="sr">Message</label><textarea id="tx" rows="3" maxlength="7000" placeholder="Write a message …"></textarea>
       <div class="row"><button type="button" id="snd" ${bal > 0 ? '' : 'disabled'}>Send</button><span class="muted small grow">Encrypted on the chain; only the recipient can read it. Small testnet fee.</span></div>
-      ${bal > 0 ? '' : me.arc ? `<p class="muted small">Messages are written on the ARCADE chain. To send you need some tARC on <code>${esc(me.arc.address)}</code> (the same key as your account).</p>` : '<p class="muted small">To send you need some coins (Wallet → First steps).</p>'}</div>`;
+      ${bal > 0 ? '' : '<p class="muted small">Messages are written on the ARCADE chain. To send you need some tARC (Wallet → First steps).</p>'}</div>`;
   P.R.innerHTML = `<div id="peer"></div>
     <div class="box" id="annbox"><h2>Messenger</h2>${on ? `<p class="msg ok">On – your key is published${me.msgkey ? ` (block ${esc(me.msgkey.height)})` : ''}.</p>`
       : `${me.msgkey ? '<p class="msg wait">A different messenger key is published for your address (e.g. from another arcade). This browser cannot read messages sent to the old one.</p>'

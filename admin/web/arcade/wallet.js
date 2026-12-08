@@ -13,7 +13,7 @@
 // Signieren: Legacy wie bisher (crypto.js signTx, mit Kotias Zeitfeld); SegWit nach BIP143 (Signatur-Hash) und BIP144
 // (Serialisierung mit Witness). Die Box prueft danach, dass es die angebotene Transaktion ist; ungueltige Signaturen nimmt
 // der Knoten nicht an (es geht also nichts verloren, es kommt nur ein Fehler).
-import * as C from './crypto.js?v=13';
+import * as C from './crypto.js?v=14';
 
 export const TYPES = ['legacy', 'nested', 'native'];
 export const TYPE_NAMES = { legacy: 'Legacy', nested: 'Nested SegWit', native: 'Native SegWit', taproot: 'Taproot' };
