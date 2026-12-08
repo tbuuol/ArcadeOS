@@ -13,7 +13,7 @@
 //! eine Arcade eine Regel-Version an, die dieser Knoten nicht kennt, warnt er (Plan Schritt 8): Log + status.
 //! Wer in einer Stunde STRIKES Bloecke schickt, die die Regeln brechen, wird eine Stunde nicht gehoert.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{channel, Sender};
@@ -93,6 +93,8 @@ static WRITER: Mutex<Option<UnixStream>> = Mutex::new(None);
 static UPDATE: Mutex<Option<(u32, u64)>> = Mutex::new(None);
 /// Arcades mit einem zu alten Protokoll (ihre Rahmen werden nicht genommen)
 static OUTDATED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+/// Die Regel-Folge, die jede Arcade in ihren ac-Rahmen nennt ("rules": [[Version, ab Block], ...]), zuletzt gehoert
+static PEER_RULES: Mutex<BTreeMap<String, Vec<(u32, u64)>>> = Mutex::new(BTreeMap::new());
 
 fn mesh() -> MutexGuard<'static, Mesh> {
     MESH.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
@@ -256,6 +258,16 @@ fn speaks(peer: &str, head: &Value) -> bool {
         return false;
     }
     OUTDATED.lock().unwrap_or_else(|e| e.into_inner()).remove(peer);
+    let theirs: Vec<(u32, u64)> = head["rules"].as_array().into_iter().flatten().filter_map(|r| Some((r[0].as_u64()? as u32, r[1].as_u64()?))).collect();
+    if !theirs.is_empty() {
+        let mut pr = PEER_RULES.lock().unwrap_or_else(|e| e.into_inner());
+        if pr.get(peer) != Some(&theirs) {
+            if lags(&theirs, &def().net.rules, u64::MAX) {
+                eprintln!("arcnode: {} follows older ARCADE rules {:?} (ours {:?}): its blocks from the newer rules on are another chain, it does not hold back \"synced\"", short(peer), theirs, def().net.rules);
+            }
+            pr.insert(peer.to_string(), theirs);
+        }
+    }
     if let Some(n) = newer_rules(head) {
         let mut u = UPDATE.lock().unwrap_or_else(|e| e.into_inner());
         if u.is_none_or(|c| n.1 < c.1) {
@@ -264,6 +276,17 @@ fn speaks(peer: &str, head: &Value) -> bool {
         }
     }
     true
+}
+
+/// Die Regel-Version einer Folge fuer den Block auf `height` (wie arcade-arc Net::rules_at)
+fn version_at(rules: &[(u32, u64)], height: u64) -> u32 {
+    rules.iter().filter(|(_, from)| *from <= height).max_by_key(|(_, from)| *from).map_or(1, |(v, _)| *v)
+}
+
+/// Folgt eine Arcade mit dieser Regel-Folge bis `height` einer aelteren Regel als wir? Dann sind ihre Bloecke ab dort
+/// eine andere Kette (z.B. 2026-12-08: zwei Arcades ohne Version 9 ab Block 13000).
+fn lags(theirs: &[(u32, u64)], ours: &[(u32, u64)], height: u64) -> bool {
+    ours.iter().filter(|(_, from)| *from <= height).any(|(_, from)| version_at(theirs, *from) < version_at(ours, *from))
 }
 
 /// Die frueheste angekuendigte Regel-Version, die dieser Knoten nicht kennt
@@ -300,9 +323,14 @@ pub fn summary() -> (bool, usize, usize, Option<u64>) {
 pub fn caught_up(ours: u64) -> bool {
     let m = mesh();
     let now = Instant::now();
-    let counts = |p: &&Peer| p.ignored_until.is_none_or(|t| now >= t) && p.off_rules.is_none_or(|t| t.elapsed() >= TOLD_FOR);
-    let behind = m.peers.iter().filter(|(_, p)| counts(p)).any(|(k, p)| m.linked.contains(k) && p.wants.is_some())
-        || m.peers.values().filter(counts).filter_map(|p| p.told_height).any(|(h, t)| t.elapsed() < TOLD_FOR && h > ours + 3);
+    // Arcades auf aelteren Regeln (ihre genannte Regel-Folge, bis zum naechsten Block) zaehlen nicht: ihr Kopf liegt auf
+    // einer anderen Kette, die dieser Knoten nie nimmt (sonst hiesse er nie "synchron")
+    let ours_rules = &def().net.rules;
+    let pr = PEER_RULES.lock().unwrap_or_else(|e| e.into_inner());
+    let other = |k: &str| pr.get(k).is_some_and(|r| lags(r, ours_rules, ours + 1));
+    let counts = |p: &Peer| p.ignored_until.is_none_or(|t| now >= t) && p.off_rules.is_none_or(|t| t.elapsed() >= TOLD_FOR);
+    let behind = m.peers.iter().filter(|(k, p)| counts(p) && !other(k)).any(|(k, p)| m.linked.contains(k) && p.wants.is_some())
+        || m.peers.iter().filter(|(k, p)| counts(p) && !other(k)).filter_map(|(_, p)| p.told_height).any(|(h, t)| t.elapsed() < TOLD_FOR && h > ours + 3);
     !behind && m.peers.values().any(|p| p.heard)
 }
 
@@ -799,6 +827,21 @@ fn tick(peer: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arcades_on_older_rules_are_another_chain() {
+        let ours = [(1, 0), (8, 12000), (9, 13000)];
+        let old = [(1, 0), (8, 12000)];
+        // vor Block 13000 dieselbe Kette, ab 13000 nicht mehr
+        assert!(!lags(&old, &ours, 12999));
+        assert!(lags(&old, &ours, 13000));
+        assert!(lags(&old, &ours, 13052));
+        // gleiche Folge, oder eine mit einer neueren Version obendrauf: dieselbe Kette
+        assert!(!lags(&ours, &ours, 13052));
+        assert!(!lags(&[(1, 0), (8, 12000), (9, 13000), (10, 20000)], &ours, 13052));
+        assert_eq!(version_at(&ours, 12999), 8);
+        assert_eq!(version_at(&ours, 13000), 9);
+    }
 
     #[test]
     fn frames_carry_our_chain_and_rules() {
