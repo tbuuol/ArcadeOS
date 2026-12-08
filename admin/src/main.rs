@@ -552,6 +552,7 @@ fn status(app: &App) -> Resp {
         "pending": admin["pending"],
         "owner": admin["owner"],
         "source": chain::status(),
+        "arcade": arc::status(),
     }))
 }
 

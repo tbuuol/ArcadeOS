@@ -55,6 +55,7 @@ const savedVault = () => { try { return JSON.parse(localStorage.getItem(VAULT) |
 async function refresh() {
   try { S = await api('/status'); } catch (e) { view.innerHTML = `<div class="box"><p class="msg err">Box nicht erreichbar: ${esc(e.message)}</p></div>`; return; }
   C.setHome(S.home);   // Adressen und Signaturen in der Form der Heimat-Chain (Kotia: K…, "kotia Signed Message")
+  arcBanner();
   $('#foot').textContent = `${S.version} · Knoten ${S.node_id ? S.node_id.slice(0, 12) + '…' : '?'} · ${(S.home && S.home.name) || 'Pepecoin-Testnet'} Block ${S.chain ? S.chain.blocks : '?'}`;
   render();
 }
@@ -256,10 +257,25 @@ function sw(id, on, disabled = false) {
   return `<label class="sw"><input type="checkbox" id="${esc(id)}" ${on ? 'checked' : ''} ${disabled ? 'disabled' : ''}><span></span></label>`;
 }
 
+// ARCADE: der eigene Knoten (arcnode). Banner ueber allem, wenn er nicht antwortet oder andere Arcades schon neuere
+// Regeln sprechen (dann braucht diese Box ein Update, VOR dem angekuendigten Block)
+function arcBanner() {
+  const a = S.arcade || {}, n = a.node, u = n && n.rules && n.rules.update;
+  let h = '';
+  if (u) h = `<div class="box warnbox"><h2>ARCADE: Regel-Update nötig</h2><p>Andere Arcades sprechen Regel-Version ${nf(u.version)} ab Block ${nf(u.from_block)} (noch ${nf(u.blocks_left)} Blöcke). Der Knoten dieser Box kennt bis Version ${nf(n.rules.known)} und bleibt ab diesem Block stehen, bis die Box ein Update hat.</p></div>`;
+  else if (!n) h = `<div class="box warnbox"><p>ARCADE-Knoten nicht erreichbar${a.error ? ': ' + esc(a.error) : ''} – ARCADE-Wallet, Namen und Apps warten auf ihn.</p></div>`;
+  setHtml('arcban', h);
+}
+
 function nodeInfo(n) {
   if (!n || !n.running) return '<span class="bad">kein Knoten hier erreichbar</span>';
-  if (!n.synced) return `<span class="warn">Knoten synchronisiert noch · Block ${nf(n.blocks)} von ${nf(n.headers)}</span>`;
-  return `<span class="ok">Knoten läuft · synchron · Block ${nf(n.blocks)}</span>`;
+  // nur ARCADE (arcnode) nennt Arcades, Regel-Warnung und worauf ein Zweig wartet
+  const peers = n.peers != null ? ` · ${nf(n.peers)} Arcade${n.peers === 1 ? '' : 's'} sprechen ARCADE` : '';
+  const arc = n.rules_update ? ` · <span class="bad">Regel-Update nötig: Version ${nf(n.rules_update.version)} ab Block ${nf(n.rules_update.from_block)}</span>` : '';
+  const wait = n.waiting ? ` · <span class="warn">wartet: ${esc(n.waiting)}</span>` : '';
+  const more = `${peers}${arc}${wait}`;
+  if (!n.synced) return `<span class="warn">Knoten synchronisiert noch · Block ${nf(n.blocks)} von ${nf(n.headers)}</span>${more}`;
+  return `<span class="ok">Knoten läuft · synchron · Block ${nf(n.blocks)}</span>${more}`;
 }
 
 // Chains-Reiter: einmal aufbauen; danach frischt EIN Timer nur an Ort und Stelle auf (kein "Lade …", Schalter, Eingaben
