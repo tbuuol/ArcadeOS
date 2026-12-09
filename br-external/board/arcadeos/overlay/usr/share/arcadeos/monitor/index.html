@@ -874,8 +874,9 @@ function buildChains(d) {
       `<span class="sub">${esc(sub)}</span></div>`;
   };
   // ARCADE-Knoten (arcnode, eigenes Programm): eine eigene Zeile "ARC", dieselbe Kachel wie die chaind-Ketten
-  // (dieselbe Funktion `tile`): synchronisiert er noch, "init" mit den Bloecken bis zur Hoehe des Netzes; ist er
-  // synchron, "synchron" mit vollem Index (er traegt jeden Block beim Annehmen ein). Eine angekuendigte Regel-Version,
+  // (dieselbe Funktion `tile`) mit der Phase, die arcnode meldet (wie chaind): "init" nur beim ersten Sync, "live",
+  // solange er Bloecke nachholt, "synchron" an der Spitze mit vollem Index (er traegt jeden Block beim Annehmen ein).
+  // Alter arcnode ohne Phase: aus "synced" wie bisher. Eine angekuendigte Regel-Version,
   // die er nicht kennt, faerbt sie rot und kommt einmal ins Protokoll (die Box braucht dann ein Update VOR dem
   // genannten Block). Fehlt der Block (alter Sammler), keine Zeile.
   const arcNet = (a) => {
@@ -884,9 +885,10 @@ function buildChains(d) {
     if (!a.configured || !a.up) return n;
     if (a.starting) { n.state = { starting: true }; return n; }
     const net = Math.max(+a.net || 0, +a.height || 0), pct = clamp(+a.pct || 0, 0, 100);
-    n.state = a.synced
-      ? { stage: 'synchron', blocks: a.height, indexed: a.height, net, bpct: 100, ipct: 100 }
-      : { stage: 'init', phase: 'blocks', headers: net, blocks: a.height, net, hpct: 100, bpct: pct };
+    const stage = a.stage === 'init' || a.stage === 'live' || a.stage === 'synchron' ? a.stage : (a.synced ? 'synchron' : 'init');
+    n.state = stage === 'init'
+      ? { stage: 'init', phase: 'blocks', headers: net, blocks: a.height, net, hpct: 100, bpct: pct }
+      : { stage, blocks: a.height, indexed: a.height, net, bpct: stage === 'synchron' ? 100 : pct, ipct: 100 };
     if (a.update) {
       n.state.alarm = 'Regel-Update';
       n.state.alarm_sub = `Version ${a.update.version} ab Block ${a.update.from_block} · Update nötig`;

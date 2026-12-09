@@ -331,7 +331,7 @@ pub fn call(method: &str, p: &Value) -> R {
         "getblockchaininfo" => {
             let s = status();
             Ok(json!({"chain": NET, "blocks": s["height"], "headers": s["net_height"], "bestblockhash": s["tip"],
-                      "initialblockdownload": s["synced"] != true, "verificationprogress": s["percent"].as_f64().unwrap_or(0.0) / 100.0}))
+                      "initialblockdownload": s["stage"] == "init", "verificationprogress": s["percent"].as_f64().unwrap_or(0.0) / 100.0}))
         }
         // ein Blob: [kennung, holen?] -> {id, len, kind, gz, class, height, hex}; mit holen=true von den Arcades geholt,
         // wenn er hier fehlt (bis 60 s)
@@ -368,6 +368,36 @@ fn disk_bytes(st: &State) -> u64 {
     b
 }
 
+/// Die Phase wie bei chaind (core/src/module.rs Stage): `init` nur beim ersten Sync, bis dieser Knoten zum ersten Mal
+/// an der Spitze war (dann bleibt die Datei `live` im Datenverzeichnis, auch ueber Neustarts); danach `live`, solange er
+/// Bloecke nachholt (z.B. einen neuen Block, den eine Arcade gerade angekuendigt hat), und `synchron` an der Spitze.
+/// Einen eigenen Index-Lauf gibt es hier nicht: jeder Block wird beim Annehmen eingetragen, Spitze = Index fertig.
+pub fn stage_of(live: bool, synced: bool) -> &'static str {
+    if !live {
+        "init"
+    } else if synced {
+        "synchron"
+    } else {
+        "live"
+    }
+}
+
+static LIVE: Mutex<Option<bool>> = Mutex::new(None);
+
+/// Ob der erste Sync vorbei ist; mit `synced` zum ersten Mal an der Spitze: merken (Datei `live` in `dir`)
+fn reached_live(dir: &std::path::Path, synced: bool) -> bool {
+    let mut l = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let f = dir.join("live");
+    let live = l.get_or_insert_with(|| f.exists());
+    if !*live && synced {
+        if let Err(e) = std::fs::write(&f, b"1\n") {
+            eprintln!("arcnode: {}: {e}", f.display());
+        }
+        *live = true;
+    }
+    *live
+}
+
 pub fn status() -> Value {
     let d = def();
     let st = node::st();
@@ -376,11 +406,12 @@ pub fn status() -> Value {
     let (meshd, linked, peers, told) = crate::mesh::summary();
     let net_height = told.unwrap_or(height).max(height);
     let synced = crate::mesh::caught_up(height);
+    let stage = stage_of(reached_live(&st.store.dir, synced), synced);
     let percent = if net_height == 0 { 100.0 } else { (height as f64 * 100.0 / net_height as f64 * 100.0).floor() / 100.0 };
     let update = crate::mesh::rules_update();
     json!({
         "chain": NET, "height": height, "tip": tip.id.to_hex(), "time": tip_time(&st.chain),
-        "net_height": net_height, "synced": synced, "percent": percent,
+        "net_height": net_height, "synced": synced, "stage": stage, "percent": percent,
         "meshd": meshd, "linked": linked, "peers": peers, "outdated_peers": crate::mesh::outdated(),
         "mempool": {"txs": st.pool.len(), "bytes": st.pool.bytes()}, "waiting_blob_bytes": crate::blobs::waiting_bytes(),
         "disk_bytes": disk_bytes(&st), "txs_indexed": st.index.txs(),
@@ -398,6 +429,23 @@ fn tip_time(chain: &ArcChain) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// init nur vor dem ersten Mal an der Spitze; danach ein neuer Block = live, nie wieder init
+    #[test]
+    fn stage_init_only_before_the_first_sync() {
+        assert_eq!(stage_of(false, false), "init");
+        assert_eq!(stage_of(true, false), "live");
+        assert_eq!(stage_of(true, true), "synchron");
+        let dir = std::env::temp_dir().join(format!("arcnode-stage-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        *LIVE.lock().unwrap() = None;
+        assert!(!reached_live(&dir, false));
+        assert!(reached_live(&dir, true));
+        assert!(reached_live(&dir, false), "ein neuer Block danach: live, nicht init");
+        *LIVE.lock().unwrap() = None;
+        assert!(reached_live(&dir, false), "nach einem Neustart aus der Datei");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn addresses_and_scripts_go_both_ways() {

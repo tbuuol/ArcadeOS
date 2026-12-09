@@ -1,5 +1,5 @@
---- a.html	2026-12-01 19:30:56.738413316 +0000
-+++ b.html	2026-12-01 19:30:56.738413316 +0000
+--- a.html	2026-12-09 13:38:15.694937022 +0000
++++ b.html	2026-12-09 13:38:15.694937022 +0000
 @@ -185,7 +185,10 @@
  }
  
@@ -265,7 +265,7 @@
      const optional = (sv.proc === 'wpa_supplicant' && !wifiOn) || (sv.proc === 'meshd' && !d.mesh.running && !sv.up);
      const cls = sv.up ? '' : optional ? 'o' : 'a';
      if (cls === 'a') down++;
-@@ -720,15 +810,73 @@
+@@ -720,15 +810,102 @@
      else if (sy) {
        const pct = clamp(+sy.pct || 0, 0, 100);
        more = ' sync' + (sy.ibd ? ' ibd' : '');
@@ -292,6 +292,7 @@
 +// Ketten des chaind: eine Zeile je Kette (Kuerzel, Kachel Mainnet, Kachel Testnet). Init: gelb die Blockkoepfe,
 +// gruen darueber die Bloecke auf der Platte (je bis zur Hoehe des Netzes); Live: die Bloecke sind da, der Strich unten
 +// ist der Index des Moduls; Synchron: alles fertig und aktuell. Die Zahlen stehen im Tooltip.
++let arcWarned = null;   // die Regel-Version, die schon im Protokoll steht
 +function buildChains(d) {
 +  const rows = arr(d.chains);
 +  if (!rows.length) { $('#chainBox').hidden = true; return 0; }
@@ -301,7 +302,8 @@
 +    const s = n.state || {};
 +    let cls = '', stt = '', sub = '', attrs = '', tip = '';
 +    if (!n.configured) { cls = 'o'; stt = 'aus'; sub = 'nicht eingerichtet'; }
-+    else if (!n.up) { cls = 'a'; stt = 'gestoppt'; sub = 'chaind läuft nicht'; down++; }
++    else if (!n.up) { cls = 'a'; stt = 'gestoppt'; sub = `${n.proc || 'chaind'} läuft nicht`; down++; }
++    else if (s.alarm) { cls = 'a'; stt = esc(s.alarm); sub = s.alarm_sub || ''; down++; }
 +    else if (s.starting) { cls = 'w'; stt = 'startet'; }
 +    else if (s.norpc) { cls = 'w'; stt = 'kein RPC'; sub = 'rpc= fehlt'; }
 +    else if (s.stage === 'init') {
@@ -332,8 +334,35 @@
 +    return `<div class="sector ctile ${cls}"${attrs}${title}><i class="dot"></i><span class="nm">${esc(n.label)}</span><span class="stt">${stt}</span>` +
 +      `<span class="sub">${esc(sub)}</span></div>`;
 +  };
-+  $('#chainTiles').innerHTML = rows.map(r => `<div class="cname">${esc(r.tab)}</div>` + arr(r.nets).map((n, _, all) => tile(n, all.length === 1)).join('')).join('');
-+  const conf = rows.flatMap(x => arr(x.nets)).filter(n => n.configured);
++  // ARCADE-Knoten (arcnode, eigenes Programm): eine eigene Zeile "ARC", dieselbe Kachel wie die chaind-Ketten
++  // (dieselbe Funktion `tile`) mit der Phase, die arcnode meldet (wie chaind): "init" nur beim ersten Sync, "live",
++  // solange er Bloecke nachholt, "synchron" an der Spitze mit vollem Index (er traegt jeden Block beim Annehmen ein).
++  // Alter arcnode ohne Phase: aus "synced" wie bisher. Eine angekuendigte Regel-Version,
++  // die er nicht kennt, faerbt sie rot und kommt einmal ins Protokoll (die Box braucht dann ein Update VOR dem
++  // genannten Block). Fehlt der Block (alter Sammler), keine Zeile.
++  const arcNet = (a) => {
++    const n = { label: 'Testnet', name: 'arcnode', proc: 'arcnode', configured: !!a.configured, up: !!a.up };
++    if (!a.up && a.disabled) n.configured = false;
++    if (!a.configured || !a.up) return n;
++    if (a.starting) { n.state = { starting: true }; return n; }
++    const net = Math.max(+a.net || 0, +a.height || 0), pct = clamp(+a.pct || 0, 0, 100);
++    const stage = a.stage === 'init' || a.stage === 'live' || a.stage === 'synchron' ? a.stage : (a.synced ? 'synchron' : 'init');
++    n.state = stage === 'init'
++      ? { stage: 'init', phase: 'blocks', headers: net, blocks: a.height, net, hpct: 100, bpct: pct }
++      : { stage, blocks: a.height, indexed: a.height, net, bpct: stage === 'synchron' ? 100 : pct, ipct: 100 };
++    if (a.update) {
++      n.state.alarm = 'Regel-Update';
++      n.state.alarm_sub = `Version ${a.update.version} ab Block ${a.update.from_block} · Update nötig`;
++      if (arcWarned !== a.update.version) {
++        arcWarned = a.update.version;
++        addLog(`Regel-Version ${a.update.version} ab Block ${a.update.from_block} angekündigt – diese Box braucht ein Update`, 'ARCADE', true);
++      }
++    }
++    return n;
++  };
++  const arcRow = d.arcnode ? [{ tab: 'ARC', nets: [arcNet(d.arcnode)] }] : [];
++  $('#chainTiles').innerHTML = rows.concat(arcRow).map(r => `<div class="cname">${esc(r.tab)}</div>` + arr(r.nets).map((n, _, all) => tile(n, all.length === 1)).join('')).join('');
++  const conf = rows.concat(arcRow).flatMap(x => arr(x.nets)).filter(n => n.configured);
 +  $('#chainCode').textContent = `${conf.filter(n => n.up).length}/${conf.length}`;
 +  return down;
 +}
@@ -341,7 +370,7 @@
  /* ---------------------------------------------------------------- canvases helpers */
  const dpr = Math.min(2, window.devicePixelRatio || 1);
  // Groesse der Canvas nicht in jedem Bild abfragen (getBoundingClientRect erzwingt ein Layout mitten in der
-@@ -776,50 +924,116 @@
+@@ -776,50 +953,116 @@
  
  /* ---------------------------------------------------------------- city map */
  const mapC = $('#map'), mctx = mapC.getContext('2d');
@@ -446,8 +475,13 @@
 -    ctx.stroke();
 -    ctx.restore();
 +    ctx.beginPath(); cityPier(i).poly.forEach(([x, r], j) => ctx[j ? 'lineTo' : 'moveTo'](...pierPoint(i, x, r, R))); ctx.closePath(); draw();
-+  }
-+}
+   }
+-  ctx.beginPath(); ctx.arc(0, 0, R * .18, 0, Math.PI * 2); ctx.stroke();
+-  ctx.beginPath(); ctx.arc(0, 0, R * .08, 0, Math.PI * 2); ctx.fill();
+-  ctx.restore();
+ }
+-// Was sich auf der Karte nicht bewegt (Ringe, Gitter, Stadt mit Leuchten), einmal je Groesse/Theme
+-// vorzeichnen: shadowBlur ist teuer und muss nicht 30-mal pro Sekunde neu gerechnet werden.
 +// Umriss der ganzen Stadt: alle Teilflaechen dick umranden, dann ihr Inneres wegnehmen; uebrig bleibt nur der aeussere
 +// Rand. Dazu eine zarte Flaeche. Beides auf Hilfs-Canvas, einmal je Groesse/Theme.
 +function drawCityBorder(x, w, h, R) {
@@ -474,20 +508,15 @@
 +      ? [[0, .45], [-.15, .575], [.15, .575], [0, .62], [0, .74], [0, .87]]
 +      : [[0, .40], [-.12, .505], [.12, .505], [0, .60], [0, .68]];
 +    for (const [px, pr] of spots) dot(...pierPoint(i, px, pr, R), .013, .55);
-   }
--  ctx.beginPath(); ctx.arc(0, 0, R * .18, 0, Math.PI * 2); ctx.stroke();
--  ctx.beginPath(); ctx.arc(0, 0, R * .08, 0, Math.PI * 2); ctx.fill();
--  ctx.restore();
++  }
 +  x.restore();
- }
--// Was sich auf der Karte nicht bewegt (Ringe, Gitter, Stadt mit Leuchten), einmal je Groesse/Theme
--// vorzeichnen: shadowBlur ist teuer und muss nicht 30-mal pro Sekunde neu gerechnet werden.
++}
 +// Was sich auf der Karte nicht bewegt (Stadtgrenze, Gebaeude), einmal je Groesse/Theme vorzeichnen:
 +// shadowBlur ist teuer und muss nicht 30-mal pro Sekunde neu gerechnet werden.
  let mapStatic = null;
  function mapStaticLayer(w, h, R) {
    const key = `${w}x${h}|${C.pri}`;
-@@ -827,14 +1041,9 @@
+@@ -827,14 +1070,9 @@
    const c = document.createElement('canvas'); c.width = w; c.height = h;
    const x = c.getContext('2d');
    x.translate(w / 2, h / 2);
@@ -505,7 +534,7 @@
    mapStatic = { key, c };
    return c;
  }
-@@ -925,21 +1134,45 @@
+@@ -925,21 +1163,45 @@
  el('line', { class: 'sweepline', x1: 0, y1: 0, x2: 0, y2: -180 }, sweep);
  // Radarpunkte: HTML mit Leuchten (box-shadow); hell, wenn der Strahl vorbeikommt (gleiche 5 s, versetzt um ihren Winkel)
  const blipG = hlayer('blips');
@@ -563,7 +592,7 @@
  }
  // event horizon: Flaeche statisch, Wellen als HTML-Ebene darueber
  const ehL = layer('');
-@@ -975,28 +1208,36 @@
+@@ -975,28 +1237,36 @@
    $('#statusMain').textContent = main; $('#statusSub').textContent = sub;
    $('#status').classList.toggle('ok', !!ok);
  }
@@ -605,7 +634,7 @@
    eh.classList.toggle('on', links.length > 0);
    rips.classList.toggle('on', links.length > 0);
    if (!m.running) { ctS.textContent = 'MESH'; ctB.textContent = 'AUS'; setStatus('Mesh aus', 'meshd läuft nicht'); }
-@@ -1198,10 +1439,9 @@
+@@ -1198,10 +1468,9 @@
    $('#navVer').textContent = (d.version || '?').replace(/^(\d{8})\.\d{4}-/, '$1 ');
    $('#cpuModel').textContent = d.cpu.cores + '×CPU';
    $('#kernel').textContent = 'LINUX ' + (d.kernel || '');
@@ -619,7 +648,7 @@
    $('#freq').textContent = `↓ ${bytes(d.rx_bps)}/s ↑ ${bytes(d.tx_bps)}/s`;
    renderMesh(d.mesh);
    const main = d.net.find(n => n.default_route) || d.net.find(n => n.up) || d.net[0];
-@@ -1233,7 +1473,7 @@
+@@ -1233,7 +1502,7 @@
  // Lua-cjson schreibt leere Listen als {}: alle Listenfelder auf echte Arrays bringen
  const arr = x => Array.isArray(x) ? x : [];
  function normalize(d) {

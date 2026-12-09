@@ -306,7 +306,7 @@ local function arcnode(now, running)
 		local u = type(val(rules.update)) == "table" and rules.update or nil
 		local mp = type(r.mempool) == "table" and r.mempool or {}
 		v = { configured = true, up = true, height = tonumber(r.height), net = tonumber(r.net_height) or tonumber(r.height),
-			synced = r.synced == true, pct = tonumber(r.percent) or 0, meshd = r.meshd == true,
+			synced = r.synced == true, stage = type(r.stage) == "string" and r.stage:sub(1, 12) or nil, pct = tonumber(r.percent) or 0, meshd = r.meshd == true,
 			linked = tonumber(r.linked) or 0, peers = tonumber(r.peers) or 0, outdated = tonumber(val(r.outdated_peers)) or 0,
 			mempool = tonumber(mp.txs) or 0, mempool_kb = round((tonumber(mp.bytes) or 0) / 1024, 1), disk_mb = round((tonumber(r.disk_bytes) or 0) / 1048576, 1),
 			tip_age_s = tonumber(val(r.tip_age_s)), rules_known = tonumber(rules.known), rules_active = tonumber(val(rules.active)),
