@@ -25,7 +25,7 @@ use std::time::Duration;
 /// What the share port answers of the core's methods: reads of the chain only.
 pub const SHARED: &[&str] = &[
     "getblockchaininfo", "getblockcount", "getbestblockhash", "getblockhash", "getblockheader", "getblock", "getnetworkinfo", "getchainstage",
-    "sendrawtransaction", "getrawmempool", "getmempoolinfo", "getmempoolentry",
+    "sendrawtransaction", "getrawmempool", "getmempoolinfo", "getmempoolentry", "getconnectioncount",
 ];
 
 pub struct RpcCtx {
@@ -34,8 +34,8 @@ pub struct RpcCtx {
     pub slot: Arc<InitSlot>,
     pub pool: Arc<Pool>,
     pub mempool: Arc<std::sync::Mutex<crate::mempool::Mempool>>,
-    /// None: the module gives no coins, the chain takes no transactions
-    pub relay: Option<Arc<crate::relay::Relay>>,
+    /// None: the module gives no coins, the chain takes no transactions; else the chain's connections (net.rs)
+    pub relay: Option<Arc<crate::net::Net>>,
 }
 
 type R = Result<Value, RpcError>;
@@ -376,13 +376,28 @@ fn core_call(ctx: &RpcCtx, m: &str, p: &[Value]) -> R {
             let mp = ctx.mempool.lock().unwrap();
             Ok(json!({"loaded": true, "size": mp.txs.len(), "bytes": mp.bytes, "usage": mp.bytes,
                 "minrelaytxfee": mp.min_fee_per_kb as f64 / 1e8, "mempoolminfee": mp.min_fee_per_kb as f64 / 1e8,
-                "relay_peers": ctx.relay.as_ref().map_or(0, |r| r.peers_connected())}))
+                "relay_peers": ctx.relay.as_ref().map_or(0, |r| r.conns().iter().filter(|c| c.relay_txs).count())}))
         }
         "getmempoolentry" => {
             let id = hash_param(p.first())?;
             let mp = ctx.mempool.lock().unwrap();
             mp.txs.get(&id).map(entry_json).ok_or((-5, "Transaction not in mempool".to_string()))
         }
+        "getconnectioncount" => Ok(json!(c.net.conns().len())),
+        // as Core: one entry per connection (not on the share port: peer addresses)
+        "getpeerinfo" => Ok(json!(c
+            .net
+            .conns()
+            .iter()
+            .map(|p| json!({
+                "id": p.id, "addr": p.addr.to_string(), "inbound": p.kind == crate::net::Kind::Inbound, "connection_type": p.kind.name(),
+                "services": format!("{:016x}", p.version.services), "relaytxes": p.relay_txs, "version": p.version.version,
+                "subver": p.version.user_agent, "startingheight": p.version.start_height,
+                "conntime_s": p.since.elapsed().as_secs(), "bytessent": p.bytes_out.load(std::sync::atomic::Ordering::Relaxed),
+                "bytesrecv": p.bytes_in.load(std::sync::atomic::Ordering::Relaxed),
+                "pingtime_ms": match p.ping_ms.load(std::sync::atomic::Ordering::Relaxed) { u64::MAX => serde_json::Value::Null, ms => json!(ms) },
+            }))
+            .collect::<Vec<_>>())),
         "getnetworkinfo" => Ok(json!({
             "version": 20000, "subversion": format!("/chaind:{}/", env!("CARGO_PKG_VERSION")), "protocolversion": c.params.protocol_version,
             "localservices": "0000000000000000", "networkactive": true, "relayfee": 0.001, "warnings": "",

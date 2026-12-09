@@ -1,36 +1,30 @@
-//! Incoming peers (a seed node), for every chain the same (plan stage E, 2026-11-30; taken over from chaind-old's
-//! listen.rs, which Kotia needed: other Kotia nodes download the chain from the box). ONLY block data goes out; the
-//! only thing that comes in are transactions (since 2026-12-01, user's decision "Ja, mit Prüfung"), when the chain
-//! runs a relay:
+//! Incoming peers, for every chain the same (plan stage E, 2026-11-30; taken over from chaind-old's listen.rs, which
+//! Kotia needed: other Kotia nodes download the chain from the box). This file takes the connection and shakes hands
+//! (limits below); from then on the peer is an equal one of the chain's connections (net.rs, 2026-12-09, as Core):
 //!
-//! - answered: version/verack, ping/pong, getheaders (headers), getblocks (inv of block ids), getdata for blocks
-//!   (the block as stored; anything else: notfound), getaddr (the peers our book knows).
-//! - new blocks are announced to them (inv), so they can fetch them.
-//! - transactions: an `inv` of txs we do not have is answered with getdata (only while the relay can check them), and
-//!   a `tx` is taken ONLY if we asked for it on this connection; it then goes through the very same mempool check as one
-//!   from a relay peer (coins there and unspent, signatures, fee, size). Nothing of it is sent on to others from here.
-//! - everything else is ignored: `mempool` requests, its blocks and headers are never stored (at most they make our
-//!   own outbound peers be asked sooner).
+//! - answered (here, `answer`, for every connection): getheaders (headers), getblocks (inv of block ids), getdata
+//!   for blocks (the block as stored; anything else: notfound), getaddr (the peers our book knows).
+//! - new blocks and the transactions of the mempool are announced to it (inv), and it may fetch them (user 2026-12-09,
+//!   E1: signed transactions may go out here; before only block data went out).
+//! - transactions it announces are asked for and taken ONLY through the very same mempool check as any other (coins
+//!   there and unspent, signatures, fee, size); headers and blocks it gives are checked as any peer's.
 //! - no RPC, no wallet, no keys here: this part of the core does not see them (a module's wallet lives behind the
 //!   RPC on 127.0.0.1 with its cookie). Moving coins needs a signature with a key, and no message of this port leads
 //!   to one.
 //!
 //! Served is what is on disk in order (`stored`): headers and blocks above it are not the chain yet.
-//! Limits: at most MAX_IN incoming peers and PER_IP per address, a version within HANDSHAKE, messages of at most
-//! MAX_PAYLOAD bytes (requests are small), at most MAX_GETDATA items per getdata, write timeout, idle timeout. Any
-//! breach closes the connection. Listening only when the chain's conf says `listen=` (e.g. "[::]:46174"; several
+//! Limits: at most MAX_IN incoming peers and PER_IP per address, a version within HANDSHAKE, at most MAX_GETDATA items
+//! per getdata; message sizes, write and idle timeouts as every connection's (net.rs). Any breach closes the connection. Listening only when the chain's conf says `listen=` (e.g. "[::]:46174"; several
 //! comma-separated). When the chain stops, the listener ends and every incoming connection is closed.
 
 use crate::log::log;
 use crate::sync::Chain;
 use arcade_chain::encode::write_varint;
 use arcade_chain::hash::sha256d;
-use crate::relay::Relay;
-use arcade_chain::p2p::{encode_message, parse_version, MSG_BLOCK, MSG_TX};
+use arcade_chain::p2p::{encode_message, parse_version, MSG_BLOCK};
 use arcade_chain::Hash256;
-use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
-use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -39,14 +33,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const MAX_IN: usize = 48;
 const PER_IP: usize = 4;
 const HANDSHAKE: Duration = Duration::from_secs(30);
-const IDLE: Duration = Duration::from_secs(20 * 60);
 const WRITE: Duration = Duration::from_secs(60);
 const MAX_PAYLOAD: usize = 128 * 1024;
 const MAX_GETDATA: usize = 500;
 const MAX_HEADERS: u32 = 2000;
 const MAX_INV: u32 = 500;
-/// transactions asked for and not yet come, per incoming peer
-const MAX_ASKED: usize = 5000;
 const NODE_NETWORK: u64 = 1;
 /// BIP144 (witness data served) and Litecoin's MWEB bit (protocol.h)
 const NODE_WITNESS: u64 = 1 << 3;
@@ -65,25 +56,19 @@ const SKIP_MAX: usize = 4 * 1024 * 1024;
 struct In {
     id: u64,
     ip: IpAddr,
-    w: Arc<Mutex<TcpStream>>,
 }
 
 #[derive(Default)]
 pub struct Listen {
     peers: Mutex<Vec<In>>,
     next: AtomicU64,
-    /// blocks sent, connections taken / turned away (for the log)
-    served: AtomicU64,
+    /// connections taken / turned away (for the log)
     taken: AtomicU64,
     refused: AtomicU64,
-    /// transactions from incoming peers taken into the mempool / refused by its check
-    txs_in: AtomicU64,
-    txs_refused: AtomicU64,
 }
 
-/// Start listening on `binds` for `chain`: an accepting thread per address and the announcer. The handles end when
-/// the chain stops.
-pub fn start(chain: Arc<Chain>, relay: Option<Arc<Relay>>, binds: &str) -> Result<Vec<JoinHandle<()>>, String> {
+/// Start listening on `binds` for `chain`: an accepting thread per address. The handles end when the chain stops.
+pub fn start(chain: Arc<Chain>, binds: &str) -> Result<Vec<JoinHandle<()>>, String> {
     let l = Arc::new(Listen::default());
     let mut hs = Vec::new();
     for b in binds.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -92,13 +77,11 @@ pub fn start(chain: Arc<Chain>, relay: Option<Arc<Relay>>, binds: &str) -> Resul
         let listener = TcpListener::bind(a).map_err(|e| format!("listen {b}: {e}"))?;
         // not blocking: the thread looks at the chain's stop flag between connections
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-        let takes = if relay.is_some() { "block data out, checked transactions in" } else { "block data only, nothing taken in" };
+        let takes = if chain.net.takes_txs() { "blocks and checked transactions both ways" } else { "block data only, nothing taken in" };
         log(&chain.name, &format!("listen on {b} (incoming peers: {takes})"));
-        let (c, l2, r2) = (chain.clone(), l.clone(), relay.clone());
-        hs.push(std::thread::Builder::new().name(format!("{}-listen", chain.name)).spawn(move || accept(c, l2, r2, listener)).map_err(|e| e.to_string())?);
+        let (c, l2) = (chain.clone(), l.clone());
+        hs.push(std::thread::Builder::new().name(format!("{}-listen", chain.name)).spawn(move || accept(c, l2, listener)).map_err(|e| e.to_string())?);
     }
-    let (c, l2) = (chain.clone(), l.clone());
-    hs.push(std::thread::Builder::new().name(format!("{}-announce", chain.name)).spawn(move || announcer(c, l2)).map_err(|e| e.to_string())?);
     Ok(hs)
 }
 
@@ -106,7 +89,7 @@ fn stopping(c: &Chain) -> bool {
     c.progress.stop.load(Ordering::Relaxed)
 }
 
-fn accept(c: Arc<Chain>, l: Arc<Listen>, relay: Option<Arc<Relay>>, listener: TcpListener) {
+fn accept(c: Arc<Chain>, l: Arc<Listen>, listener: TcpListener) {
     while !stopping(&c) {
         let (s, addr) = match listener.accept() {
             Ok(x) => x,
@@ -128,13 +111,15 @@ fn accept(c: Arc<Chain>, l: Arc<Listen>, relay: Option<Arc<Relay>>, listener: Tc
                 continue; // dropped: closes it
             }
         }
-        let (c, l, relay) = (c.clone(), l.clone(), relay.clone());
+        let (c, l) = (c.clone(), l.clone());
         std::thread::spawn(move || {
             let id = l.next.fetch_add(1, Ordering::Relaxed);
-            let _ = serve(&c, &l, relay.as_deref(), s, addr, ip, id);
+            let _ = serve(&c, &l, s, addr, ip, id);
             l.peers.lock().unwrap().retain(|p| p.id != id);
         });
     }
+    // the chain stops: its connections close (also the incoming ones, whose threads then end at once)
+    c.net.shutdown();
 }
 
 fn canonical(ip: IpAddr) -> IpAddr {
@@ -275,7 +260,7 @@ fn fork_point(c: &Chain, loc: &[Hash256], tip: u32) -> u32 {
 }
 
 /// The items of an inv/notfound: (kind, id); at most MAX_GETDATA, a malformed rest is dropped.
-fn parse_inv(p: &[u8]) -> Vec<(u32, Hash256)> {
+pub(crate) fn parse_inv(p: &[u8]) -> Vec<(u32, Hash256)> {
     let mut r = Rd { b: p, i: 0 };
     let n = r.varint().unwrap_or(0).min(MAX_GETDATA as u64);
     let mut v = Vec::new();
@@ -390,7 +375,7 @@ pub(crate) fn answer(c: &Chain, cmd: &str, p: &[u8], tip: u32) -> Result<Vec<(&'
     Ok(msgs)
 }
 
-fn serve(c: &Chain, l: &Listen, relay: Option<&Relay>, mut s: TcpStream, addr: SocketAddr, ip: IpAddr, id: u64) -> Result<(), String> {
+fn serve(c: &Arc<Chain>, l: &Listen, mut s: TcpStream, addr: SocketAddr, ip: IpAddr, id: u64) -> Result<(), String> {
     let magic = c.params.magic;
     s.set_read_timeout(Some(HANDSHAKE)).ok();
     s.set_write_timeout(Some(WRITE)).ok();
@@ -406,124 +391,23 @@ fn serve(c: &Chain, l: &Listen, relay: Option<&Relay>, mut s: TcpStream, addr: S
         c.note_peer_height(pv.start_height);
     }
     let w = Arc::new(Mutex::new(s.try_clone().map_err(|e| e.to_string())?));
-    send(&w, magic, "version", &version(c, addr, relay.is_some()))?;
+    send(&w, magic, "version", &version(c, addr, c.net.takes_txs()))?;
     send(&w, magic, "verack", &[])?;
-    s.set_read_timeout(Some(IDLE)).ok();
-    l.peers.lock().unwrap().push(In { id, ip, w: w.clone() });
+    l.peers.lock().unwrap().push(In { id, ip });
     let n = l.taken.fetch_add(1, Ordering::Relaxed) + 1;
     if n <= 20 || n % 100 == 0 {
-        log(&c.name, &format!("incoming peer {addr} ({}, height {}); {} connected, {} so far, {} turned away, {} blocks served",
+        log(&c.name, &format!("incoming peer {addr} ({}, height {}); {} connected, {} so far, {} turned away",
             pv.user_agent.chars().filter(|ch| !ch.is_control()).take(40).collect::<String>(), pv.start_height,
-            l.peers.lock().unwrap().len(), n, l.refused.load(Ordering::Relaxed), l.served.load(Ordering::Relaxed)));
+            l.peers.lock().unwrap().len(), n, l.refused.load(Ordering::Relaxed)));
     }
-    // the transactions we asked this peer for (a `tx` not asked for is ignored)
-    let mut asked: HashSet<Hash256> = HashSet::new();
-    loop {
-        if stopping(c) {
-            return Ok(());
-        }
-        let (cmd, p) = read(&mut s, magic)?;
-        let tip = c.stored();
-        match cmd.as_str() {
-            "ping" => send(&w, magic, "pong", &p)?,
-            "getheaders" | "getblocks" | "getdata" | "getaddr" => {
-                for (cmd, out) in answer(c, &cmd, &p, tip)? {
-                    send(&w, magic, cmd, &out)?;
-                    if cmd == "block" {
-                        l.served.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-            }
-            "inv" => {
-                let mut want = Vec::new();
-                for (kind, h) in parse_inv(&p) {
-                    if kind & 0xffff == MSG_BLOCK {
-                        c.hint_block();
-                    } else if kind & 0xffff == MSG_TX && asked.len() + want.len() < MAX_ASKED && !asked.contains(&h) && relay.is_some_and(|r| r.wants_tx(&h)) {
-                        want.push(h);
-                    }
-                }
-                if !want.is_empty() {
-                    let mut out = Vec::new();
-                    write_varint(&mut out, want.len() as u64);
-                    for h in &want {
-                        out.extend_from_slice(&MSG_TX.to_le_bytes());
-                        out.extend_from_slice(&h.0);
-                    }
-                    send(&w, magic, "getdata", &out)?;
-                    asked.extend(want);
-                }
-            }
-            "tx" => {
-                if let (Some(r), false) = (relay, p.is_empty()) {
-                    // only one we asked for (its id is computed from the bytes, not taken from the peer)
-                    if let Ok(tx) = arcade_chain::Tx::parse_with(&p, &c.params.format) {
-                        if asked.remove(&tx.txid) {
-                            match r.take_tx(&p) {
-                                Ok(_) => l.txs_in.fetch_add(1, Ordering::Relaxed),
-                                Err(_) => l.txs_refused.fetch_add(1, Ordering::Relaxed),
-                            };
-                        }
-                    }
-                }
-            }
-            "notfound" => {
-                for (_, h) in parse_inv(&p) {
-                    asked.remove(&h);
-                }
-            }
-            // a peer telling us of a new block: our own outbound peers are asked sooner; nothing of it is taken
-            "headers" | "block" => c.hint_block(),
-            // transactions, mempool requests and the rest: ignored
-            _ => {}
-        }
-    }
-}
-
-/// When the stored tip moves on, the incoming peers hear of the new blocks (at most the last 10; a peer further behind
-/// asks with getheaders/getblocks anyway). A peer that cannot take it is dropped. On stop every connection is closed.
-fn announcer(c: Arc<Chain>, l: Arc<Listen>) {
-    let mut last = c.stored();
-    let mut said = std::time::Instant::now();
-    while !stopping(&c) {
-        std::thread::sleep(Duration::from_millis(500));
-        let tip = c.stored();
-        // a synced tip only (no announcements while catching up)
-        if tip != last && tip + 6 >= c.htip() {
-            let from = if tip > last { (last + 1).max(tip.saturating_sub(9)) } else { tip };
-            let ids: Vec<Hash256> = (from..=tip).filter_map(|h| c.store.id_at(h)).collect();
-            let ws: Vec<(u64, Arc<Mutex<TcpStream>>)> = l.peers.lock().unwrap().iter().map(|p| (p.id, p.w.clone())).collect();
-            let msg = inv(&ids);
-            let mut bad = Vec::new();
-            for (id, w) in ws {
-                if send(&w, c.params.magic, "inv", &msg).is_err() {
-                    bad.push(id);
-                    let _ = w.lock().unwrap().shutdown(Shutdown::Both);
-                }
-            }
-            l.peers.lock().unwrap().retain(|p| !bad.contains(&p.id));
-        }
-        last = tip;
-        if said.elapsed() > Duration::from_secs(3600) {
-            said = std::time::Instant::now();
-            let by_ip: HashMap<IpAddr, usize> = l.peers.lock().unwrap().iter().fold(HashMap::new(), |mut m, p| {
-                *m.entry(p.ip).or_default() += 1;
-                m
-            });
-            log(&c.name, &format!("incoming: {} peers from {} addresses, {} blocks served, {} turned away, {} txs taken, {} txs refused",
-                by_ip.values().sum::<usize>(), by_ip.len(), l.served.load(Ordering::Relaxed), l.refused.load(Ordering::Relaxed),
-                l.txs_in.load(Ordering::Relaxed), l.txs_refused.load(Ordering::Relaxed)));
-        }
-    }
-    // the chain stops: every incoming connection is closed now, so their threads end at once
-    for p in l.peers.lock().unwrap().iter() {
-        let _ = p.w.lock().unwrap().shutdown(Shutdown::Both);
-    }
+    // from now on an equal peer of the chain (net.rs): it reads, answers and relays until the connection ends
+    c.net.run_inbound(s, addr, pv, &p)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arcade_chain::p2p::MSG_TX;
 
     /// tLTC 2,215,584 (first MWEB block): without the MWEB flag 1,209 bytes, with it the stored 3,315; a chain
     /// without MWEB and a block without MWEB data as stored.
@@ -570,7 +454,7 @@ mod tests {
         let progress = Arc::new(Progress::default());
         let chain = Chain::open("t", p, &d, &ChainConf::default(), Arc::new(Pool::new(16 << 20)), Arc::new(InitSlot::new()), progress.clone()).unwrap();
         let port = 40000 + (std::process::id() % 20000) as u16;
-        let hs = start(chain.clone(), None, &format!("127.0.0.1:{port}")).unwrap();
+        let hs = start(chain.clone(), &format!("127.0.0.1:{port}")).unwrap();
         let mut peer = arcade_chain::p2p::Peer::connect_with(p, &format!("127.0.0.1:{port}"), Duration::from_secs(5), false).unwrap();
         assert_eq!(peer.version.services & NODE_NETWORK, NODE_NETWORK);
         // the listener speaks with this node's nonce: a connection to it from the same process is "this node itself"

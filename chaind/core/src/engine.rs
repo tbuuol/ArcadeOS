@@ -7,7 +7,6 @@ use crate::log::log;
 use crate::module::{ChainModule, ChainView, Progress};
 use crate::ram::Pool;
 use crate::mempool::{Mempool, DEFAULT_MIN_FEE_PER_KB};
-use crate::relay::Relay;
 use crate::rpc::{self, RpcCtx};
 use crate::slot::InitSlot;
 use crate::sync::Chain;
@@ -25,8 +24,6 @@ struct Running {
     handles: Vec<JoinHandle<()>>,
     /// the RPC cookie file: removed when the chain has stopped (as Core does)
     cookie: Option<PathBuf>,
-    /// the relay connections: closed at once when the chain stops
-    relay: Option<Arc<Relay>>,
 }
 
 impl Running {
@@ -68,15 +65,13 @@ impl Engine {
         let blocks_out = Arc::new(crate::module::BlockOut::default());
         let view = ChainView { chain: e.name.clone(), params, dir: dir.clone(), store: chain.store.clone(), progress: progress.clone(), mem: self.pool.clone(), mempool: mempool.clone(), blocks_out: blocks_out.clone() };
         let handles = chain.spawn();
-        let mut r = Running { entry: e.clone(), chain: chain.clone(), progress: progress.clone(), handles, cookie: None, relay: None };
+        let mut r = Running { entry: e.clone(), chain: chain.clone(), progress: progress.clone(), handles, cookie: None };
         // what fails from here on: the threads already running go to `closing` (they must end before the same
         // files are opened again)
         let fail = |this: &mut Engine, r: Running, why: String| {
             r.progress.stop.store(true, Ordering::SeqCst);
             r.chain.wake();
-            if let Some(rl) = &r.relay {
-                rl.shutdown();
-            }
+            r.chain.net.shutdown();
             this.slot.release(&r.entry.name);
             this.closing.push(r);
             Err(why)
@@ -87,26 +82,26 @@ impl Engine {
         };
         r.handles.extend(run.handles);
         // RPC: the cookie port and the share port, as the chain's conf says (none: no RPC)
-        // the mempool and its relay peers, if the module gives the coins to check against
+        // the mempool, if the module gives the coins to check against: the chain takes transactions and relays them
+        // over its connections (net.rs), and sends the blocks its module makes
+        let takes_txs = run.coins.is_some();
         if let Some(coins) = run.coins {
-            let relay = Relay::new(chain.clone(), mempool.clone(), coins);
-            r.handles.extend(relay.spawn(conf.get_u64("relay", 2) as usize));
-            blocks_out.set(relay.clone());
-            r.relay = Some(relay);
+            chain.net.set_txs(mempool.clone(), coins);
+            blocks_out.set(chain.net.clone());
         }
-        // incoming peers (a seed node: block data out; checked transactions in when a relay runs), when the conf says
-        // listen=<addr[,addr]>
+        r.handles.extend(chain.net.spawn());
+        // incoming peers, when the conf says listen=<addr[,addr]>: equal peers after the handshake (net.rs)
         if let Some(binds) = conf.get("listen") {
-            // the port of the first listen address goes out as our own address (relay), once peers agree where we are
-            if let (Some(relay), Some(port)) = (&r.relay, binds.split(',').next().and_then(|b| b.trim().rsplit(':').next()).and_then(|p| p.parse::<u16>().ok())) {
-                relay.advertise_port(port);
+            // the port of the first listen address goes out as our own address, once peers agree where we are
+            if let (true, Some(port)) = (takes_txs, binds.split(',').next().and_then(|b| b.trim().rsplit(':').next()).and_then(|p| p.parse::<u16>().ok())) {
+                chain.net.advertise_port(port);
             }
-            match crate::listen::start(chain.clone(), r.relay.clone(), binds) {
+            match crate::listen::start(chain.clone(), binds) {
                 Ok(hs) => r.handles.extend(hs),
                 Err(why) => return fail(self, r, why),
             }
         }
-        let ctx = Arc::new(RpcCtx { chain: chain.clone(), module: run.rpc, slot: self.slot.clone(), pool: self.pool.clone(), mempool, relay: r.relay.clone() });
+        let ctx = Arc::new(RpcCtx { chain: chain.clone(), module: run.rpc, slot: self.slot.clone(), pool: self.pool.clone(), mempool, relay: takes_txs.then(|| chain.net.clone()) });
         if let Some(bind) = conf.get("rpc") {
             let path = conf.get("cookie").map(PathBuf::from).unwrap_or_else(|| dir.join(".cookie"));
             match rpc::write_cookie(&path).and_then(|c| rpc::start(ctx.clone(), bind, Some(c))) {
@@ -133,9 +128,7 @@ impl Engine {
             log(name, "stopping");
             r.progress.stop.store(true, Ordering::SeqCst);
             r.chain.wake();
-            if let Some(rl) = &r.relay {
-                rl.shutdown();
-            }
+            r.chain.net.shutdown();
             self.slot.release(name);
             self.closing.push(r);
         }
@@ -175,10 +168,11 @@ impl Engine {
         for (n, r) in &self.running {
             let net = r.chain.network_height().map(|h| h.to_string()).unwrap_or_else(|| "?".into());
             let ps = r.chain.book().stats();
+            let (full, block, inbound) = r.chain.net.counts();
             log(
                 n,
                 &format!(
-                    "headers {} / network {net} | blocks on disk {} | indexed {} | pool {} MB of {} MB (this chain {} MB) | stage: {} | init slot: {} | peers {} known, {} connected, {} resting, {} connects, {} drops",
+                    "headers {} / network {net} | blocks on disk {} | indexed {} | pool {} MB of {} MB (this chain {} MB) | stage: {} | init slot: {} | peers {} known, {} connected, {} resting, {} connects, {} drops | lasting connections: {full} outbound full-relay, {block} block-relay-only, {inbound} inbound",
                     r.chain.htip(),
                     r.chain.stored(),
                     r.progress.indexed.load(Ordering::SeqCst),

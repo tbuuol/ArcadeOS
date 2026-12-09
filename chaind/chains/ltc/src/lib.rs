@@ -23,7 +23,7 @@ use chaind_protocols::sink::ProtocolsSink;
 use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
-/// Blocks the index may be behind the headers and still answer (as the relay, core/src/relay.rs MAX_LAG)
+/// Blocks the index may be behind the headers and still answer (as the relay, core/src/net.rs MAX_LAG)
 const MAX_LAG: u32 = 6;
 
 pub struct Ltc;
@@ -378,7 +378,7 @@ impl chaind_ord::rpc::OrdChain for OrdView<'_> {
 
 impl LtcRpc {
     /// Whether the index may answer: the chain is Live and the index at most MAX_LAG blocks behind the headers (as the
-    /// relay's check, core/src/relay.rs). Before that it is empty or a partial state (a rebuild runs for days): an error,
+    /// relay's check, core/src/net.rs). Before that it is empty or a partial state (a rebuild runs for days): an error,
     /// never an answer that would read as "no money" or "no inscription" (plan step 10.4).
     fn ready(&self) -> Result<(), RpcError> {
         if !self.view.is_live() {

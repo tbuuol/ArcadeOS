@@ -4,7 +4,8 @@
 //! - `ram`      ONE memory pool for the whole process; chains take from it and give back, by need
 //! - `slot`     the init slot: only one chain at a time may do its first big sync (fixed in code)
 //! - `store`    a chain's files: headers, raw blocks (no database: the index is the module's)
-//! - `sync`     peers, headers (proof of work on all cores), raw blocks to disk
+//! - `sync`     headers (proof of work on all cores), raw blocks to disk
+//! - `net`      one lasting connection per peer (as Core): headers, blocks, transactions go over it
 //! - `module`   what a chain module offers the core and what the core offers it
 //! - `engine`   adds, changes and removes chains while the process runs
 //!
@@ -18,10 +19,10 @@ pub mod engine;
 pub mod listen;
 pub mod log;
 pub mod mempool;
+pub mod net;
 pub mod peers;
 pub mod module;
 pub mod ram;
-pub mod relay;
 pub mod rpc;
 pub mod sink;
 pub mod slot;

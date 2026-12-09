@@ -138,21 +138,21 @@ impl Progress {
     }
 }
 
-/// A block the module made (Kotia's staker) going out to the coin's network: the engine wires it to the chain's relay
-/// once that runs. Checked first (it must parse and match its own header), then sent to the relay's peers and to a few
-/// more from the peer book; it enters our own chain the usual way, when the peers announce it back.
+/// A block the module made (Kotia's staker) going out to the coin's network: the engine wires it to the chain's
+/// connections (net.rs). Checked first (it must parse and match its own header), then sent to every connected peer; it
+/// enters our own chain the usual way, when the peers announce it back.
 #[derive(Default)]
 pub struct BlockOut {
-    relay: Mutex<Option<Arc<crate::relay::Relay>>>,
+    relay: Mutex<Option<Arc<crate::net::Net>>>,
 }
 
 impl BlockOut {
-    pub fn set(&self, r: Arc<crate::relay::Relay>) {
+    pub fn set(&self, r: Arc<crate::net::Net>) {
         *self.relay.lock().unwrap() = Some(r);
     }
     /// Send a finished block. Ok(peers it went to) or why not.
     pub fn send(&self, raw: &[u8]) -> Result<usize, String> {
-        let r = self.relay.lock().unwrap().clone().ok_or("no relay runs for this chain")?;
+        let r = self.relay.lock().unwrap().clone().ok_or("this chain sends no blocks (its module gives no coins)")?;
         r.send_block(raw)
     }
 }

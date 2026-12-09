@@ -529,7 +529,7 @@ mod tests {
 
     #[test]
     fn our_own_address_is_never_taken_in() {
-        // relay.rs forgets our own public address as soon as peers agree on it (2026-12-04); addr then brings it in vain
+        // net.rs forgets our own public address as soon as peers agree on it (2026-12-04); addr then brings it in vain
         let b = PeerBook::new(vec!["1.2.3.4:46174".into()], 1, 100, Duration::from_secs(60));
         b.forget("84.174.251.125:46174");
         assert_eq!(b.add(vec!["84.174.251.125:46174".to_string(), "5.6.7.8:46174".to_string()]), 1);

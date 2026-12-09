@@ -82,6 +82,8 @@ pub struct Chain {
     slot: Arc<InitSlot>,
     /// the peers and who may connect to which (peers.rs)
     book: Arc<PeerBook>,
+    /// the lasting peer connections for transactions and block announcements (net.rs); the sync does not use them
+    pub net: Arc<crate::net::Net>,
     downloaders: usize,
     batch: u32,
     /// Init: the next height whose header gets its proof of work checked (samples), and the range of the gap
@@ -223,7 +225,9 @@ impl Chain {
         if kept > 0 {
             log(name, &format!("{kept} good peers from the last run"));
         }
+        let (outbound, block_relay) = (conf.get_u64("outbound", crate::net::OUTBOUND as u64) as usize, conf.get_u64("block_relay", crate::net::BLOCK_RELAY as u64) as usize);
         Ok(Arc::new_cyclic(|me| Chain {
+            net: crate::net::Net::new(me.clone(), name, params.magic, &book, outbound, block_relay),
             me: me.clone(),
             name: name.to_string(),
             params,
@@ -405,7 +409,7 @@ impl Chain {
         self.book.addrs()
     }
 
-    /// Who may connect to which peer (relay.rs takes its connections here too).
+    /// Who may connect to which peer (the sync's connections; net.rs has a book of its own).
     pub fn book(&self) -> &Arc<PeerBook> {
         &self.book
     }
@@ -415,12 +419,7 @@ impl Chain {
         self.block_hint.store(true, Ordering::SeqCst);
     }
 
-    /// Blocks are missing and a downloader found no free peer for them: the relay makes room (relay.rs).
-    pub fn blocks_starved(&self) -> bool {
-        self.starved.load(Ordering::SeqCst) && self.stored() < self.htip()
-    }
-
-    /// A downloader with work found no free peer: noted for the relay, and logged once, then every 5 minutes.
+    /// A downloader with work found no free peer: logged once, then every 5 minutes.
     fn note_starved(&self, task: &[(u32, Hash256)]) {
         self.starved.store(true, Ordering::SeqCst);
         let mut last = self.starved_logged.lock().unwrap();
@@ -429,7 +428,7 @@ impl Chain {
             let st = self.book.stats();
             let from = task.first().map(|t| t.0).unwrap_or(0);
             self.log(&format!(
-                "blocks: no free peer for blocks from {from} on ({} known, {} connections in use, {} resting, at most {} per peer); the relay makes room",
+                "blocks: no free peer for blocks from {from} on ({} known, {} connections in use, {} resting, at most {} per peer)",
                 st.known, st.connected, st.paused, self.book.per_peer
             ));
         }
