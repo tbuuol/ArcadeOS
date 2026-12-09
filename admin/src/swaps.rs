@@ -8,11 +8,11 @@
 //! Wer zuerst sperrt, haelt das Secret - sonst koennte der Secret-Halter abholen, ohne selbst zu sperren.
 //!
 //! Die Box haelt nie einen Schluessel: sie baut Transaktionen, der Browser signiert (SIGHASH_ALL ueber Ausgaben), die
-//! Box prueft jede Signatur und setzt nur das Secret ein. Phase 1: Testnets mit eigenem Knoten (tARC, tLTC, tBTC),
-//! nur Spieler derselben Arcade, hoechstens ein offenes Angebot je Maker.
+//! Box prueft jede Signatur und setzt nur das Secret ein. Ketten: tARC, tLTC, tBTC, seit 2026-12-09 auch echte Coins:
+//! Kotia (eigener Knoten) und Pepecoin (geliehen) - dort liest chainwatch.rs die Bloecke selbst. Nur Spieler derselben Arcade, hoechstens ein offenes Angebot je Maker.
 //!
 //! HTLC (alle Ketten gleich): IF SIZE 32 EQUALVERIFY SHA256 <H> EQUALVERIFY <Empfaenger> ELSE <T> CLTV DROP <Refund>
-//! ENDIF CHECKSIG. ARCADE als P2SH (kein SegWit, OP_SIZE ab Regeln v7), tLTC/tBTC als P2WSH. T ist eine Blockhoehe
+//! ENDIF CHECKSIG. ARCADE, Pepecoin und Kotia als P2SH (kein SegWit), tLTC/tBTC als P2WSH. T ist eine Blockhoehe
 //! (ARCADE kennt nur Hoehen-Sperren).
 
 use serde_json::{json, Value};
@@ -32,10 +32,13 @@ pub struct Ch {
     pub confs: u64,
 }
 
-pub const CHAINS: [Ch; 3] = [
+pub const CHAINS: [Ch; 5] = [
     Ch { id: 1, net: "arctest", spacing: 150, confs: 3 },
     Ch { id: 2, net: "ltctest", spacing: 150, confs: 3 },
     Ch { id: 3, net: "btctest", spacing: 600, confs: 2 },
+    // echte Coins: mehr Bestaetigungen. Kotia: 140 s gemessen (letzte 5000 Bloecke, 2026-12-09)
+    Ch { id: 4, net: "main", spacing: 60, confs: 10 },
+    Ch { id: 5, net: "kot", spacing: 140, confs: 10 },
 ];
 
 pub fn ch(net: &str) -> Option<&'static Ch> {
@@ -133,7 +136,22 @@ pub fn htlc_script(h: &[u8; 32], recv: &[u8], refund: &[u8], lock: u32) -> Vec<u
 }
 
 pub fn segwit(net: &str) -> bool {
-    net != "arctest"
+    matches!(net, "ltctest" | "btctest")
+}
+
+/// Echte Coins (kein Testnet)
+pub fn real(net: &str) -> bool {
+    matches!(net, "main" | "kot")
+}
+
+/// Kotia: jede Transaktion traegt eine Zeit, auch im Signatur-Hash
+fn timed(net: &str) -> bool {
+    crate::wallets::params(net).is_some_and(|p| p.format.tx_time)
+}
+
+/// Ist die Kette hier offen? Geliehene nur, solange der Betreiber sie leiht
+fn open(net: &str) -> bool {
+    net == crate::arc::NET || crate::wallets::own_port(net).is_some() || crate::wallets::borrow_on(net)
 }
 
 /// Das Ausgabe-Skript eines HTLC: P2SH (ARCADE) bzw. P2WSH
@@ -317,6 +335,9 @@ fn input0(tx: &Value) -> Result<(Vec<u8>, u32, u64, u32), String> {
 fn legacy_ser(tx: &Value, script_sig: &[u8]) -> Result<Vec<u8>, String> {
     let (t, v, _, seq) = input0(tx)?;
     let mut o = (tx["version"].as_u64().unwrap_or(1) as u32).to_le_bytes().to_vec();
+    if let Some(t) = tx["time"].as_u64() {
+        o.extend_from_slice(&(t as u32).to_le_bytes());
+    }
     o.extend(varint(1));
     o.extend_from_slice(&t);
     o.extend_from_slice(&v.to_le_bytes());
@@ -439,9 +460,15 @@ pub fn find_secret(raw: &[u8], net: &str, h: &[u8; 32]) -> Option<[u8; 32]> {
     None
 }
 
-/// Gebuehr einer Ausgabe-Transaktion: 3 x Mindestgebuehr (Plan S4), geschaetzte Groesse
+/// Gebuehrensatz der Swaps (je 1000 vByte). Pepecoin: 0.01 PEP/kB, die empfohlene Gebuehr der Dogecoin-Familie - mit
+/// der Mindestgebuehr fuers Weiterleiten (0.001) kann eine Transaktion liegen bleiben, und hier laeuft eine Frist.
+pub fn rate(net: &str) -> u64 {
+    if net == "main" { 1_000_000 } else { crate::wallets::fee_policy(net).0 }
+}
+
+/// Gebuehr einer Ausgabe-Transaktion: 3 x Satz (Plan S4), geschaetzte Groesse
 pub fn spend_fee(net: &str) -> u64 {
-    let (per_kb, _) = crate::wallets::fee_policy(net);
+    let per_kb = rate(net);
     let size: u64 = if segwit(net) { 170 } else { 380 };
     3 * (size * per_kb).div_ceil(1000)
 }
@@ -455,13 +482,18 @@ pub fn spend_tx(net: &str, lock: &Value, to_script: &str, refund: bool) -> Resul
     let value = lock["value"].as_u64().ok_or("lock value")?;
     let fee = spend_fee(net);
     let out = value.checked_sub(fee).filter(|v| *v >= dust(net)).ok_or("the locked amount does not cover the fee")?;
-    Ok(json!({
+    let mut tx = json!({
         "version": if segwit(net) { 2 } else { 1 },
         "locktime": if refund { lock["t"].as_u64().unwrap_or(0) } else { 0 },
         "inputs": [{"txid": lock["txid"], "vout": lock["vout"], "amount": value, "sequence": 0xffff_fffeu32, "script": lock["script"]}],
         "outputs": [{"value": out, "script": to_script}],
         "fee": fee, "chain": net, "seg": segwit(net),
-    }))
+    });
+    if timed(net) {
+        // nie vor der Sperre (Kotia: eine Ausgabe darf nicht aelter sein als ihr Eingang)
+        tx["time"] = json!(now().max(lock["at"].as_u64().unwrap_or(0)));
+    }
+    Ok(tx)
 }
 
 // ------------------------------------------------------------------ Ketten fragen
@@ -475,6 +507,9 @@ fn rpc(net: &str, method: &str, params: Value) -> Result<Value, String> {
 }
 
 pub fn height(net: &str) -> Result<u64, String> {
+    if crate::chainwatch::follows(net) {
+        return crate::chainwatch::height(net);
+    }
     rpc(net, "getblockcount", json!([]))?.as_u64().ok_or_else(|| "no height".to_string())
 }
 
@@ -493,6 +528,9 @@ fn spender(net: &str, txid: &str, vout: u32) -> Result<Option<(String, Option<u6
 }
 
 fn rawtx(net: &str, txid: &str, h: Option<u64>) -> Result<Vec<u8>, String> {
+    if crate::chainwatch::follows(net) {
+        return crate::chainwatch::spender_raw(net, txid).ok_or_else(|| "no transaction".to_string());
+    }
     let r = if net == crate::arc::NET { rpc(net, "getrawtransaction", json!([txid]))? } else { rpc(net, "getrawtransaction", json!([txid, h]))? };
     let s = r.as_str().or_else(|| r["hex"].as_str()).ok_or("no transaction")?;
     hex::decode(s).map_err(|_| "transaction is not hex".to_string())
@@ -502,10 +540,16 @@ fn broadcast(net: &str, hexs: &str) -> Result<String, String> {
     if net == crate::arc::NET {
         return crate::arcwrite::broadcast(hexs);
     }
+    if crate::wallets::own_port(net).is_none() {
+        return crate::borrow::send_all(net, hexs);
+    }
     Ok(rpc(net, "sendrawtransaction", json!([hexs]))?.as_str().unwrap_or("").to_string())
 }
 
 fn watch(net: &str, addr: &str) {
+    if crate::chainwatch::follows(net) {
+        return; // schon vor dem Senden angemeldet (locksend)
+    }
     if net != crate::arc::NET {
         if let Err(e) = rpc(net, "watchaddress", json!([addr])) {
             crate::log(&format!("Swap: watchaddress {net} nicht moeglich ({e}) - der Waechter liest Coins und eigene Sendungen"));
@@ -713,6 +757,8 @@ fn chain_name(net: &str) -> &'static str {
         "arctest" => "ARCADE Testnet",
         "ltctest" => "Litecoin Testnet",
         "btctest" => "Bitcoin Testnet",
+        "main" => "Pepecoin",
+        "kot" => "Kotia",
         _ => "?",
     }
 }
@@ -845,7 +891,7 @@ pub fn overview(_app: &App, account: &str) -> Value {
         }
     }
     mine.sort_by_key(|s| std::cmp::Reverse((s["active"] == true, s["done"] == false)));
-    let chains: Vec<Value> = CHAINS.iter().map(|c| json!({"chain": c.net, "id": c.id, "name": chain_name(c.net), "unit": unit(c.net), "spacing": c.spacing, "confs": c.confs,
+    let chains: Vec<Value> = CHAINS.iter().filter(|c| open(c.net)).map(|c| json!({"chain": c.net, "real": real(c.net), "borrowed": c.net != crate::arc::NET && crate::wallets::own_port(c.net).is_none(), "timed": timed(c.net), "rate": rate(c.net) as f64 / 1000.0, "id": c.id, "name": chain_name(c.net), "unit": unit(c.net), "spacing": c.spacing, "confs": c.confs,
         "height": g.obs.get("_h").and_then(|h| h[c.net].as_u64()), "fee": spend_fee(c.net), "dust": dust(c.net)})).collect();
     json!({
         "enabled": enabled(), "chains": chains, "vapid": drop_then(g, vapid_public), "arc_height": arc_h,
@@ -860,7 +906,7 @@ fn drop_then<T>(g: std::sync::MutexGuard<'_, St>, f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// Admin-Schalter "Atomic Swaps (Testnet)" (Reiter Apps, apps.json "swaps"), Vorgabe an (Nutzer: Testnet live)
+/// Admin-Schalter "Atomic Swaps" (Reiter Apps, apps.json "swaps"), Vorgabe an (Nutzer: Testnet live)
 pub fn enabled() -> bool {
     crate::apps::builtin_on("swaps")
 }
@@ -899,6 +945,17 @@ fn maker_funds(app: &App, maker: &str, net: &str) -> Result<u64, String> {
     }
     let mut sum = 0;
     for a in addrs {
+        if !open(net) {
+            return Err(format!("{} is not open on this arcade right now", chain_name(net)));
+        }
+        if crate::wallets::own_port(net).is_none() {
+            // geliehen: erst lesen lassen; ein Fehler ist kein leeres Konto
+            crate::wallets::read_borrowed(net, &a);
+            sum += crate::wallets::coins_on(app, net, &a)
+                .map_err(|e| format!("the maker's coins on {} are being read from the borrowed node - try again in a minute ({e})", chain_name(net)))?
+                .iter().map(|c| c["sats"].as_u64().unwrap_or(0)).sum::<u64>();
+            continue;
+        }
         sum += crate::wallets::coins_on(app, net, &a).unwrap_or_default().iter().map(|c| c["sats"].as_u64().unwrap_or(0)).sum::<u64>();
     }
     Ok(sum)
@@ -954,6 +1011,7 @@ pub fn api(app: &App, account: &str, method: &str, op: &str, query: &str, b: &Va
             let (x, y) = (ch(b["give"]["chain"].as_str().unwrap_or("")).ok_or((400, "the chain you give is not open for swaps".to_string()))?, ch(b["get"]["chain"].as_str().unwrap_or("")).ok_or((400, "the chain you get is not open for swaps".to_string()))?);
             let (n, m) = (amount(&b["give"]["amount"]).ok_or((400, "the amount you give is unreadable".to_string()))?, amount(&b["get"]["amount"]).ok_or((400, "the amount you get is unreadable".to_string()))?);
             for (c, v) in [(x, n), (y, m)] {
+                height(c.net).map_err(|e| (503, format!("{}: {e}", chain_name(c.net))))?;
                 let least = spend_fee(c.net) + 2 * dust(c.net);
                 if v < least {
                     return bad(400, format!("at least {} {} on {}", fmt(least), unit(c.net), chain_name(c.net)));
@@ -1070,6 +1128,8 @@ fn lock(app: &App, account: &str, me: &str, tag: Option<&str>, b: &Value) -> Res
                 return bad(400, format!("the time must be between the maker's minimum ({} h) and {D_MAX} h", row["dmin"]));
             }
             let h = hex32(b, "h")?;
+            // beide Ketten muessen gerade lesbar sein, bevor jemand sperrt
+            height(x.net).map_err(|e| (503, format!("{}: {e}", chain_name(x.net))))?;
             let hy = height(y.net).map_err(|e| (503, e))?;
             let t = (hy + blocks_for(y, t_b_secs(d))) as u32;
             let script = htlc_script(&h, &maker_pub, &hex33(b, "pub")?, t);
@@ -1124,6 +1184,9 @@ fn locksend(app: &App, account: &str, me: &str, b: &Value) -> Result<Value, (u16
     let net = p["net"].as_str().unwrap_or("").to_string();
     let tx = app.offers.lock().unwrap().get(&pid).map(|o| o.1.clone()).ok_or((404, "lock offer unknown (build it again)".to_string()))?;
     let vout = tx["outputs"].as_array().and_then(|a| a.iter().position(|o| o["script"] == p["out"])).ok_or((500, "the lock output is missing".to_string()))? as u32;
+    if crate::chainwatch::follows(&net) {
+        crate::chainwatch::watch(&net, p["out"].as_str().unwrap_or("")).map_err(|e| (503, format!("nothing sent: {e}")))?;
+    }
     let txid = if net == crate::arc::NET {
         crate::send_offer(app, account, &json!({"offer": pid, "hex": b["hex"]}))?.0
     } else {
@@ -1143,6 +1206,12 @@ fn locksend(app: &App, account: &str, me: &str, b: &Value) -> Result<Value, (u16
         save_local(&g);
     }
     watch(&net, p["address"].as_str().unwrap_or(""));
+    if net != crate::arc::NET && crate::wallets::own_port(&net).is_none() {
+        // geliehen: pay_send gab sie EINEM Teiler, jetzt bekommen sie alle
+        if let Err(e) = crate::borrow::send_all(&net, b["hex"].as_str().unwrap_or("")) {
+            crate::log(&format!("Swap: Sperre an alle Teiler von {net}: {e}"));
+        }
+    }
     crate::log(&format!("Swap {}: Sperre {side} auf {net} gesendet: {txid}", &id[..12.min(id.len())]));
     Ok(json!({"txid": txid, "vout": vout, "lock": lockv}))
 }
@@ -1282,6 +1351,16 @@ fn observe(l: &Value, prev: &Value) -> Value {
     let net = l["net"].as_str().unwrap_or("");
     let (txid, vout) = (l["txid"].as_str().unwrap_or(""), l["vout"].as_u64().unwrap_or(0) as u32);
     let addr = l["address"].as_str().unwrap_or("");
+    if crate::chainwatch::follows(net) {
+        use crate::chainwatch::Seen;
+        let script = hex::encode(out_script(net, &hex::decode(l["script"].as_str().unwrap_or("")).unwrap_or_default()));
+        return match crate::chainwatch::look(net, &script, txid, vout, l["value"].as_u64().unwrap_or(0)) {
+            None => prev.clone(),
+            Some(Seen::Pending) => json!({"state": "pending", "confs": 0}),
+            Some(Seen::Locked { confs }) => json!({"state": "locked", "confs": confs}),
+            Some(Seen::Spent { by, height }) => json!({"state": "spent", "spent_by": by, "spent_height": height, "confs": prev["confs"]}),
+        };
+    }
     match coins(net, addr) {
         Ok(cs) => {
             if let Some(c) = cs.iter().find(|c| c.0 == txid && c.1 == vout) {
@@ -1458,6 +1537,10 @@ mod tests {
             "outputs": [{"value": 9_990_000u64, "script": format!("0014{}", "11".repeat(20))}]});
         assert_eq!(hex::encode(sighash(&tx(false), &s, false).unwrap()), "daedb620ba18b55c761aae2e443ac30e400cc42c4f7ee52f28205329de82e735");
         assert_eq!(hex::encode(sighash(&tx(true), &s, true).unwrap()), "de107eefd0b3ff9d59e91231f74aaa13e8caa56a25d6910ef015f38f0f557151");
+        // Kotia: die Zeit steht nach der Version, auch im Signatur-Hash (Browser 2026-12-09)
+        let mut kt = tx(false);
+        kt["time"] = json!(1_796_000_000u64);
+        assert_eq!(hex::encode(sighash(&kt, &s, false).unwrap()), "e86c367802c14c14e1ea5b69bc50269268e21f1a1ac66bab1210baa8ad88a4e7");
         // und die Signatur des Browsers (noble, Schluessel 2 x 32) nimmt die Box an
         let sig = hex::decode("304402203944d2b057673c8d9d0ff0c65c3327ccddd1c35fefc39645102c5dc1df9450e70220465500593f58abe3b5931329e62e204488eccf902745ac40a2072bf3d0b9fc7401").unwrap();
         assert!(sig_ok(&sighash(&tx(true), &s, true).unwrap(), &sig, &pk(2)));
@@ -1555,6 +1638,56 @@ mod tests {
         // das Secret liest sich aus der Abhol-Transaktion
         let raw = hex::decode(assemble(&tx, &script, &sig, Some(&secret), false).unwrap()).unwrap();
         assert_eq!(find_secret(&raw, "arctest", &h), Some(secret));
+    }
+
+    /// Pepecoin und Kotia (P2SH): Abholen und Refund laufen durch Bitcoin Cores Skript-Pruefung mit den Regeln der Kette;
+    /// Kotia mit der Zeit im Signatur-Hash
+    #[test]
+    fn pepecoin_and_kotia_spends_verify() {
+        let (sk_r, pk_r) = key(31);
+        let (sk_f, pk_f) = key(32);
+        let secret = [5u8; 32];
+        let h = crate::sha256(&secret);
+        let script = htlc_script(&h, &pk_r, &pk_f, 1_600_000);
+        let to = crate::p2pkh_script(&crate::hash160(&pk_r));
+        // P2SH, DERSIG, CLTV; Kotia dazu LOW_S und NULLDUMMY (chains/kot/src/kotia.rs script_flags)
+        for (net, flags) in [("main", 1u32 | 1 << 2 | 1 << 9), ("kot", 1 | 1 << 2 | 1 << 3 | 1 << 4 | 1 << 9 | 1 << 29)] {
+            let lock = json!({"txid": hex::encode([4u8; 32]), "vout": 1, "value": 500_000_000u64, "script": hex::encode(&script), "t": 1_600_000, "at": 1_796_000_000u64});
+            let coin = out_script(net, &script);
+            assert_eq!(coin.len(), 23);
+            let p = crate::wallets::params(net).unwrap();
+            assert_eq!(crate::wallets::script_to(p, &htlc_address(net, &script).unwrap()).unwrap(), hex::encode(&coin));
+            let check = |tx: &Value, sig: &[u8], s: Option<&[u8]>| -> bool {
+                let raw = hex::decode(assemble(tx, &script, sig, s, segwit(net)).unwrap()).unwrap();
+                let t = arcade_chain::Tx::parse_with(&raw, &p.format).unwrap();
+                assert_eq!(t.time.is_some(), net == "kot");
+                match t.time {
+                    Some(time) => {
+                        let mut plain = t.clone();
+                        plain.time = None;
+                        bitcoinconsensus::verify_with_flags_and_tx_time(&coin, 500_000_000, &plain.encode_legacy(), 0, flags, time).is_ok()
+                    }
+                    None => bitcoinconsensus::verify_with_flags(&coin, 500_000_000, &raw, None, 0, flags).is_ok(),
+                }
+            };
+            let tx = spend_tx(net, &lock, &to, false).unwrap();
+            assert_eq!(tx["version"], 1);
+            let sig = sign_h(&sk_r, &sighash(&tx, &script, false).unwrap());
+            assert!(check(&tx, &sig, Some(&secret)), "{net}: collect");
+            assert!(!check(&tx, &sig, Some(&[8u8; 32])), "{net}: wrong secret");
+            let rtx = spend_tx(net, &lock, &to, true).unwrap();
+            let rs = sign_h(&sk_f, &sighash(&rtx, &script, false).unwrap());
+            assert!(check(&rtx, &rs, None), "{net}: refund");
+            let mut early = rtx.clone();
+            early["locktime"] = json!(1_599_999);
+            let es = sign_h(&sk_f, &sighash(&early, &script, false).unwrap());
+            assert!(!check(&early, &es, None), "{net}: refund too early");
+            let wrong = sign_h(&sk_r, &sighash(&rtx, &script, false).unwrap());
+            assert!(!check(&rtx, &wrong, None), "{net}: refund with the other key");
+            let raw = hex::decode(assemble(&tx, &script, &sig, Some(&secret), false).unwrap()).unwrap();
+            assert!(raw.len() <= 380, "{net}: {} bytes, the fee counts 380", raw.len());
+            assert_eq!(find_secret(&raw, net, &h), Some(secret));
+        }
     }
 
     /// tLTC/tBTC: Abholen und Refund laufen durch die Skript-Pruefung von Bitcoin Core (libbitcoinconsensus, P2WSH, BIP143)

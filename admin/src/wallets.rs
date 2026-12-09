@@ -682,6 +682,16 @@ pub fn coins_on(app: &App, net: &str, address: &str) -> Result<Vec<Value>, Strin
     }
 }
 
+/// Eine fremde Adresse auf einer geliehenen Kette lesen lassen (Swaps: die Deckung des Makers); der Stand kommt danach
+/// aus coins_on
+pub fn read_borrowed(net: &str, address: &str) {
+    if let Ok((p, Src::Borrowed)) = chain_of(net) {
+        if let Some(s) = script_to(p, address).ok().and_then(|s| hex::decode(s).ok()) {
+            borrowed_state(net, &[(address.to_string(), s)]);
+        }
+    }
+}
+
 /// Der Lese-Port von chaind-ng fuer eine Kette mit eigenem Knoten (omni.rs: ltctest)
 pub(crate) fn own_port(net: &str) -> Option<&'static str> {
     OWN.iter().find(|o| o.0 == net).map(|o| o.3)

@@ -34,9 +34,9 @@ pub const BUILTIN: &[BuiltIn] = &[
     BuiltIn {
         id: "swaps",
         image: "",
-        name: "Atomic Swaps (Testnet)",
+        name: "Atomic Swaps",
         url: "",
-        about: "HTLC swaps between tARC, tLTC and tBTC on this box's own nodes; the box never holds keys or coins.",
+        about: "HTLC swaps between tARC, tLTC, tBTC, Kotia (own nodes) and Pepecoin (borrowed). KOT and PEP are real coins. The box never holds keys or coins.",
         default_on: true,
     },
 ];

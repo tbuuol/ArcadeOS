@@ -1,4 +1,4 @@
-// Atomic Swaps (Testnet) – HTLC zwischen tARC, tLTC und tBTC auf den eigenen Knoten dieser Box (Plan v3,
+// Atomic Swaps – HTLC zwischen tARC, tLTC, tBTC, Kotia (eigene Knoten) und Pepecoin (geliehen) (Plan v3,
 // /state/log/swap-plan-2026-12-08.md). Die Box haelt nie Schluessel oder Muenzen: sie baut Transaktionen, der Browser
 // rechnet Skript, Adresse, Betraege, Ausgaben und Zeitsperren SELBST nach und signiert erst dann.
 //
@@ -55,7 +55,8 @@ export function htlcScript(H, recv, refund, t) {
   return cat(Uint8Array.of(0x63, 0x82, 0x01, 0x20, 0x88, 0xa8), pushData(H), Uint8Array.of(0x88), pushData(recv), Uint8Array.of(0x67),
     lock, Uint8Array.of(0xb1, 0x75), pushData(refund), Uint8Array.of(0x68, 0xac));
 }
-const segwit = (net) => net !== ACC;
+const segwit = (net) => net === 'ltctest' || net === 'btctest';
+const TIMED = (net) => net === 'kot';   // Kotia: jede Transaktion traegt eine Zeit, auch im Signatur-Hash
 export function outScript(net, script) {
   return segwit(net) ? cat(Uint8Array.of(0x00, 0x20), C.sha256(script)) : cat(Uint8Array.of(0xa9, 0x14), C.hash160(script), Uint8Array.of(0x87));
 }
@@ -86,7 +87,7 @@ const outpoint = (i) => cat(unhex(i.txid).reverse(), u32(i.vout));
 export function sighash(tx, script, seg) {
   const i = tx.inputs[0];
   if (!seg) {
-    return dsha(cat(u32(tx.version), varint(1), outpoint(i), varint(script.length), script, u32(i.sequence),
+    return dsha(cat(u32(tx.version), tx.time != null ? u32(tx.time) : new Uint8Array(0), varint(1), outpoint(i), varint(script.length), script, u32(i.sequence),
       varint(tx.outputs.length), outputsBytes(tx), u32(tx.locktime), u32(1)));
   }
   return dsha(cat(u32(tx.version), dsha(outpoint(i)), dsha(u32(i.sequence)), outpoint(i), varint(script.length), script,
@@ -141,7 +142,7 @@ function heightOf(net) {
 }
 
 // ------------------------------------------------------------------ eigene Adressen
-// Auszahlungen: Native SegWit auf tLTC/tBTC, die Konto-Adresse (Legacy) auf ARCADE
+// Auszahlungen: Native SegWit auf tLTC/tBTC, sonst Legacy (auf ARCADE die Konto-Adresse)
 function payTo(net) {
   const c = params(net);
   const type = segwit(net) && c.segwit && c.hrp ? 'native' : 'legacy';
@@ -184,6 +185,7 @@ function checkSpend(r, lock, script, pay, refund) {
   if (tx.outputs[0].value !== Number(lock.value) - fee) throw new Error('The fee is not the announced one – nothing signed.');
   if (Number(tx.locktime) !== (refund ? Number(lock.t) : 0)) throw new Error('The time lock of the transaction is wrong – nothing signed.');
   if (Number(tx.version) !== (segwit(net) ? 2 : 1)) throw new Error('Unexpected transaction version – nothing signed.');
+  if (TIMED(net) ? !(Math.abs(Number(tx.time) - Date.now() / 1000) < 3600) : tx.time != null) throw new Error('Unexpected transaction time – nothing signed (is your clock right?).');
 }
 
 // eine Sperre bauen (Gebuehr wie beim Senden: messen, dann genau bezahlen) und pruefen. scriptFor(t) prueft die
@@ -198,7 +200,7 @@ async function buildLock(body, net, scriptFor, value) {
   }
   const from = payFrom(net, value);
   const h = await X.api(`/api/feehint?chain=${encodeURIComponent(net)}`).catch(() => ({ min: 1 }));
-  const rate = h.min || 1;
+  const rate = Math.max(h.min || 1, chainOf(net).rate || 0);   // Pepecoin: die empfohlene Gebuehr, nicht nur die Mindestgebuehr
   let fee = 0, r, signed;
   for (let k = 0; k < 5; k++) {
     r = await X.api('/api/swaps/lock', { ...body, from: from.address, fee });
@@ -370,6 +372,7 @@ async function presignAll(box, s) {
 async function lockA(box, s) {
   const k = makerKey(s);
   if (hex(k.pub) !== s.pub_maker) throw new Error('This swap key does not come from your words.');
+  await load();   // frische Hoehen: Pepecoin hat jede Minute einen Block
   const d = Number(s.d), net = s.x;
   const b = s.locks.b;
   const hy = heightOf(s.y), hx = heightOf(net);
@@ -387,7 +390,7 @@ async function lockA(box, s) {
   const okc = await X.confirmCard(box, `Lock ${coins(s.n)} ${chainOf(net).unit} for ${s.with}?`, [
     ['You give', `${s.give.amount} ${s.give.unit} (${chainOf(net).name})`], ['You get', `${s.get.amount} ${s.get.unit} (${chainOf(s.y).name})`],
     ['Swap address', r.lock.address], ['Refund from block', `${r.lock.t} (about ${dur(tA(d) * 1.25)})`],
-    ['Lock fee', `${coins(built.fee)} ${chainOf(net).unit}`]], 'Lock');
+    ['Lock fee', `${coins(built.fee)} ${chainOf(net).unit}`], ...realRow(net, s.y)], 'Lock');
   if (!okc) { X.msg(box, 'Cancelled – nothing locked.', 'muted'); return; }
   X.msg(box, 'Sending your lock …', 'wait');
   await X.api('/api/swaps/locksend', { offer: r.offer, hex: built.hex() });
@@ -444,7 +447,7 @@ async function drawMask() {
   const m = document.getElementById('swapmask');
   if (!m) return;
   const tabs = [['how', 'How it works'], ['offers', 'Offers'], ['new', 'New offer']];
-  m.innerHTML = `<div class="swapwin"><div class="swaphead"><h2>Atomic swap <span class="pill">Testnet</span></h2>
+  m.innerHTML = `<div class="swapwin"><div class="swaphead"><h2>Atomic swap</h2>
       <button type="button" class="x" id="swapx" aria-label="Close">✕</button></div>
     <div class="tabs" id="swaptabs">${tabs.map(([k, t]) => `<button type="button" data-t="${k}" class="${k === maskTab ? 'on' : ''}">${t}</button>`).join('')}</div>
     <div class="swapbody box" id="swapbody"><p class="muted">Loading …</p></div></div>`;
@@ -461,9 +464,10 @@ async function drawMask() {
 
 function howText() {
   const lim = ov.limits || {};
-  const ch = (ov.chains || []).map((c) => `${X.esc(c.name)} (${X.esc(c.unit)}, ${c.confs} confirmations)`).join(', ');
+  const ch = (ov.chains || []).map((c) => `${X.esc(c.name)} (${X.esc(c.unit)}, ${c.confs} confirmations${c.real ? ', <b>real coins</b>' : ''}${c.borrowed ? ', borrowed node' : ''})`).join(', ');
+  const lent = (ov.chains || []).filter((c) => c.borrowed).map((c) => X.esc(c.name)).join(', ');
   return `<h3>What this is</h3>
-  <p>An atomic swap trades coins of one chain for coins of another chain directly between two people – <b>without anyone in the middle holding the coins</b>. Either both sides get their coins, or both get their own back. This arcade runs it on test networks only: ${ch}. Test coins are not real money.</p>
+  <p>An atomic swap trades coins of one chain for coins of another chain directly between two people – <b>without anyone in the middle holding the coins</b>. Either both sides get their coins, or both get their own back. Chains on this arcade: ${ch}. Coins of test networks are not real money; the others are – start with small amounts.</p>
   <h3>The idea: a lock with a secret and a clock</h3>
   <p>Each side puts its coins on a <b>swap address</b> (an HTLC – hash time locked contract). The coins there can leave in exactly two ways:</p>
   <ul><li><b>Collect:</b> the other side takes them, but only by showing a <b>secret S</b> whose fingerprint H = SHA-256(S) is written into the lock.</li>
@@ -483,6 +487,8 @@ function howText() {
   <ul><li>It <b>never holds your keys or coins</b>. Each swap has its own key, derived from your 12 words (path m/24946'/1'/…); nothing is stored in this browser – reloading locks again.</li>
   <li>Your browser checks every transaction before signing: script, swap address, amount, outputs, fee and time lock. A signature only covers exactly those outputs – the box cannot redirect anything.</li>
   <li>The pre-signed transactions only let the box <i>send</i> what you already signed: your refund to your own address, your collection to your own address.</li></ul>
+  ${lent ? `<h3>Borrowed chains</h3>
+  <p>This arcade runs no node of its own for ${lent}: the blocks come from other arcades. The box does not take their word for it – it checks the work, the difficulty, the order and the age of every block itself and finds the locks in them. If nobody delivers fresh blocks, no new lock is possible on that chain, and collections and refunds have to wait until an arcade that shares it is reachable again.</p>` : ''}
   <h3>Reachable</h3>
   <p>Only offers of makers that are reachable show up: notifications are on and their arcade has seen them within the last ${Math.round((lim.reach_secs || 10800) / 3600)} hours. Notifications carry no amounts, addresses or names.</p>
   <h3>Costs</h3>
@@ -568,6 +574,7 @@ async function take(el, o, d) {
   if (!ok) throw new Error('The maker did not answer within 30 seconds – they are not reachable right now. Nothing was locked.');
   // 2. Sperre bauen und selbst pruefen
   X.msg(el, 'Building your lock …', 'wait');
+  await load();   // frische Hoehen: Pepecoin hat jede Minute einen Block
   const hy = heightOf(net);
   const scriptFor = (t) => {
     if (Math.abs(t - (hy + blocksFor(net, tB(d)))) > 3) throw new Error('The time lock the box proposes is not the agreed one – nothing signed.');
@@ -579,7 +586,7 @@ async function take(el, o, d) {
   const okc = await X.confirmCard(el, `Lock ${coins(value)} ${chainOf(net).unit} and take the offer?`, [
     ['You give', `${o.get.amount} ${o.get.unit} (${chainOf(net).name})`], ['You get', `${o.give.amount} ${o.give.unit} (${chainOf(o.give.chain).name})`],
     ['Swap address', r.lock.address], ['Refund from block', `${r.lock.t} (about ${dur(tB(d) * 1.25)})`], ['Time d', `${d} h`],
-    ['Lock fee', `${coins(built.fee)} ${chainOf(net).unit}`], ['Acceptance fee', `about ${ov.tarc_fees} tARC`]], 'Lock and take');
+    ['Lock fee', `${coins(built.fee)} ${chainOf(net).unit}`], ['Acceptance fee', `about ${ov.tarc_fees} tARC`], ...realRow(net, o.give.chain)], 'Lock and take');
   if (!okc) { X.msg(el, 'Cancelled – nothing locked.', 'muted'); return; }
   // 3. senden, Refund vorab signieren, Annahme auf ARCADE
   X.msg(el, 'Sending your lock …', 'wait');
@@ -597,7 +604,7 @@ async function take(el, o, d) {
 
 function drawNew(body) {
   const ch = ov.chains || [];
-  const sel = (id, def) => `<select id="${id}">${ch.map((c) => `<option value="${X.esc(c.chain)}"${c.chain === def ? ' selected' : ''}>${X.esc(c.name)} (${X.esc(c.unit)})</option>`).join('')}</select>`;
+  const sel = (id, def) => `<select id="${id}">${ch.map((c) => `<option value="${X.esc(c.chain)}"${c.chain === def ? ' selected' : ''}>${X.esc(c.name)} (${X.esc(c.unit)}${c.real ? ', real coins' : ''})</option>`).join('')}</select>`;
   if (ov.open_offer) {
     body.innerHTML = `${pushLine()}<p class="muted">You already have an open offer (one at a time for now). Withdraw it under “Offers” to post a new one.</p>`;
     wirePush(body);
@@ -618,6 +625,14 @@ function drawNew(body) {
   };
 }
 
+// Warnzeile der Bestaetigung: echte Coins, und echte gegen Test-Coins (give: was ICH gebe)
+function realRow(give, get) {
+  const a = chainOf(give).real, b = chainOf(get).real;
+  if (a && !b) return [['Warning', `You give REAL coins (${chainOf(give).unit}) and get test coins without value (${chainOf(get).unit}).`]];
+  if (a || b) return [['Real coins', [give, get].filter((n) => chainOf(n).real).map((n) => chainOf(n).unit).join(' and ')]];
+  return [];
+}
+
 async function postOffer(body) {
   const x = body.querySelector('#nwx').value, y = body.querySelector('#nwy').value;
   const na = body.querySelector('#nwn').value.trim(), ma = body.querySelector('#nwm').value.trim();
@@ -636,7 +651,7 @@ async function postOffer(body) {
   X.msg(body, '', 'muted');
   const okc = await X.confirmCard(body, 'Post this swap offer on ARCADE?', [
     ['You give', `${coins(n)} ${chainOf(x).unit} (${chainOf(x).name})`], ['You get', `${coins(m)} ${chainOf(y).unit} (${chainOf(y).name})`],
-    ['Minimum time', `${dmin} h`], ['Valid', `${hours} h (until ARCADE block ${exp})`], ['Fee', `${coins(r.tx.fee)} tARC (Testnet)`]], 'Post offer');
+    ['Minimum time', `${dmin} h`], ['Valid', `${hours} h (until ARCADE block ${exp})`], ['Fee', `${coins(r.tx.fee)} tARC (Testnet)`], ...realRow(x, y)], 'Post offer');
   if (!okc) { X.msg(body, 'Cancelled.', 'muted'); return; }
   await sendArcade(r, 'offer');
   X.toast('Offer posted – it shows up with the next ARCADE block. Keep notifications on.');

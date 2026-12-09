@@ -87,7 +87,33 @@ pub fn account_coins(script_hex: &str) -> Vec<(String, u32, u64, bool)> {
     coins_of(script_hex, true)
 }
 
+/// Gilt gemerktes Wechselgeld noch? Nur solange seine Transaktion wartet (oder der Ledger ihren Block noch nicht gelesen
+/// hat). Steht sie im Ledger, zaehlt allein der: dasselbe Konto kann das Wechselgeld ueber eine andere Arcade ausgegeben
+/// haben (2026-12-09, Swap: "missing_coin"). Kennt der Knoten sie nicht mehr, gibt es das Wechselgeld nicht.
+/// `a` = Antwort von gettxheight ({"r": ...} / {"e": ...}), None = kein Knoten.
+fn change_counts(a: Option<&Value>, ledger: Option<u32>) -> bool {
+    match a.and_then(|a| a.get("r")) {
+        None => true,
+        Some(r) if r.is_null() => false,
+        Some(r) => r["height"].as_u64().is_none_or(|h| ledger.is_none_or(|l| h > u64::from(l))),
+    }
+}
+
+/// Die Transaktionen eigener Sendungen, deren Wechselgeld nicht mehr gilt (change_counts)
+fn stale_change(script_hex: &str) -> Vec<String> {
+    let ids: Vec<String> = sent().lock().unwrap().iter().filter(|x| x.script == script_hex && x.change.is_some()).map(|x| x.txid.clone()).collect();
+    if ids.is_empty() {
+        return ids;
+    }
+    // erst der Stand des Ledgers, dann der Knoten: coins_of liest den Ledger danach, er ist also mindestens so weit
+    let ledger = crate::arcgit::height();
+    let calls: Vec<(String, Value)> = ids.iter().map(|t| ("gettxheight".to_string(), json!([t]))).collect();
+    let answers = crate::arc::call(&calls).unwrap_or_default();
+    ids.into_iter().enumerate().filter(|(i, _)| !change_counts(answers.get(*i), ledger)).map(|(_, t)| t).collect()
+}
+
 fn coins_of(script_hex: &str, incoming: bool) -> Vec<(String, u32, u64, bool)> {
+    let stale = stale_change(script_hex);
     let script = hex::decode(script_hex).unwrap_or_default();
     let mut all: Vec<(String, u32, u64, bool)> = crate::arcgit::coins_of(&script).into_iter().map(|c| (c.0, c.1, c.2, true)).collect();
     let mut s = sent().lock().unwrap();
@@ -97,7 +123,7 @@ fn coins_of(script_hex: &str, incoming: bool) -> Vec<(String, u32, u64, bool)> {
         all.retain(|c| !x.spent.iter().any(|(id, n)| *id == c.0 && *n == c.1));
     }
     for x in s.iter().filter(|x| x.script == script_hex) {
-        if let Some(c) = &x.change {
+        if let Some(c) = x.change.as_ref().filter(|_| !stale.contains(&x.txid)) {
             let spent_later = s.iter().any(|y| y.spent.iter().any(|(id, n)| *id == c.0 && *n == c.1));
             if !spent_later && !all.iter().any(|a| a.0 == c.0 && a.1 == c.1) {
                 all.push((c.0.clone(), c.1, c.2, false));
@@ -309,6 +335,17 @@ mod tests {
         assert_eq!(DUST, 100_000);
         assert_eq!(crate::home::home().fee_per_kb, FEE_PER_KB);
         assert_eq!(crate::home::home().dust, DUST);
+    }
+
+    #[test]
+    fn change_counts_only_until_the_ledger_has_it() {
+        let at = |h: Value| json!({"r": {"height": h}});
+        assert!(change_counts(None, Some(100)), "no node: as before");
+        assert!(change_counts(Some(&json!({"e": [-1, "x"]})), Some(100)));
+        assert!(change_counts(Some(&at(Value::Null)), Some(100)), "waiting");
+        assert!(change_counts(Some(&at(json!(101))), Some(100)), "in a block the ledger has not read");
+        assert!(!change_counts(Some(&at(json!(100))), Some(100)), "the ledger knows it: only the ledger counts");
+        assert!(!change_counts(Some(&json!({"r": null})), Some(100)), "the node no longer knows it");
     }
 
     #[test]

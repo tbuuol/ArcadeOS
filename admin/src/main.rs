@@ -48,6 +48,7 @@ mod arcl;
 mod arcwrite;
 mod home;
 mod names;
+mod chainwatch;
 mod swaps;
 mod webpush;
 use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
@@ -673,6 +674,10 @@ fn main() {
     std::thread::spawn(arc::run);
     // Atomic Swaps (Testnet): Wachposten fuer Sperren, Secret, Abholen und Refunds (swaps.rs)
     std::thread::spawn(swaps::run);
+    // Swaps auf Pepecoin (geliehen) und Kotia: der Waechter liest die Bloecke selbst (chainwatch.rs)
+    for net in chainwatch::NETS {
+        std::thread::spawn(move || chainwatch::run(net));
+    }
     // Raeume fuer App-Fenster (rt.rs; Caddy: /rt/* der Arcade-Seite)
     let a = app.clone();
     let rl = env("ADMIN_RT_LISTEN", "127.0.0.1:8099");

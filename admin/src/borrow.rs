@@ -618,6 +618,51 @@ fn exact_difficulty(peer: &str, net: &str, p: &'static ChainParams, raw: &[u8], 
     Ok(())
 }
 
+/// Alle Teiler einer Chain gleichzeitig dasselbe fragen (hoechstens 8): die Antworten, die kamen
+fn ask_all(net: &str, m: &str, params: Value) -> Vec<Value> {
+    if st().lock().unwrap().borrow.get(net) != Some(&true) {
+        return Vec::new();
+    }
+    let calls = vec![(m.to_string(), params)];
+    let threads: Vec<_> = sharers(net).into_iter().take(8).map(|peer| {
+        let (net, calls) = (net.to_string(), calls.clone());
+        std::thread::spawn(move || ask_once(&peer, &net, &calls).ok().and_then(|a| a.into_iter().next()))
+    }).collect();
+    threads.into_iter().filter_map(|t| t.join().ok().flatten()).collect()
+}
+
+/// Welchen Block die Teiler an einer Hoehe nennen (chainwatch.rs: womit der Swap-Waechter anfaengt)
+pub fn hashes_at(net: &str, height: u32) -> Vec<String> {
+    ask_all(net, "getblockhash", json!([height])).iter().filter_map(|a| a["r"].as_str().map(|s| s.to_ascii_lowercase())).collect()
+}
+
+/// Eine signierte Transaktion an ALLE Teiler geben (Swaps: ein einzelner koennte sie annehmen und liegen lassen).
+/// Gut, sobald einer genau diese Transaktion nennt oder sie schon hat.
+pub fn send_all(net: &str, hexs: &str) -> Result<String, String> {
+    let l = lendable().iter().find(|l| l.net == net).ok_or("unknown chain")?;
+    let raw = hex::decode(hexs).map_err(|_| "not a transaction")?;
+    let want = Tx::parse_with(&raw, &l.params.format).map_err(|_| "transaction unreadable")?.txid.to_hex();
+    let answers = ask_all(net, "sendrawtransaction", json!([hexs]));
+    sent(&answers, &want).map_err(|e| if e.is_empty() { format!("no arcade sharing {} answered", l.name) } else { e })
+}
+
+fn sent(answers: &[Value], want: &str) -> Result<String, String> {
+    let mut why = String::new();
+    for a in answers {
+        if a["r"].as_str().is_some_and(|r| r.eq_ignore_ascii_case(want)) {
+            return Ok(want.to_string());
+        }
+        if !a["e"].is_null() {
+            let e = a["e"]["message"].as_str().or(a["e"].as_str()).map(String::from).unwrap_or_else(|| a["e"].to_string());
+            if e.contains("already in") || e.contains("already-in-mempool") || e.contains("already known") {
+                return Ok(want.to_string());
+            }
+            why = e;
+        }
+    }
+    Err(why)
+}
+
 /// Alle TIPS_EVERY, nur fuer geliehene Chains mit mindestens zwei Teilern: alle nach dem Block an derselben Hoehe
 /// fragen (etwas unter dem niedrigsten Angebot, damit alle ihn haben) und vergleichen. Abweichungen stehen in der
 /// Admin-Oberflaeche und im Protokoll; wer recht hat, laesst sich daraus nicht sagen.
@@ -734,6 +779,16 @@ mod tests {
         let mut b = hex::decode(hex_s).unwrap();
         b[at] ^= 1;
         hex::encode(b)
+    }
+
+    #[test]
+    fn sent_only_counts_this_transaction() {
+        let t = "ab".repeat(32);
+        assert!(sent(&[], &t).is_err());
+        assert!(sent(&[json!({"r": "cd".repeat(32)})], &t).is_err());
+        assert_eq!(sent(&[json!({"e": "bad-txns"})], &t), Err("bad-txns".into()));
+        assert_eq!(sent(&[json!({"e": "x"}), json!({"r": t})], &t), Ok(t.clone()));
+        assert_eq!(sent(&[json!({"e": {"message": "txn-already-in-mempool"}})], &t), Ok(t.clone()));
     }
 
     #[test]
