@@ -286,6 +286,37 @@ impl Net {
         r
     }
 
+    fn coins_height(&self) -> u32 {
+        self.txs.lock().unwrap().as_ref().map_or(0, |t| t.coins.height())
+    }
+
+    fn set_aside(&self, id: Hash256, raw: &[u8], from: u64, at: u32) {
+        if let Some(t) = self.txs.lock().unwrap().as_ref() {
+            t.mempool.lock().unwrap().set_aside(id, raw, from, at);
+        }
+    }
+
+    /// After a new block: the transactions set aside are checked again; what the mempool takes now is announced, once,
+    /// as any other from a peer.
+    fn recheck_waiting(&self) {
+        if self.ready().is_err() {
+            return;
+        }
+        let Some(c) = self.chain() else { return };
+        let (taken, at) = {
+            let g = self.txs.lock().unwrap();
+            let Some(t) = g.as_ref() else { return };
+            let taken = t.mempool.lock().unwrap().recheck(c.params, &*t.coins);
+            (taken, t.coins.height())
+        };
+        for (id, from) in &taken {
+            self.announce_tx(*id, Some(*from));
+        }
+        if !taken.is_empty() {
+            self.log(&format!("mempool: {} transactions that waited for block {at} taken", taken.len()));
+        }
+    }
+
     fn mempool_raw(&self, id: &Hash256, kind: u32) -> Option<Vec<u8>> {
         let g = self.txs.lock().unwrap();
         let t = g.as_ref()?;
@@ -293,9 +324,13 @@ impl Net {
         mp.txs.get(id).map(|m| tx_for_getdata(kind, &m.tx))
     }
 
+    /// Waiting here already: in the mempool, or set aside until the next block.
     fn mempool_has(&self, id: &Hash256) -> bool {
         let g = self.txs.lock().unwrap();
-        g.as_ref().is_some_and(|t| t.mempool.lock().unwrap().txs.contains_key(id))
+        g.as_ref().is_some_and(|t| {
+            let mp = t.mempool.lock().unwrap();
+            mp.txs.contains_key(id) || mp.is_waiting(id)
+        })
     }
 
     /// A transaction from us (RPC): checked, taken, announced to every peer that relays transactions. One already
@@ -671,9 +706,15 @@ impl Net {
                     return Ok(());
                 }
                 c.known.lock().unwrap().insert(tx.txid);
-                if self.accept(p).is_ok() {
+                let at = self.coins_height();
+                match self.accept(p) {
                     // Core relays what its mempool takes
-                    self.announce_tx(tx.txid, Some(c.id));
+                    Ok(_) => {
+                        self.announce_tx(tx.txid, Some(c.id));
+                    }
+                    // perhaps a coin of a block we do not have yet: checked again after the next one (keeper_thread)
+                    Err(e) if e == crate::mempool::MISSING => self.set_aside(tx.txid, p, c.id, at),
+                    Err(_) => {}
                 }
             }
             "notfound" => {
@@ -731,6 +772,7 @@ impl Net {
                     c.send("ping", &nonce.to_le_bytes());
                 }
             }
+            self.recheck_waiting();
             // a synced tip that moved on: every peer hears of the new blocks (at most the last 10)
             let tip = chain.stored();
             if tip != last_tip && tip + 6 >= chain.htip() {
@@ -1269,6 +1311,65 @@ mod tests {
         assert!(!got.iter().any(|c| c == "inv" || c == "getaddr" || c == "addr" || c == "mempool"), "{got:?}");
         c.net.shutdown();
         for h in hs {
+            h.join().unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Coins that come with a block later on.
+    struct Later(Mutex<(HashMap<OutKey, Coin>, u32)>);
+    impl CoinSource for Later {
+        fn coin(&self, txid: &Hash256, vout: u32) -> Option<Coin> {
+            self.0.lock().unwrap().0.get(&outkey(txid, vout)).cloned()
+        }
+        fn height(&self) -> u32 {
+            self.0.lock().unwrap().1
+        }
+    }
+
+    #[test]
+    fn a_peers_transaction_that_is_ahead_of_our_index_is_taken_with_the_block_and_announced_once() {
+        let (l, a) = listener();
+        let (c, mp, d) = chain("wait", &format!("peers={a}\noutbound=1\nblock_relay=0\n"));
+        let coins = Arc::new(Later(Mutex::new((HashMap::new(), 1000))));
+        c.net.set_txs(mp.clone(), coins.clone());
+        let hs = c.net.spawn();
+        let port = 21000 + (std::process::id() % 20000) as u16;
+        let lh = crate::listen::start(c.clone(), &format!("127.0.0.1:{port}")).unwrap();
+        let mut out = accept_within(&l, Duration::from_secs(5)).unwrap();
+        shake(&mut out, true);
+        let mut inb = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+        inb.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        inb.write_all(&encode_message(P.magic, "version", &their_version(true, CORE_SERVICES))).unwrap();
+        wait_for(&mut inb, "verack");
+        inb.write_all(&encode_message(P.magic, "verack", &[])).unwrap();
+        assert!(until(Duration::from_secs(5), || c.net.counts() == (1, 0, 1)));
+        let raw = spend(Hash256([3; 32]), 9_000_000);
+        let id = arcade_chain::Tx::parse(&raw).unwrap().txid;
+        out.write_all(&encode_message(P.magic, "inv", &inv_payload(MSG_TX, &[id]))).unwrap();
+        wait_for(&mut out, "getdata");
+        out.write_all(&encode_message(P.magic, "tx", &raw)).unwrap();
+        assert!(until(Duration::from_secs(5), || mp.lock().unwrap().is_waiting(&id)));
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(mp.lock().unwrap().txs.is_empty(), "no block yet");
+        // one we send ourselves is not set aside: the caller hears why
+        assert_eq!(c.net.submit(&spend(Hash256([4; 32]), 9_000_000)).unwrap_err(), crate::mempool::MISSING);
+        // the block with its coin is indexed
+        {
+            let mut g = coins.0.lock().unwrap();
+            g.0.insert(outkey(&Hash256([3; 32]), 0), Coin { value: 10_000_000, height: 1001, coinbase: false, pegout: false, script: vec![0x51] });
+            g.1 = 1001;
+        }
+        assert!(until(Duration::from_secs(5), || mp.lock().unwrap().txs.contains_key(&id)));
+        assert_eq!(crate::listen::parse_inv(&wait_for(&mut inb, "inv")), vec![(MSG_TX, id)]);
+        // announced once
+        inb.set_read_timeout(Some(Duration::from_millis(1500))).unwrap();
+        while let Ok((cmd, _)) = read_msg(&mut inb, P.magic, MAX_BIG) {
+            assert_ne!(cmd, "inv");
+        }
+        c.progress.stop.store(true, Ordering::SeqCst);
+        c.net.shutdown();
+        for h in hs.into_iter().chain(lh) {
             h.join().unwrap();
         }
         let _ = std::fs::remove_dir_all(&d);
