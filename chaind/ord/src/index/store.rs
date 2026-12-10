@@ -3,11 +3,26 @@
 //! nur Bloecke mit `OrdSink::lag` Bestaetigungen ein, bis dorthin kommt kein Reorg (ein tieferer haelt laut an und
 //! braucht einen Neuaufbau). ord selbst nimmt Reorgs mit redb-Savepoints zurueck; hier gibt es nichts zurueckzunehmen.
 
+use chaind_core::cache::{Cache, Found};
 use heed::types::Bytes;
 use heed::{Database, Env, RoTxn, RwTxn};
+use std::sync::Mutex;
+
+/// Schluessel einer Sat-Liste: `R` + Outpoint
+type SatKey = [u8; 37];
 
 pub struct Store {
     kv: Database<Bytes, Bytes>,
+    /// Beim Aufholen: die Sat-Listen (`R`) im Speicher (chaind_core::cache). Nur `Batch` (der Index-Faden) sieht sie;
+    /// Abfragen lesen, was auf der Platte steht.
+    sats: Mutex<Option<Cache<SatKey>>>,
+}
+
+fn sat_key(key: &[u8]) -> Option<SatKey> {
+    if key.first() != Some(&b'R') {
+        return None;
+    }
+    key.try_into().ok()
 }
 
 fn e(x: heed::Error) -> String {
@@ -22,7 +37,7 @@ impl Store {
     /// Eine weitere Tabelle in derselben Umgebung (ord-metaprotocols: `ordmeta`)
     pub fn open_named(env: &Env, w: &mut RwTxn, kv: &str) -> Result<Store, String> {
         let kv = env.create_database(w, Some(kv)).map_err(e)?;
-        Ok(Store { kv })
+        Ok(Store { kv, sats: Mutex::new(None) })
     }
 
     /// Nur lesend an eine bestehende Tabelle haengen (Vergleichswerkzeug): legt nichts an
@@ -32,7 +47,33 @@ impl Store {
 
     pub fn open_ro_named(env: &Env, r: &RoTxn, name: &str) -> Result<Store, String> {
         let kv = env.open_database(r, Some(name)).map_err(e)?.ok_or_else(|| format!("{name}: Tabelle fehlt"))?;
-        Ok(Store { kv })
+        Ok(Store { kv, sats: Mutex::new(None) })
+    }
+
+    pub fn buffer_begin(&self) {
+        *self.sats.lock().unwrap() = Some(Cache::default());
+    }
+
+    pub fn buffered(&self) -> u64 {
+        self.sats.lock().unwrap().as_ref().map_or(0, |c| c.bytes())
+    }
+
+    /// Den Puffer in Schluessel-Reihenfolge schreiben; danach wird wieder direkt geschrieben
+    pub fn buffer_flush(&self, w: &mut RwTxn) -> Result<(), String> {
+        let Some(mut c) = self.sats.lock().unwrap().take() else { return Ok(()) };
+        for (k, v) in c.drain_sorted() {
+            match v {
+                Some(v) => self.kv.put(w, &k, &v).map_err(e)?,
+                None => {
+                    self.kv.delete(w, &k).map_err(e)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn buffer_drop(&self) {
+        *self.sats.lock().unwrap() = None;
     }
 
 
@@ -133,7 +174,39 @@ pub struct Batch<'a, 't> {
 
 impl Batch<'_, '_> {
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        if let (Some(k), Some(c)) = (sat_key(key), self.s.sats.lock().unwrap().as_ref()) {
+            match c.get(&k) {
+                Found::Value(v) => return Ok(Some(v.to_vec())),
+                Found::Gone => return Ok(None),
+                Found::Unknown => {}
+            }
+        }
         self.s.get(self.w, key)
+    }
+
+    /// Lesen und entfernen
+    pub fn take(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        if let (Some(k), Some(c)) = (sat_key(key), self.s.sats.lock().unwrap().as_mut()) {
+            return match c.take(k) {
+                Found::Value(v) => Ok(Some(v.into_vec())),
+                Found::Gone => Ok(None),
+                Found::Unknown => self.s.get(self.w, key),
+            };
+        }
+        let v = self.s.get(self.w, key)?;
+        if v.is_some() {
+            self.s.kv.delete(self.w, key).map_err(e)?;
+        }
+        Ok(v)
+    }
+
+    /// Wie `put` fuer einen Schluessel, den es sicher noch nicht gibt (Ausgang einer Tx, die keine Coinbase ist)
+    pub fn put_new(&mut self, key: &[u8], val: &[u8]) -> Result<(), String> {
+        if let (Some(k), Some(c)) = (sat_key(key), self.s.sats.lock().unwrap().as_mut()) {
+            c.put_new(k, val);
+            return Ok(());
+        }
+        self.put(key, val)
     }
 
     pub fn prefix(&self, pre: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
@@ -151,10 +224,18 @@ impl Batch<'_, '_> {
     }
 
     pub fn put(&mut self, key: &[u8], val: &[u8]) -> Result<(), String> {
+        if let (Some(k), Some(c)) = (sat_key(key), self.s.sats.lock().unwrap().as_mut()) {
+            c.put(k, val);
+            return Ok(());
+        }
         self.s.kv.put(self.w, key, val).map_err(e)
     }
 
     pub fn delete(&mut self, key: &[u8]) -> Result<(), String> {
+        if let (Some(k), Some(c)) = (sat_key(key), self.s.sats.lock().unwrap().as_mut()) {
+            c.take(k);
+            return Ok(());
+        }
         self.s.kv.delete(self.w, key).map_err(e)?;
         Ok(())
     }

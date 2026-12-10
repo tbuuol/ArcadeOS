@@ -716,11 +716,16 @@ fn index_runes(b: &mut Batch, network: Network, block: &Block, height: u32, spen
 }
 
 /// Die Sat-Ranges eines Ausgangs schreiben (Sat-Index; Ausgaenge ohne Sats nicht, Nutzer S1)
-fn write_sat_ranges(b: &mut Batch, outpoint: OutPoint, sat_ranges: &[u8]) -> R<()> {
+/// `coinbase`: ihre txid kann es (vor BIP34) schon geben, dann wird ueberschrieben; jede andere ist neu
+fn write_sat_ranges(b: &mut Batch, outpoint: OutPoint, sat_ranges: &[u8], coinbase: bool) -> R<()> {
   if sat_ranges.is_empty() {
     return Ok(());
   }
-  b.put(&key::sat_ranges(&outpoint), sat_ranges)
+  if coinbase {
+    b.put(&key::sat_ranges(&outpoint), sat_ranges)
+  } else {
+    b.put_new(&key::sat_ranges(&outpoint), sat_ranges)
+  }
 }
 
 /// index_utxo_entries (Inscriptions- und Sat-Teil, ohne Adress-Index) + commit fuer einen Block
@@ -812,11 +817,8 @@ fn index_utxo_entries(
         };
         let sat_ranges = if sats {
           let k = key::sat_ranges(&outpoint);
-          match inscription_updater.b.get(&k)? {
-            Some(ranges) => {
-              inscription_updater.b.delete(&k)?;
-              ranges
-            }
+          match inscription_updater.b.take(&k)? {
+            Some(ranges) => ranges,
             None if value == 0 => Vec::new(),
             // ein Peg-out-Ausgang der (uebergangenen) HogEx: Sats aus MWEB, unbekannt
             None if coin.pegout => unknown_sat_ranges(value),
@@ -897,7 +899,7 @@ fn index_utxo_entries(
     for (vout, (output_utxo_entry, sat_ranges)) in output_utxo_entries.into_iter().zip(output_sat_ranges).enumerate() {
       let vout = u32::try_from(vout).unwrap();
       write_output(inscription_updater.b, (height, u32::try_from(tx_offset).unwrap()), OutPoint { txid, vout }, &output_utxo_entry)?;
-      write_sat_ranges(inscription_updater.b, OutPoint { txid, vout }, &sat_ranges)?;
+      write_sat_ranges(inscription_updater.b, OutPoint { txid, vout }, &sat_ranges, tx_offset == 0)?;
     }
   }
 

@@ -7,7 +7,7 @@
 //! disk, and it indexes only from stage Live on.
 
 mod index;
-pub use index::{run, Index};
+pub use index::{run, Index, BUFFER_MAX};
 mod owner;
 mod swapwatch;
 pub use swapwatch::SwapWatch;
@@ -628,6 +628,165 @@ mod tests {
         assert_eq!(rpc.shared(), &["getaddresscoins"]);
         assert!(rpc.call("omni_getinfo", &[]).is_none());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    struct Made(Vec<arcade_chain::Block>);
+    impl chaind_core::sink::BlockSource for Made {
+        fn block(&self, h: u32) -> Option<arcade_chain::Block> {
+            self.0.get(h.checked_sub(1)? as usize).cloned()
+        }
+    }
+
+    /// Every table of an index, entry by entry (`undo` and `ids` apart: a buffered batch keeps fewer of them)
+    type Dump = std::collections::BTreeMap<String, Vec<(Vec<u8>, Vec<u8>)>>;
+    fn dump(idx: &index::Index) -> Dump {
+        let r = idx.env.read_txn().unwrap();
+        ["meta", "out", "addr", "ids", "undo", "ord", "ordmeta", "protocols", "omni", "omni_undo"]
+            .iter()
+            .filter_map(|n| {
+                let db = idx.env.open_database::<heed::types::Bytes, heed::types::Bytes>(&r, Some(n)).unwrap()?;
+                Some((n.to_string(), db.iter(&r).unwrap().map(|x| x.unwrap()).map(|(k, v)| (k.to_vec(), v.to_vec())).collect()))
+            })
+            .collect()
+    }
+
+    fn assert_same(plain: &Dump, buffered: &Dump, kept: usize) {
+        for (name, a) in plain {
+            let b = &buffered[name];
+            if name == "ids" || name == "undo" {
+                assert!(b.len() >= kept, "{name}: {} kept", b.len());
+                let n = a.len().min(b.len());
+                assert!(a[a.len() - n..] == b[b.len() - n..], "{name}");
+            } else {
+                assert!(a == b, "{name}: {} and {} entries", a.len(), b.len());
+            }
+        }
+    }
+
+    /// The write buffer of a catching-up index (chaind_core::cache) changes nothing in the tables: random blocks, once
+    /// written directly and once in buffered batches, with a batch lost half way, a repeated coinbase id, and the
+    /// change to normal batches with a reorg after it.
+    #[test]
+    fn a_buffered_index_is_the_same_as_a_direct_one() {
+        let mut x = 0x9e3779b97f4a7c15u64;
+        let mut rnd = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let script = |n: u64| {
+            if n % 7 == 0 {
+                let mut s = vec![0x51, 33, 2];
+                s.extend([n as u8; 32]);
+                s.extend([0x51, 0xae]);
+                return s;
+            }
+            let mut s = vec![0x76, 0xa9, 20];
+            s.extend([n as u8; 20]);
+            s.extend([0x88, 0xac]);
+            s
+        };
+        let mut coins: Vec<(arcade_chain::Hash256, u32, u64)> = Vec::new();
+        let mut blocks = Vec::new();
+        for h in 1..=420u32 {
+            // now and then the coinbase of an earlier block again, byte for byte (possible before BIP34)
+            let salt = if h % 50 == 0 { h - 3 } else { h };
+            let cb = spend(&[(arcade_chain::Hash256::ZERO, 0xffff_ffff, salt.to_le_bytes().to_vec())], &[(5_000_000_000, script(salt as u64 % 40))]);
+            coins.retain(|c| c.0 != cb.txid);
+            let mut txs = vec![cb];
+            for _ in 0..rnd(12) {
+                let n = (1 + rnd(4)).min(coins.len() as u64);
+                if n == 0 {
+                    break;
+                }
+                let mut inputs = Vec::new();
+                let mut sum = 0;
+                for _ in 0..n {
+                    // young coins more often than old ones
+                    let span = if rnd(4) == 0 { coins.len() } else { coins.len().min(15) } as u64;
+                    let c = coins.remove(coins.len() - 1 - rnd(span) as usize);
+                    sum += c.2;
+                    inputs.push((c.0, c.1, vec![]));
+                }
+                let mut outputs = Vec::new();
+                for _ in 0..rnd(4) {
+                    let v = rnd(sum + 1);
+                    outputs.push((v, script(rnd(40))));
+                    sum -= v;
+                }
+                outputs.push((sum, script(rnd(40))));
+                let t = spend(&inputs, &outputs);
+                coins.extend(t.outputs.iter().enumerate().map(|(n, o)| (t.txid, n as u32, o.value)));
+                txs.push(t);
+            }
+            coins.push((txs[0].txid, 0, 5_000_000_000));
+            let mut id = [7u8; 32];
+            id[..4].copy_from_slice(&h.to_le_bytes());
+            blocks.push(arcade_chain::Block { id: arcade_chain::Hash256(id), header: arcade_chain::Header::parse(&[0u8; 80]), auxpow: None, txs, sig: None, extra: Vec::new() });
+        }
+        let blocks = Made(blocks);
+        let open = |n: &str| {
+            let d = std::env::temp_dir().join(format!("chaind-ltc-buffer-{n}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            let ord = Arc::new(ord_mainnet().unwrap());
+            let proto = Arc::new(ProtocolsSink::new(chaind_protocols::LTC_MAINNET, ord.clone()));
+            let omni = Arc::new(OmniSink::new(&chaind_omni::params::OMNILITE_LTC));
+            (index::Index::open_with(&d, vec![ord, proto, omni]).unwrap(), d)
+        };
+        let run = |idx: &index::Index, from: u32, to: u32, buffered: bool| {
+            let mut w = idx.env.write_txn().unwrap();
+            if buffered {
+                idx.buffer_begin();
+            }
+            for h in from..=to {
+                idx.apply_block_from(&mut w, &blocks.0[h as usize - 1], h, &blocks).unwrap();
+            }
+            if buffered {
+                assert!(idx.buffered() > 0);
+            }
+            idx.buffer_flush(&mut w).unwrap();
+            assert_eq!(idx.buffered(), 0);
+            idx.set_indexed(&mut w, to).unwrap();
+            w.commit().unwrap();
+        };
+        let ((plain, d1), (buf, d2)) = (open("plain"), open("buf"));
+        let mut at = 0;
+        for to in [1, 4, 90, 91, 260, 400] {
+            run(&plain, at + 1, to, false);
+            if to == 260 {
+                // a batch that fails: the transaction and the buffer go together
+                let mut w = buf.env.write_txn().unwrap();
+                buf.buffer_begin();
+                for h in at + 1..=to - 20 {
+                    buf.apply_block_from(&mut w, &blocks.0[h as usize - 1], h, &blocks).unwrap();
+                }
+                drop(w);
+                buf.buffer_drop();
+                assert_eq!(buf.indexed(), at);
+            }
+            run(&buf, at + 1, to, true);
+            assert_same(&dump(&plain), &dump(&buf), (to as usize).min(20));
+            at = to;
+        }
+        // near the tip: normal batches, and the last five blocks back and in again
+        for i in [&plain, &buf] {
+            run(i, 401, 420, false);
+            let mut w = i.env.write_txn().unwrap();
+            for h in (416..=420).rev() {
+                i.unapply_block(&mut w, h).unwrap();
+            }
+            i.set_indexed(&mut w, 415).unwrap();
+            w.commit().unwrap();
+        }
+        assert_same(&dump(&plain), &dump(&buf), 20);
+        run(&plain, 416, 420, false);
+        run(&buf, 416, 420, false);
+        let end = dump(&buf);
+        assert_same(&dump(&plain), &end, 20);
+        assert!(end["out"].len() > 100 && end["ord"].iter().filter(|e| e.0[0] == b'R').count() > 100);
+        let _ = std::fs::remove_dir_all(&d1);
+        let _ = std::fs::remove_dir_all(&d2);
     }
 
     fn mainnet_view(d: &std::path::Path, progress: Arc<Progress>) -> ChainView {

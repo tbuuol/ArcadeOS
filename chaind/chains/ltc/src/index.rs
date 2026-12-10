@@ -22,20 +22,30 @@ use chaind_core::consensus::{self, Spent};
 use chaind_core::mempool::{Coin, CoinSource};
 use chaind_core::sink::BlockSource;
 use chaind_core::ChainView;
+use chaind_core::cache::{Cache, Found};
 use heed::types::Bytes;
 use heed::{Database, DatabaseFlags, Env, EnvFlags, EnvOpenOptions, RwTxn};
+use std::collections::BTreeMap;
+use std::ops::Bound;
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 pub const UNDO_KEEP: u32 = 300;
 /// Blocks in one write transaction, and the longest one runs.
 const BATCH_BLOCKS: u32 = 2000;
 const BATCH_TIME: Duration = Duration::from_secs(5);
-/// Weit unter der gesetzten Hoehe (Aufholen, Neuaufbau): grosse Stapel, ein Absturz verliert hoechstens einen
+/// Weit unter der gesetzten Hoehe (Aufholen, Neuaufbau): grosse Stapel mit Schreib-Puffer (`Buffer`), ein Absturz
+/// verliert hoechstens einen. Laenger lohnt kaum: von den ausgegebenen Muenzen sind 83 % hoechstens 1000 Bloecke alt,
+/// 89 % hoechstens 5000 (gemessen 2026-12-09, /state/log/index-cache-plan-2026-12-09.md).
 const BULK_BLOCKS: u32 = 50_000;
-const BULK_TIME: Duration = Duration::from_secs(60);
-/// What a batch holds from the pool while it works.
+const BULK_TIME: Duration = Duration::from_secs(300);
+/// The most the buffer of a bulk batch takes from the pool; it is written earlier if the pool has no more.
+pub const BUFFER_MAX: u64 = 400 << 20;
+/// What a batch holds from the pool while it works, and the steps a buffer grows in.
 const LEASE: u64 = 32 << 20;
+/// Undo records a bulk batch leaves on disk: no reorg comes there, but a sink with a lag reads them (at least its lag)
+const SETTLED_KEEP: u32 = 20;
 
 /// the fixed part of an `out` record
 const OUT_LEN: usize = OWNER_LEN + 8 + 4 + 1;
@@ -52,8 +62,34 @@ pub struct Index {
     addr: Database<Bytes, Bytes>,
     ids: Database<Bytes, Bytes>,
     undo: Database<Bytes, Bytes>,
+    /// while a bulk batch runs: its changes in memory, written before its commit
+    buffer: Mutex<Option<Buffer>>,
     /// Zusatz-Indizes im selben Durchlauf und derselben Transaktion (chaind_core::sink), z.B. Omni
     sinks: Vec<std::sync::Arc<dyn chaind_core::sink::BlockSink>>,
+}
+
+/// What a bulk batch changed in `out`, `addr`, `ids` and `undo` and has not written yet. Queries never see it: they read
+/// what is committed, as `indexed` says.
+#[derive(Default)]
+struct Buffer {
+    out: Cache<OutPoint>,
+    /// owner + `addr_val`; an entry has no value. Its height and outpoint make it new each time.
+    addr: Cache<[u8; OWNER_LEN + ADDR_LEN]>,
+    /// the last blocks only: id and undo record
+    undo: BTreeMap<u32, ([u8; 32], Vec<u8>)>,
+}
+
+impl Buffer {
+    fn bytes(&self) -> u64 {
+        self.out.bytes() + self.addr.bytes() + self.undo.values().map(|u| u.1.len() as u64).sum::<u64>()
+    }
+}
+
+fn addr_key(owner: &Owner, val: &[u8; ADDR_LEN]) -> [u8; OWNER_LEN + ADDR_LEN] {
+    let mut k = [0u8; OWNER_LEN + ADDR_LEN];
+    k[..OWNER_LEN].copy_from_slice(owner);
+    k[OWNER_LEN..].copy_from_slice(val);
+    k
 }
 
 fn outpoint(txid: &[u8; 32], vout: u32) -> OutPoint {
@@ -199,7 +235,7 @@ impl Index {
             s.open(&env, &mut w).map_err(|x| format!("{}: {x}", s.name()))?;
         }
         w.commit().map_err(|x| x.to_string())?;
-        Ok(Index { env, meta, out, addr, ids, undo, sinks })
+        Ok(Index { env, meta, out, addr, ids, undo, buffer: Mutex::new(None), sinks })
     }
 
     pub fn indexed(&self) -> u32 {
@@ -260,22 +296,101 @@ impl Index {
         Rec::decode(self.out.get(&r, &outpoint(&txid.0, vout)[..]).ok()??)?.coin()
     }
 
+    /// From here to `buffer_flush` (or `buffer_drop`) the changes of blocks no reorg reaches stay in memory. One write
+    /// transaction: begin, the blocks, flush, commit.
+    pub fn buffer_begin(&self) {
+        *self.buffer.lock().unwrap() = Some(Buffer::default());
+        for s in &self.sinks {
+            s.buffer_begin();
+        }
+    }
+
+    /// What the buffers hold in memory now.
+    pub fn buffered(&self) -> u64 {
+        self.buffer.lock().unwrap().as_ref().map_or(0, Buffer::bytes) + self.sinks.iter().map(|s| s.buffered()).sum::<u64>()
+    }
+
+    /// The transaction they belong to failed: forget the changes with it.
+    pub fn buffer_drop(&self) {
+        *self.buffer.lock().unwrap() = None;
+        for s in &self.sinks {
+            s.buffer_drop();
+        }
+    }
+
+    /// Write the buffers into the transaction, in key order.
+    pub fn buffer_flush(&self, w: &mut RwTxn) -> Result<(), String> {
+        let Some(mut b) = self.buffer.lock().unwrap().take() else { return Ok(()) };
+        let e = |x: heed::Error| x.to_string();
+        for (k, v) in b.out.drain_sorted() {
+            match v {
+                Some(v) => self.out.put(w, &k, &v).map_err(e)?,
+                None => {
+                    self.out.delete(w, &k).map_err(e)?;
+                }
+            }
+        }
+        for (k, v) in b.addr.drain_sorted() {
+            let (owner, val) = k.split_at(OWNER_LEN);
+            match v {
+                Some(_) => self.addr.put(w, owner, val).map_err(e)?,
+                None => {
+                    self.addr.delete_one_duplicate(w, owner, val).map_err(e)?;
+                }
+            }
+        }
+        // the records of earlier batches, below the ones kept
+        if let Some(last) = b.undo.keys().next_back() {
+            let below = last.saturating_sub(self.settled_keep()).to_be_bytes();
+            let old = (Bound::Unbounded, Bound::Included(&below[..]));
+            self.ids.delete_range(w, &old).map_err(e)?;
+            self.undo.delete_range(w, &old).map_err(e)?;
+        }
+        for (h, (id, undo)) in &b.undo {
+            self.ids.put(w, &h.to_be_bytes(), id).map_err(e)?;
+            self.undo.put(w, &h.to_be_bytes(), undo).map_err(e)?;
+        }
+        for s in &self.sinks {
+            s.buffer_flush(w).map_err(|x| format!("{}: {x}", s.name()))?;
+        }
+        Ok(())
+    }
+
+    fn settled_keep(&self) -> u32 {
+        self.sinks.iter().map(|s| s.lag() + 1).max().unwrap_or(0).max(SETTLED_KEEP)
+    }
+
     /// One transaction: its inputs leave the set, its outputs enter it. Returns the coins it spent, in input order
     /// (empty for a coinbase), for the rules.
     pub fn apply_tx(&self, w: &mut RwTxn, tx: &Tx, height: u32, undo: &mut Undo) -> Result<Vec<Coin>, String> {
         let coinbase = tx.is_coinbase();
         let mut spent = Vec::new();
+        let mut buffer = self.buffer.lock().unwrap();
         if !coinbase {
             for i in &tx.inputs {
                 let op = outpoint(&i.prevout.txid.0, i.prevout.vout);
-                let raw = match self.out.get(w, &op[..]).map_err(|e| e.to_string())? {
-                    Some(r) => r.to_vec(),
+                let stored = |w: &RwTxn| self.out.get(w, &op[..]).map(|r| r.map(<[u8]>::to_vec)).map_err(|e| e.to_string());
+                let raw = match buffer.as_mut().map(|b| b.out.take(op)) {
+                    Some(Found::Value(r)) => Some(r.into_vec()),
+                    Some(Found::Gone) => None,
+                    Some(Found::Unknown) | None => stored(w)?,
+                };
+                let raw = match raw {
+                    Some(r) => r,
                     None => return Err(format!("tx {}: input {}:{} is not in the set (bad-txns-inputs-missingorspent)", tx.txid.to_hex(), i.prevout.txid.to_hex(), i.prevout.vout)),
                 };
                 let rec = Rec::decode(&raw).ok_or("out record unreadable")?;
                 spent.push(rec.coin().ok_or("out record: no script for its owner")?);
-                self.out.delete(w, &op[..]).map_err(|e| e.to_string())?;
-                self.addr.delete_one_duplicate(w, &rec.owner[..], &addr_val(&op, rec.value, rec.height)[..]).map_err(|e| e.to_string())?;
+                let val = addr_val(&op, rec.value, rec.height);
+                match buffer.as_mut() {
+                    Some(b) => {
+                        b.addr.take(addr_key(&rec.owner, &val));
+                    }
+                    None => {
+                        self.out.delete(w, &op[..]).map_err(|e| e.to_string())?;
+                        self.addr.delete_one_duplicate(w, &rec.owner[..], &val[..]).map_err(|e| e.to_string())?;
+                    }
+                }
                 undo.spent.push((op, raw));
             }
         }
@@ -285,8 +400,22 @@ impl Index {
                 // a HogEx output after the first is an MWEB peg-out: it matures, like a coinbase's, sooner
                 let flags = if coinbase { COINBASE } else { 0 } | if tx.hogex && n > 0 { PEGOUT } else { 0 };
                 let rec = Rec { owner, value: o.value, height, flags, script: o.script_pubkey.clone() };
-                self.out.put(w, &op[..], &rec.encode()).map_err(|e| e.to_string())?;
-                self.addr.put(w, &owner[..], &addr_val(&op, o.value, height)).map_err(|e| e.to_string())?;
+                let val = addr_val(&op, o.value, height);
+                match buffer.as_mut() {
+                    Some(b) => {
+                        // before BIP34 a coinbase could repeat an older one's id: it replaces that coin
+                        if coinbase {
+                            b.out.put(op, &rec.encode());
+                        } else {
+                            b.out.put_new(op, &rec.encode());
+                        }
+                        b.addr.put_new(addr_key(&owner, &val), &[]);
+                    }
+                    None => {
+                        self.out.put(w, &op[..], &rec.encode()).map_err(|e| e.to_string())?;
+                        self.addr.put(w, &owner[..], &val).map_err(|e| e.to_string())?;
+                    }
+                }
                 undo.made.push((op, owner, o.value));
             }
         }
@@ -307,12 +436,24 @@ impl Index {
         for tx in &b.txs {
             spent.push(self.apply_tx(w, tx, height, &mut undo)?);
         }
-        self.ids.put(w, &height.to_be_bytes(), &b.id.0).map_err(|e| e.to_string())?;
-        self.undo.put(w, &height.to_be_bytes(), &undo.encode()).map_err(|e| e.to_string())?;
-        if height > UNDO_KEEP {
-            let old = (height - UNDO_KEEP).to_be_bytes();
-            let _ = self.ids.delete(w, &old);
-            let _ = self.undo.delete(w, &old);
+        let buffered = match self.buffer.lock().unwrap().as_mut() {
+            Some(buf) => {
+                buf.undo.insert(height, (b.id.0, undo.encode()));
+                while buf.undo.len() > self.settled_keep() as usize {
+                    buf.undo.pop_first();
+                }
+                true
+            }
+            None => false,
+        };
+        if !buffered {
+            self.ids.put(w, &height.to_be_bytes(), &b.id.0).map_err(|e| e.to_string())?;
+            self.undo.put(w, &height.to_be_bytes(), &undo.encode()).map_err(|e| e.to_string())?;
+            if height > UNDO_KEEP {
+                let old = (height - UNDO_KEEP).to_be_bytes();
+                let _ = self.ids.delete(w, &old);
+                let _ = self.undo.delete(w, &old);
+            }
         }
         for s in self.sinks.iter().filter(|s| s.lag() == 0) {
             s.connect(w, b, height, &spent).map_err(|x| format!("{}: {x}", s.name()))?;
@@ -334,8 +475,12 @@ impl Index {
     /// Die Muenzen, die der eingetragene Block `height` ausgab, je Transaktion in der Reihenfolge der Eingaenge (aus
     /// seinem Rueckweg, der die letzten UNDO_KEEP Bloecke haelt)
     fn spent_of(&self, w: &RwTxn, b: &Block, height: u32) -> Result<Vec<Vec<Coin>>, String> {
-        let rec = self.undo.get(w, &height.to_be_bytes()[..]).map_err(|e| e.to_string())?.ok_or_else(|| format!("no undo record for block {height}"))?;
-        let u = Undo::decode(rec).ok_or("undo record unreadable")?;
+        let held = self.buffer.lock().unwrap().as_ref().and_then(|b| b.undo.get(&height).map(|u| Undo::decode(&u.1)));
+        let u = match held {
+            Some(u) => u,
+            None => Undo::decode(self.undo.get(w, &height.to_be_bytes()[..]).map_err(|e| e.to_string())?.ok_or_else(|| format!("no undo record for block {height}"))?),
+        }
+        .ok_or("undo record unreadable")?;
         let mut recs = u.spent.iter();
         let mut out = Vec::with_capacity(b.txs.len());
         for tx in &b.txs {
@@ -524,13 +669,20 @@ pub fn run(view: ChainView, idx: std::sync::Arc<Index>) {
         for s in &idx.sinks {
             s.set_settled(settled);
         }
-        let (batch_blocks, batch_time) = if indexed + BATCH_BLOCKS < settled { (BULK_BLOCKS, BULK_TIME) } else { (BATCH_BLOCKS, BATCH_TIME) };
+        let bulk = indexed + BATCH_BLOCKS < settled;
+        let (batch_blocks, batch_time) = if bulk { (BULK_BLOCKS, BULK_TIME) } else { (BATCH_BLOCKS, BATCH_TIME) };
+        // a bulk batch buffers and leaves hardly any undo: it ends where a reorg could reach
+        let end = if bulk { stored.min(settled) } else { stored };
+        let mut held = LEASE;
         let mut confirmed: Vec<Block> = Vec::new();
         let result = (|| -> Result<u32, String> {
             let mut w = idx.env.write_txn().map_err(|e| e.to_string())?;
+            if bulk {
+                idx.buffer_begin();
+            }
             let mut h = indexed;
             let mut n = 0;
-            while h < stored && n < batch_blocks && t0.elapsed() < batch_time && !view.stopping() {
+            while h < end && n < batch_blocks && t0.elapsed() < batch_time && !view.stopping() {
                 let next = h + 1;
                 let Some(raw) = view.block(next) else { break };
                 let b = Block::parse_with(&raw, &view.params.format).map_err(|e| format!("block {next} on disk does not parse: {e}"))?;
@@ -548,12 +700,29 @@ pub fn run(view: ChainView, idx: std::sync::Arc<Index>) {
                 }
                 h = next;
                 n += 1;
+                if bulk {
+                    let bytes = idx.buffered();
+                    while held < bytes && held + LEASE <= BUFFER_MAX && view.mem.try_take(&view.chain, LEASE) {
+                        held += LEASE;
+                    }
+                    if bytes > held {
+                        break;
+                    }
+                    if last_say.elapsed() > Duration::from_secs(60) {
+                        say(&format!("block {h} of {stored}: {} MB in memory, written every {} min", bytes >> 20, BULK_TIME.as_secs() / 60));
+                        last_say = Instant::now();
+                    }
+                }
             }
+            idx.buffer_flush(&mut w)?;
             idx.set_indexed(&mut w, h)?;
             w.commit().map_err(|e| e.to_string())?;
             Ok(h)
         })();
-        view.mem.give_back(&view.chain, LEASE);
+        if result.is_err() {
+            idx.buffer_drop();
+        }
+        view.mem.give_back(&view.chain, held);
         match result {
             Ok(h) => {
                 view.set_indexed(h);

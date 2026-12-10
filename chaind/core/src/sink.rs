@@ -43,6 +43,18 @@ pub trait BlockSink: Send + Sync {
     fn done(&self, _r: &heed::RoTxn) -> Result<u32, String> {
         Ok(0)
     }
+    /// Schreib-Puffer (crate::cache) beim Aufholen: ab jetzt duerfen Aenderungen im Speicher bleiben, bis `buffer_flush`
+    /// sie in dieselbe Schreib-Transaktion schreibt oder `buffer_drop` sie mit ihr verwirft. Ohne eigene Umsetzung
+    /// schreibt der Sink wie bisher direkt.
+    fn buffer_begin(&self) {}
+    /// Was der Puffer gerade an Speicher haelt
+    fn buffered(&self) -> u64 {
+        0
+    }
+    fn buffer_flush(&self, _w: &mut heed::RwTxn) -> Result<(), String> {
+        Ok(())
+    }
+    fn buffer_drop(&self) {}
     /// Kann der Sink eine neue (leere) Tabelle selbst nachziehen (pending_work aus dem, was andere Sinks schon
     /// eintrugen)? Dann darf er an einen Index gehaengt werden, der schon Bloecke haelt.
     fn catches_up(&self) -> bool {

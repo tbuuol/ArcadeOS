@@ -244,6 +244,26 @@ impl BlockSink for OrdSink {
     self.lag
   }
 
+  fn buffer_begin(&self) {
+    if let Ok((_, store)) = self.db() {
+      store.buffer_begin();
+    }
+  }
+
+  fn buffered(&self) -> u64 {
+    self.db().map_or(0, |(_, store)| store.buffered())
+  }
+
+  fn buffer_flush(&self, w: &mut RwTxn) -> Result<(), String> {
+    self.db()?.1.buffer_flush(w)
+  }
+
+  fn buffer_drop(&self) {
+    if let Ok((_, store)) = self.db() {
+      store.buffer_drop();
+    }
+  }
+
   fn done(&self, r: &heed::RoTxn) -> Result<u32, String> {
     let (_, store) = self.db()?;
     Ok(store.get(r, &entry::key::done())?.map(|v| u32::from_be_bytes(v.as_slice().try_into().unwrap_or_default())).unwrap_or(0))
