@@ -18,7 +18,7 @@
 use arcade_chain::params::{check_context, ChainParams};
 use arcade_chain::{Block, Hash256, Header};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -79,6 +79,9 @@ pub struct Watch {
     funded: BTreeMap<String, Funded>,
     /// "txid:vout" -> wer sie ausgab
     spent: BTreeMap<String, Spent>,
+    /// Adressen, deren Swap noch nicht abgeschlossen ist (swaps::unfinished): tidy() vergisst sie nie, auch wenn die
+    /// Abholung nach einem langen Ausfall schon tief liegt - darin steht das Secret
+    held: BTreeSet<String>,
 }
 
 /// Was der Waechter ueber eine Sperre weiss
@@ -161,7 +164,7 @@ impl Watch {
     fn tidy(&mut self) {
         let Some((tip, _)) = self.tip() else { return };
         let deep = |h: u32| h + (KEEP as u32) < tip;
-        let gone: Vec<String> = self.funded.iter().filter(|(k, _)| self.spent.get(*k).is_some_and(|s| deep(s.h))).map(|(k, _)| k.clone()).collect();
+        let gone: Vec<String> = self.funded.iter().filter(|(k, f)| !self.held.contains(&f.script) && self.spent.get(*k).is_some_and(|s| deep(s.h))).map(|(k, _)| k.clone()).collect();
         for k in gone {
             if let Some(f) = self.funded.remove(&k) {
                 self.spent.remove(&k);
@@ -253,6 +256,10 @@ impl Watch {
             return Seen::Spent { by: s.by.clone(), height: u64::from(s.h) };
         }
         Seen::Locked { confs: u64::from(self.tip().map_or(0, |t| t.0 + 1 - f.h)) }
+    }
+
+    fn forgot(&self, script: &str) -> bool {
+        self.tip().is_some() && !self.scripts.contains_key(script)
     }
 
     fn to_json(&self) -> Value {
@@ -411,6 +418,12 @@ pub fn look(net: &str, script: &str, txid: &str, vout: u32, value: u64) -> Optio
     all().nets.get(net).filter(|w| w.tip().is_some()).map(|w| w.look(script, txid, vout, value))
 }
 
+/// Kennt der Waechter diese Adresse nicht mehr? Angemeldet wird sie vor dem Senden der Sperre; tidy() vergisst sie,
+/// wenn die Sperre ausgegeben und tief vergraben ist. look() sagt dann wieder Pending.
+pub fn forgot(net: &str, script: &str) -> bool {
+    all().nets.get(net).is_some_and(|w| w.forgot(script))
+}
+
 /// Die Transaktion, die eine beobachtete Sperre ausgab, roh
 pub fn spender_raw(net: &str, by: &str) -> Option<Vec<u8>> {
     all().nets.get(net)?.spent.values().find(|s| s.by == by).and_then(|s| hex::decode(&s.raw).ok())
@@ -453,6 +466,7 @@ pub fn run(net: &'static str) {
             // an einer Kopie arbeiten: Netz-Fragen nie unter der Sperre. Neu angemeldete Adressen kommen danach dazu;
             // ihre Sperre wird erst nach dem Anmelden gesendet, siehe merge()
             let mut w = all().nets.get(net).map(Watch::copy).unwrap_or_default();
+            w.held = crate::swaps::unfinished(net);
             let before = w.tip();
             let r = w.step(p, src.as_ref(), crate::now());
             let mut g = all();
@@ -489,7 +503,7 @@ pub fn run(net: &'static str) {
 
 impl Watch {
     fn copy(&self) -> Watch {
-        Watch { rows: self.rows.clone(), scripts: self.scripts.clone(), funded: self.funded.clone(), spent: self.spent.clone() }
+        Watch { rows: self.rows.clone(), scripts: self.scripts.clone(), funded: self.funded.clone(), spent: self.spent.clone(), held: self.held.clone() }
     }
 }
 
@@ -639,6 +653,68 @@ mod tests {
         w.step(FORM(), &f, NOW).unwrap();
         assert_eq!(w.tip().unwrap().0, 54);
         assert_eq!(w.look(&s, &id, 0, 5000), Seen::Pending);
+    }
+
+    /// Eine abgeholte Sperre wird nach KEEP Bloecken vergessen; das ist von "noch nicht im Block" zu unterscheiden
+    #[test]
+    fn a_collected_lock_is_forgotten_not_pending() {
+        let f = Fake::new(50);
+        let mut w = Watch::default();
+        w.step(FORM(), &f, NOW).unwrap();
+        let spk = [vec![0xa9, 0x14], vec![6; 20], vec![0x87]].concat();
+        let s = hex::encode(&spk);
+        w.add(&s);
+        assert!(!w.forgot(&s), "sent, not in a block yet");
+        let lock = tx([9; 32], 0, &[], &[(5000, spk.clone())]);
+        let id = Hash256(txid(&lock)).to_hex();
+        f.grow(&[lock.clone()], 0);
+        f.grow(&[tx(txid(&lock), 0, &[1, 1], &[(4000, vec![0x51])])], 0);
+        while !w.step(FORM(), &f, NOW).unwrap() {}
+        assert!(matches!(w.look(&s, &id, 0, 5000), Seen::Spent { .. }) && !w.forgot(&s));
+        for _ in 0..=KEEP {
+            f.grow(&[], 0);
+        }
+        while !w.step(FORM(), &f, NOW).unwrap() {}
+        w.tidy();
+        assert_eq!(w.look(&s, &id, 0, 5000), Seen::Pending);
+        assert!(w.forgot(&s));
+    }
+
+    /// Die Box war laenger als KEEP Bloecke aus, die Gegenseite hat gleich am Anfang abgeholt: die Abholung mit dem
+    /// Secret bleibt lesbar, bis der Swap abgeschlossen ist
+    #[test]
+    fn a_long_outage_does_not_lose_the_collect() {
+        let f = Fake::new(50);
+        let mut cur = Watch::default();
+        cur.step(FORM(), &f, NOW).unwrap();
+        let spk = [vec![0xa9, 0x14], vec![5; 20], vec![0x87]].concat();
+        let s = hex::encode(&spk);
+        cur.add(&s);
+        let lock = tx([9; 32], 0, &[], &[(5000, spk.clone())]);
+        let id = Hash256(txid(&lock)).to_hex();
+        f.grow(&[lock.clone()], 0);
+        cur.step(FORM(), &f, NOW).unwrap();
+        // ab hier aus
+        let spend = tx(txid(&lock), 0, &[1, 1], &[(4000, vec![0x51])]);
+        let at = f.grow(&[spend.clone()], 0);
+        for _ in 0..KEEP + 100 {
+            f.grow(&[], 0);
+        }
+        // wieder an, Runde fuer Runde wie in run(), gespeichert und geladen
+        let round = |cur: &mut Watch, held: &[&String]| {
+            let mut w = cur.copy();
+            w.held = held.iter().map(|x| x.to_string()).collect();
+            let top = w.step(FORM(), &f, NOW).unwrap();
+            assert!(merge(cur, w));
+            *cur = Watch::from_json(FORM(), &cur.to_json()).unwrap();
+            top
+        };
+        while !round(&mut cur, &[&s]) {}
+        assert_eq!(cur.look(&s, &id, 0, 5000), Seen::Spent { by: Hash256(txid(&spend)).to_hex(), height: u64::from(at) });
+        assert_eq!(cur.spent.values().next().unwrap().raw, hex::encode(&spend));
+        // abgeschlossen: jetzt darf es weg
+        while !round(&mut cur, &[]) {}
+        assert!(cur.forgot(&s) && cur.spent.is_empty());
     }
 
     #[test]

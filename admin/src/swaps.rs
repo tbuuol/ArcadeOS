@@ -1378,6 +1378,62 @@ fn observe(l: &Value, prev: &Value) -> Value {
     }
 }
 
+/// so tief vergraben gilt das Ausgeben einer Sperre als endgueltig (weniger als chainwatch KEEP)
+const FINAL: u64 = 100;
+
+/// Ausgegeben: Abholen (Secret) oder Refund? Nur was diese Box selbst gesendet hat, sonst bleibt es "spent"
+fn name_spend(rec: &Value, ob: &mut Value) {
+    if ob["state"] != "spent" {
+        return;
+    }
+    let Some(by) = ob["spent_by"].as_str().map(str::to_string) else { return };
+    let sent = |k: &str| rec["sent"][k].as_str() == Some(by.as_str());
+    if sent("refund_a") || sent("refund_b") {
+        ob["state"] = json!("refunded");
+    } else if sent("redeem_a") || sent("redeem_b") {
+        ob["state"] = json!("redeemed");
+    }
+}
+
+/// Der Waechter hat die Adresse vergessen: die Sperre ist laengst ausgegeben, und zwar durch die Transaktion, die diese
+/// Box dafuer gesendet hat (A holt Sperre b ab, B Sperre a). Ohne eine solche: unbekannt, nichts behaupten.
+fn forgotten_end(rec: &Value, side: &str) -> Option<Value> {
+    let (redeem, refund) = if side == "a" { ("redeem_b", "refund_a") } else { ("redeem_a", "refund_b") };
+    [(redeem, "redeemed"), (refund, "refunded")].iter().find_map(|(k, state)| rec["sent"][*k].as_str().map(|t| json!({"state": state, "spent_by": t})))
+}
+
+/// Darf eine ausgegebene Sperre als abgeschlossen gelten? Aus dem Abholen von Sperre a kommt das Secret, mit dem A
+/// Sperre b abholt: erst wenn es gespeichert ist (oder a an A zurueckging).
+fn secret_safe(rec: &Value, side: &str, ob: &Value) -> bool {
+    side != "a" || rec["secret"].is_string() || ob["state"] == "refunded"
+}
+
+/// Die Ausgabe-Skripte (hex) aller Sperren auf `net`, deren Ende noch nicht gemerkt ist
+fn open_scripts(local: &serde_json::Map<String, Value>, net: &str) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    for rec in local.values() {
+        for side in ["a", "b"] {
+            let l = &rec["locks"][side];
+            if l["net"] == net && rec["end"][side].is_null() {
+                out.insert(hex::encode(out_script(net, &hex::decode(l["script"].as_str().unwrap_or("")).unwrap_or_default())));
+            }
+        }
+    }
+    out
+}
+
+/// Fuer den Block-Waechter: was er noch nicht vergessen darf
+pub fn unfinished(net: &str) -> std::collections::BTreeSet<String> {
+    open_scripts(&st().local, net)
+}
+
+/// Ist das Ausgeben tief genug vergraben, um es fuer immer zu merken?
+fn is_final(ob: &Value, height: Option<u64>) -> bool {
+    matches!(ob["state"].as_str(), Some("spent") | Some("redeemed") | Some("refunded"))
+        && ob["spent_by"].is_string()
+        && ob["spent_height"].as_u64().zip(height).is_some_and(|(s, h)| h >= s + FINAL)
+}
+
 fn tick() {
     let rows = crate::arcgit::swap_rows();
     let (local, prev_obs) = {
@@ -1399,16 +1455,29 @@ fn tick() {
         for side in ["a", "b"] {
             let l = &rec["locks"][side];
             if !l.is_null() {
+                // einmal endgueltig ausgegeben bleibt es dabei, auch wenn der Waechter die Sperre spaeter vergisst
+                if !rec["end"][side].is_null() {
+                    o[side] = rec["end"][side].clone();
+                    continue;
+                }
+                let net = l["net"].as_str().unwrap_or("");
                 let mut ob = observe(l, &prev[side]);
-                // ausgegeben: Abholen (Secret) oder Refund?
-                if ob["state"] == "spent" {
-                    let mine = [rec["sent"]["refund_a"].as_str(), rec["sent"]["refund_b"].as_str()];
-                    let by = ob["spent_by"].as_str();
-                    if by.is_some() && mine.contains(&by) {
-                        ob["state"] = json!("refunded");
-                    } else if by.is_some() && [rec["sent"]["redeem_a"].as_str(), rec["sent"]["redeem_b"].as_str()].contains(&by) {
-                        ob["state"] = json!("redeemed");
+                name_spend(rec, &mut ob);
+                let mut end = is_final(&ob, heights[net].as_u64()) && secret_safe(rec, side, &ob);
+                if ob["state"] == "pending" && crate::chainwatch::follows(net) {
+                    let script = hex::encode(out_script(net, &hex::decode(l["script"].as_str().unwrap_or("")).unwrap_or_default()));
+                    if let Some(e) = forgotten_end(rec, side).filter(|_| crate::chainwatch::forgot(net, &script)) {
+                        ob = e;
+                        end = true;
                     }
+                }
+                if end {
+                    let mut g = st();
+                    if let Some(r) = g.local.get_mut(id) {
+                        r["end"][side] = ob.clone();
+                    }
+                    save_local(&g);
+                    crate::log(&format!("Swap {}: Sperre {side} ({net}) endgueltig {}", &id[..12], ob["state"].as_str().unwrap_or("")));
                 }
                 o[side] = ob;
             }
@@ -1565,6 +1634,46 @@ mod tests {
         assert!(!offer_ok(1, 1, 2, 1, 1, &pk, 101, 100)); // Frist zu kurz
         assert!(!offer_ok(1, 1, 2, 1, 6, &pk, 100 + VALID_MAX_BLOCKS + 1, 100));
         assert!(take_ok(6, 6, &pk) && !take_ok(5, 6, &pk) && !take_ok(49, 6, &pk));
+    }
+
+    #[test]
+    fn a_finished_swap_stays_finished() {
+        let rec = json!({"sent": {"redeem_a": "aa", "redeem_b": "bb"}});
+        let mut ob = json!({"state": "spent", "spent_by": "aa", "spent_height": 1000, "confs": 3});
+        name_spend(&rec, &mut ob);
+        assert_eq!(ob["state"], "redeemed");
+        assert!(!is_final(&ob, None) && !is_final(&ob, Some(1099)) && is_final(&ob, Some(1100)));
+        // im Mempool ausgegeben oder noch gesperrt: nie endgueltig
+        assert!(!is_final(&json!({"state": "spent", "spent_by": "aa", "spent_height": null}), Some(9999)));
+        assert!(!is_final(&json!({"state": "locked", "confs": 500}), Some(9999)));
+        // vergessen: jede Sperre mit der Transaktion, die sie ausgab; ohne eigene Sendung keine Behauptung
+        assert_eq!(forgotten_end(&rec, "b").unwrap(), json!({"state": "redeemed", "spent_by": "aa"}));
+        assert_eq!(forgotten_end(&rec, "a").unwrap(), json!({"state": "redeemed", "spent_by": "bb"}));
+        assert_eq!(forgotten_end(&json!({"sent": {"refund_b": "cc"}}), "b").unwrap()["state"], "refunded");
+        assert!(forgotten_end(&json!({"sent": {"refund_b": "cc"}}), "a").is_none());
+        assert!(forgotten_end(&json!({"sent": {}}), "b").is_none());
+        // ein Stand ohne "end" (vor dieser Fassung) nimmt es auf
+        let mut old = rec.clone();
+        old["end"]["b"] = ob;
+        assert_eq!(old["end"]["b"]["state"], "redeemed");
+        assert!(old["end"]["a"].is_null());
+    }
+
+    #[test]
+    fn a_lock_is_held_until_the_secret_is_stored() {
+        let spent = json!({"state": "spent", "spent_by": "bb", "spent_height": 1});
+        assert!(!secret_safe(&json!({}), "a", &spent));
+        assert!(secret_safe(&json!({"secret": "07"}), "a", &spent));
+        assert!(secret_safe(&json!({}), "a", &json!({"state": "refunded"})));
+        assert!(secret_safe(&json!({}), "b", &spent));
+        let script = htlc_script(&[1; 32], &key(1).1, &key(2).1, 1_600_000);
+        let out = hex::encode(out_script("main", &script));
+        let mut local = serde_json::Map::new();
+        local.insert("x".into(), json!({"locks": {"a": {"net": "main", "script": hex::encode(&script)}}}));
+        assert!(open_scripts(&local, "main").contains(&out));
+        assert!(open_scripts(&local, "kot").is_empty());
+        local["x"]["end"]["a"] = spent;
+        assert!(open_scripts(&local, "main").is_empty());
     }
 
     #[test]
