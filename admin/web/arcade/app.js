@@ -661,7 +661,8 @@ function drawKonto() {
     body = '<p class="muted">For this chain the page needs your key once to derive your addresses.</p><div class="row"><button type="button" class="alt" id="unl">Unlock</button></div>';
   } else if (a.ready) {
     body = `<p class="big">${pep(a.confirmed)} <span class="unit">${esc(w.unit)}</span></p>
-      <p class="muted">available on this address${a.unconfirmed ? ` · +${pep(a.unconfirmed)} pending` : ''}${a.unchecked ? ` · ${a.unchecked} coin${a.unchecked === 1 ? '' : 's'} not checked (not counted)` : ''}</p>`;
+      <p class="muted">available on this address${a.unconfirmed ? ` · +${pep(a.unconfirmed)} pending` : ''}${a.unchecked ? ` · ${a.unchecked} coin${a.unchecked === 1 ? '' : 's'} ${a.busy ? 'still being checked' : 'not checked'} (not counted)` : ''}</p>
+      ${a.immature ? `<p class="muted">+${pep(a.immature)} ${esc(w.unit)} mined, not mature yet (can be sent later)</p>` : ''}`;
   } else if (a.error) {
     body = `<p class="msg err">${esc(a.error)}</p>`;
   } else if (w.source === 'borrowed') {
@@ -772,7 +773,7 @@ async function loadWallets() {
   drawTypes();
   if (!isAccount()) {
     const before = $('#kbody')?.dataset.sig, w = cw(), a = curAddr();
-    const sig = JSON.stringify([w?.total, w?.needs_unlock, a?.ready, a?.confirmed, a?.status, a?.address, a?.error, a?.sendable, a?.tip ? Math.floor((100 * (a.height || 0)) / a.tip) : 0]);
+    const sig = JSON.stringify([w?.total, w?.needs_unlock, a?.ready, a?.confirmed, a?.immature, a?.unchecked, a?.busy, a?.status, a?.address, a?.error, a?.sendable, a?.tip ? Math.floor((100 * (a.height || 0)) / a.tip) : 0]);
     if (before !== sig) {
       drawKonto(); drawRecv();
       if ($('#kbody')) $('#kbody').dataset.sig = sig;
@@ -905,7 +906,7 @@ function sendFormChain() {
       const ok = await confirmCard(box, `${offer.all ? 'All: ' : ''}Send ${pep(paid)} ${offer.unit} to ${whom}?`,
         [['Chain', name], ['From', `${from} (${W.TYPE_NAMES[type]})`], ['Amount', `${pep(paid)} ${offer.unit}`],
           ['Size', `${signed.vsize} vByte`], ['Fee', `${pep(offer.tx.fee)} ${offer.unit} (${signed.vsize} × ${String(rate)} + 1 sat = ${eff} sat/vByte)`],
-          ['Total', `${pep(total)} ${offer.unit}`], ...(offer.all ? [['After', 'the address is empty']] : [])],
+          ['Total', `${pep(total)} ${offer.unit}`], ...(offer.all ? [['After', offer.left || curAddr()?.immature || curAddr()?.unchecked ? `coins that are not mature or not checked stay${offer.left ? `, and ${offer.left} small ones (too many for one transaction)` : ''}` : 'the address is empty']] : [])],
         'Send', offer.testnet ? '' : `REAL MONEY on ${name}. A payment cannot be undone – check the address carefully.`);
       if (!ok) { msg(box, 'Cancelled.', 'muted'); return; }
       const r = await api('/api/chainsend', { offer: offer.offer, hex: signed.hex });

@@ -24,7 +24,6 @@
 use super::*;
 use arcade_chain::params::ChainParams;
 use arcade_chain::{Block, Hash256};
-use std::collections::HashSet;
 use std::sync::OnceLock;
 
 /// Ketten mit eigenem Knoten: (Netz, Name, Einheit, Lese-Port von chaind-ng)
@@ -43,8 +42,14 @@ const UNITS: &[(&str, &str)] = &[
 const TESTNETS: &[&str] = &["test", "ltctest", "dgbtest", "btctest", "arctest"];
 /// Adresstypen, die eine Seite nennen darf (taproot: nur im Hintergrund, wird hier nicht gefuehrt)
 const TYPES: &[&str] = &["legacy", "nested", "native"];
-/// So viele Coins einer Adresse werden je Kette geprueft (mehr: als "nicht geprueft" gezaehlt)
-const MAX_COINS: usize = 40;
+/// geliehen: so viele Coins je Adresse werden geprueft (die groessten zuerst), jeder einmal in seinem Block
+const MAX_COINS: usize = 2000;
+/// geliehen: nach so vielen neu geprueften Coins den Zwischenstand zeigen
+const ROUND: usize = 40;
+/// geliehen: so viele gettxout in einer Anfrage (Teiler nehmen bis 500)
+const ASK_OUTS: usize = 200;
+/// geliehen: hoechstens so viele Eingaenge je Transaktion (Standardgroesse 100 kB, und die Seite schickt sie in einem Stueck)
+const MAX_INPUTS: usize = 400;
 /// Neu lesen nach (Sekunden); der Teiler beantwortet arcade_coinscan ohnehin hoechstens einmal je Minute
 const RESCAN: u64 = 600;
 /// nach einem Fehlversuch so bald wieder (Sekunden)
@@ -53,7 +58,7 @@ const RETRY: u64 = 60;
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
-fn unit(net: &str) -> &'static str {
+pub(crate) fn unit(net: &str) -> &'static str {
     UNITS.iter().find(|u| u.0 == net).map(|u| u.1).unwrap_or("?")
 }
 pub(crate) fn params(net: &str) -> Option<&'static ChainParams> {
@@ -266,6 +271,8 @@ struct Entry {
     confirmed: u64,
     coins: usize,
     unchecked: usize,
+    /// gemint, aber noch nicht reif (coinbase_maturity): weder in `confirmed` noch in `list`
+    immature: u64,
     /// die gepruften, unverbrauchten Coins: (txid, vout, sats, Hoehe)
     list: Vec<(String, u32, u64, u64)>,
 }
@@ -274,9 +281,9 @@ fn cache() -> &'static Mutex<HashMap<(String, String), Entry>> {
     static C: OnceLock<Mutex<HashMap<(String, String), Entry>>> = OnceLock::new();
     C.get_or_init(Default::default)
 }
-/// schon gepruefte Coins (Netz, txid, vout): ihr Block muss nicht noch einmal geholt werden
-fn checked() -> &'static Mutex<HashSet<(String, String, u32)>> {
-    static C: OnceLock<Mutex<HashSet<(String, String, u32)>>> = OnceLock::new();
+/// schon gepruefte Coins (Netz, txid, vout) -> gemint?: ihr Block muss nicht noch einmal geholt werden
+fn checked() -> &'static Mutex<HashMap<(String, String, u32), bool>> {
+    static C: OnceLock<Mutex<HashMap<(String, String, u32), bool>>> = OnceLock::new();
     C.get_or_init(Default::default)
 }
 
@@ -308,7 +315,7 @@ fn scanners(net: &str) -> Vec<String> {
 }
 
 /// arcade_coinscan bei einem Teiler, der es kann (wer ablehnt, wird fuer diese Kette 6 h uebersprungen)
-fn coinscan(net: &str, addresses: &[String]) -> Result<Value, String> {
+pub(crate) fn coinscan(net: &str, addresses: &[String]) -> Result<Value, String> {
     let mut last = String::new();
     for _ in 0..8 {
         let now = now();
@@ -344,8 +351,80 @@ fn coinscan(net: &str, addresses: &[String]) -> Result<Value, String> {
     Err(format!("no sharer reads addresses on this chain (last: {last})"))
 }
 
-/// Ein Lauf fuer alle Adressen einer Kette: Coins vom Teiler, jeden im geprueften Block nachsehen, unverbraucht?
-fn scan(net: &str, addrs: &[(String, Vec<u8>)]) -> Vec<Entry> {
+/// Ein Coin, wie der Teiler ihn nennt: (txid, vout, sats, Hoehe)
+type Coin = (String, u32, u64, u64);
+
+/// Die groessten MAX_COINS Coins, geteilt in (schon geprueft, noch zu pruefen), dazu wie viele darueber hinaus gehen
+fn split_coins(mut list: Vec<Coin>, known: impl Fn(&Coin) -> bool) -> (Vec<Coin>, Vec<Coin>, usize) {
+    list.sort_by(|a, b| b.2.cmp(&a.2).then(a.3.cmp(&b.3)));
+    let over = list.len().saturating_sub(MAX_COINS);
+    list.truncate(MAX_COINS);
+    let (old, new) = list.into_iter().partition(|c| known(c));
+    (old, new, over)
+}
+
+/// Neue Coins in ihren (geprueften) Bloecken nachsehen: (gefundene, Anzahl deren Block gerade nicht zu haben war)
+fn check_in_blocks(net: &str, p: &ChainParams, script: &[u8], coins: &[Coin]) -> (Vec<Coin>, usize) {
+    let mut by_h: BTreeMap<u64, Vec<&Coin>> = BTreeMap::new();
+    for c in coins {
+        by_h.entry(c.3).or_default().push(c);
+    }
+    let asks: Vec<(String, Value)> = by_h.keys().map(|h| ("getblockhash".to_string(), json!([h]))).collect();
+    let Ok((_, hashes)) = crate::borrow::call(net, &asks) else { return (Vec::new(), coins.len()) };
+    let (mut good, mut failed) = (Vec::new(), 0usize);
+    for (cs, hash) in by_h.values().zip(&hashes) {
+        let raw = answer(hash).ok().and_then(Value::as_str).and_then(|hash| {
+            let (_, a) = crate::borrow::call(net, &[("getblock".into(), json!([hash, 0]))]).ok()?;
+            hex::decode(answer(a.first()?).ok()?.as_str()?).ok()
+        });
+        // ARCADE: der Block ist vom eigenen Knoten voll geprueft (arcnode), hier nur in der
+        // Form der anderen Ketten gelesen
+        let block = |r: Vec<u8>| if net == crate::arc::NET { crate::arc::stored(&r).ok() } else { Block::parse_with(&r, &p.format).ok() };
+        let Some(b) = raw.and_then(block) else { failed += cs.len(); continue };
+        for c in cs {
+            let t = Hash256::from_hex(&c.0).ok().and_then(|t| b.txs.iter().find(|x| x.txid == t));
+            if let Some(t) = t.filter(|t| t.outputs.get(c.1 as usize).is_some_and(|o| o.value == c.2 && o.script_pubkey == script)) {
+                checked().lock().unwrap().insert((net.to_string(), c.0.clone(), c.1), t.is_coinbase());
+                good.push((*c).clone());
+            }
+        }
+    }
+    (good, failed)
+}
+
+/// Gepruefte Coins zaehlen: unverbraucht sagt der Teiler (gettxout); geminte erst ab der Reife. Err: nicht gefragt worden
+fn count_unspent(net: &str, p: &ChainParams, good: &[Coin], e: &mut Entry) -> Result<usize, String> {
+    let mut failed = 0;
+    for part in good.chunks(ASK_OUTS) {
+        let calls: Vec<(String, Value)> = part.iter().map(|c| ("gettxout".to_string(), json!([c.0, c.1, true]))).collect();
+        let (_, a) = crate::borrow::call(net, &calls)?;
+        for (c, x) in part.iter().zip(&a) {
+            match answer(x) {
+                Ok(r) if !r.is_null() => {
+                    let mined = checked().lock().unwrap().get(&(net.to_string(), c.0.clone(), c.1)) == Some(&true);
+                    add_coin(e, c, mined, r["confirmations"].as_u64().unwrap_or(0), p.coinbase_maturity);
+                }
+                Ok(_) => {}
+                Err(_) => failed += 1,
+            }
+        }
+    }
+    Ok(failed)
+}
+
+fn add_coin(e: &mut Entry, c: &Coin, mined: bool, confirmations: u64, maturity: u32) {
+    if mined && confirmations < u64::from(maturity) {
+        e.immature += c.2;
+    } else {
+        e.confirmed += c.2;
+        e.list.push(c.clone());
+    }
+}
+
+/// Ein Lauf fuer alle Adressen einer Kette: Coins vom Teiler, jeden (einmal) im geprueften Block nachsehen, unverbraucht?
+/// Alle Coins, die groessten zuerst (Nutzer 2026-12-09: 573 Coins, gezaehlt wurden nur die 40 aeltesten); `progress`
+/// bekommt nach jeder Runde den Zwischenstand einer Adresse.
+fn scan(net: &str, addrs: &[(String, Vec<u8>)], progress: &dyn Fn(&str, Entry)) -> Vec<Entry> {
     let fail = |status: String, at: u64| addrs.iter().map(|_| Entry { at, status: status.clone(), ..Default::default() }).collect::<Vec<_>>();
     let Some(p) = params(net) else { return fail("unknown chain".into(), now()) };
     let names: Vec<String> = addrs.iter().map(|a| a.0.clone()).collect();
@@ -359,84 +438,39 @@ fn scan(net: &str, addrs: &[(String, Vec<u8>)]) -> Vec<Entry> {
     }
     let mut out = Vec::new();
     for (address, script) in addrs {
-        let mut e = Entry { at: now(), ..Default::default() };
-        let list: Vec<(String, u32, u64, u64)> = found["coins"][address.as_str()].as_array().cloned().unwrap_or_default().iter().filter_map(|c| {
+        let mut e = Entry { status: "checked".into(), ..Default::default() };
+        let list: Vec<Coin> = found["coins"][address.as_str()].as_array().cloned().unwrap_or_default().iter().filter_map(|c| {
             let c = c.as_array()?;
             Some((c.first()?.as_str()?.to_ascii_lowercase(), c.get(1)?.as_u64()? as u32, c.get(2)?.as_u64()?, c.get(3)?.as_u64()?))
         }).collect();
         e.coins = list.len();
-        let (take, rest) = list.split_at(list.len().min(MAX_COINS));
-        e.unchecked = rest.len();
-        let mut by_h: BTreeMap<u64, Vec<&(String, u32, u64, u64)>> = BTreeMap::new();
-        for c in take {
-            by_h.entry(c.3).or_default().push(c);
-        }
-        let mut good: Vec<&(String, u32, u64, u64)> = Vec::new();
-        // Muenzen, deren Block der Teiler nicht (geprueft) lieferte: der Stand gilt, aber in RETRY nochmal (User 2026-12-02)
-        let mut failed = 0usize;
-        for (h, cs) in by_h {
-            let known = { let g = checked().lock().unwrap(); cs.iter().all(|c| g.contains(&(net.to_string(), c.0.clone(), c.1))) };
-            if known {
-                good.extend(cs);
+        let (old, new, over) = { let g = checked().lock().unwrap(); split_coins(list, |c| g.contains_key(&(net.to_string(), c.0.clone(), c.1))) };
+        // Muenzen, die der Teiler gerade nicht (geprueft) lieferte: der Stand gilt, aber in RETRY nochmal (User 2026-12-02)
+        let mut failed = match count_unspent(net, p, &old, &mut e) {
+            Ok(n) => n,
+            Err(x) => {
+                out.push(Entry { at: now(), status: format!("unspent? {x}"), ..Default::default() });
                 continue;
             }
-            let hash = match crate::borrow::call(net, &[("getblockhash".into(), json!([h]))]) {
-                Ok((_, a)) => match a.first().map(answer) {
-                    Some(Ok(r)) => r.as_str().unwrap_or("").to_string(),
-                    _ => { e.unchecked += cs.len(); failed += cs.len(); continue; }
-                },
-                Err(_) => { e.unchecked += cs.len(); failed += cs.len(); continue; }
-            };
-            let raw = match crate::borrow::call(net, &[("getblock".into(), json!([hash, 0]))]) {
-                Ok((_, a)) => match a.first().map(answer) {
-                    Some(Ok(r)) => r.as_str().and_then(|s| hex::decode(s).ok()),
-                    _ => None,
-                },
-                Err(_) => None,
-            };
-            // ARCADE: der Block ist vom eigenen Knoten voll geprueft (arcnode), hier nur in der
-            // Form der anderen Ketten gelesen
-            let block = |r: Vec<u8>| if net == crate::arc::NET { crate::arc::stored(&r).ok() } else { Block::parse_with(&r, &p.format).ok() };
-            let Some(b) = raw.and_then(block) else { e.unchecked += cs.len(); failed += cs.len(); continue };
-            for c in cs {
-                let ok = Hash256::from_hex(&c.0).ok().and_then(|t| b.txs.iter().find(|x| x.txid == t))
-                    .and_then(|t| t.outputs.get(c.1 as usize))
-                    .is_some_and(|o| o.value == c.2 && o.script_pubkey == *script);
-                if ok {
-                    checked().lock().unwrap().insert((net.to_string(), c.0.clone(), c.1));
-                    good.push(c);
-                } else {
-                    e.unchecked += 1;
-                }
-            }
-        }
-        if !good.is_empty() {
-            let calls: Vec<(String, Value)> = good.iter().map(|c| ("gettxout".to_string(), json!([c.0, c.1, true]))).collect();
-            match crate::borrow::call(net, &calls) {
-                Ok((_, a)) => {
-                    for (c, x) in good.iter().zip(&a) {
-                        match answer(x) {
-                            Ok(r) if !r.is_null() => {
-                                e.confirmed += c.2;
-                                e.list.push((*c).clone());
-                            }
-                            Ok(_) => {}
-                            Err(_) => { e.unchecked += 1; failed += 1; }
-                        }
-                    }
-                }
-                Err(x) => {
-                    e.status = format!("unspent? {x}");
-                    out.push(e);
-                    continue;
-                }
-            }
-        }
+        };
         e.ok = true;
-        e.status = "checked".into();
-        if failed > 0 {
-            e.at = e.at.saturating_sub(RESCAN) + RETRY;
+        let (mut bad, mut left) = (0usize, new.len());
+        for round in new.chunks(ROUND) {
+            e.unchecked = over + bad + failed + left;
+            progress(address, e.clone());
+            let (good, missing) = check_in_blocks(net, p, script, round);
+            bad += round.len() - good.len() - missing;
+            left -= round.len();
+            match count_unspent(net, p, &good, &mut e) {
+                Ok(n) => failed += n + missing,
+                Err(_) => failed += good.len() + missing,
+            }
+            if missing == round.len() {
+                break; // niemand liefert gerade Bloecke: nicht alle Runden in die Zeitgrenze laufen lassen
+            }
         }
+        e.unchecked = over + bad + failed + left;
+        e.at = if failed + left > 0 { now().saturating_sub(RESCAN) + RETRY } else { now() };
         out.push(e);
     }
     out
@@ -463,7 +497,9 @@ fn borrowed_state(net: &str, addrs: &[(String, Vec<u8>)]) -> Vec<Entry> {
     if start {
         let (n, list) = (net.to_string(), addrs.to_vec());
         std::thread::spawn(move || {
-            let res = scan(&n, &list);
+            let res = scan(&n, &list, &|a, e| {
+                cache().lock().unwrap().insert((n.clone(), a.to_string()), Entry { busy: true, ..e });
+            });
             let mut g = cache().lock().unwrap();
             for ((a, _), r) in list.iter().zip(res) {
                 let keep = g.get(&(n.clone(), a.clone())).cloned().unwrap_or_default();
@@ -553,7 +589,7 @@ pub fn list(app: &App, _account: &str, addrs: &Value) -> Value {
                 let list: Vec<(String, Vec<u8>)> = ns.iter().map(|(_, a, s)| (a.clone(), s.clone())).collect();
                 for ((t, a, _), e) in ns.iter().zip(borrowed_state(&net, &list)) {
                     items.push(json!({"type": t, "address": a, "ready": e.ok, "confirmed": if e.ok { json!(e.confirmed) } else { Value::Null },
-                        "unconfirmed": if e.ok { json!(0) } else { Value::Null }, "coins": e.coins, "unchecked": e.unchecked, "status": e.status, "busy": e.busy}));
+                        "unconfirmed": if e.ok { json!(0) } else { Value::Null }, "immature": e.immature, "coins": e.coins, "unchecked": e.unchecked, "status": e.status, "busy": e.busy}));
                 }
             }
         }
@@ -741,7 +777,7 @@ pub fn pay_offer(app: &App, account: &str, net: &str, from: &str, to: &str, amou
     if net == crate::arc::NET && crate::home::same_key(from, account) {
         return Err("The ARCADE account sends via /api/pay".into());
     }
-    let (p, _) = chain_of(net)?;
+    let (p, src) = chain_of(net)?;
     let to_tag = to.trim().starts_with('@').then(|| to.trim().to_lowercase());
     let to = &pay_to(app, net, to)?;
     let mine_s = hex::decode(script_to(p, from)?).unwrap_or_default();
@@ -756,6 +792,8 @@ pub fn pay_offer(app: &App, account: &str, net: &str, from: &str, to: &str, amou
     coins.retain(|c| c["confirmations"].as_u64().map_or(c["height"].is_u64(), |n| n > 0)
         && !(c["coinbase"] == true && c["confirmations"].as_u64().unwrap_or(0) < 100));
     coins.sort_by_key(|c| std::cmp::Reverse(c["sats"].as_u64().unwrap_or(0)));
+    let left = if src == Src::Borrowed { coins.len().saturating_sub(MAX_INPUTS) } else { 0 };
+    coins.truncate(coins.len() - left);
     let (mut inputs, mut total) = (Vec::new(), 0u64);
     let amount = if all {
         for c in &coins {
@@ -798,7 +836,7 @@ pub fn pay_offer(app: &App, account: &str, net: &str, from: &str, to: &str, amou
         offers.clear();
     }
     offers.insert(id.clone(), (format!("#{net}"), tx.clone(), account.to_string()));
-    Ok(json!({"offer": id, "tx": tx, "from": from, "to": to, "to_tag": to_tag, "kind": kind, "unit": unit(net), "testnet": TESTNETS.contains(&net), "all": all, "min_rate": min_rate(net)}))
+    Ok(json!({"offer": id, "tx": tx, "from": from, "to": to, "to_tag": to_tag, "kind": kind, "unit": unit(net), "testnet": TESTNETS.contains(&net), "all": all, "left": left, "min_rate": min_rate(net)}))
 }
 
 /// Die signierte Transaktion zum Angebot: pruefen (dieselben Eingaenge und Ausgaenge) und weitergeben
@@ -856,6 +894,21 @@ mod tests {
         assert_eq!(scanners("xnet"), vec!["neu".to_string(), "alt".to_string()]);
         assert_eq!(scanners("ynet"), vec!["andere".to_string()]);
         assert!(scanners("znet").is_empty());
+    }
+
+    #[test]
+    fn borrowed_coins_biggest_first_and_mined_ones_wait() {
+        let c = |n: u64, v: u64| (format!("{n:064x}"), 0u32, v, n);
+        let list: Vec<Coin> = (0..MAX_COINS as u64 + 5).map(|n| c(n, n + 1)).collect();
+        let (old, new, over) = split_coins(list, |c| c.3 == 2000);
+        assert_eq!((old.len(), new.len(), over), (1, MAX_COINS - 1, 5));
+        assert_eq!(new[0].2, MAX_COINS as u64 + 5);
+        assert!(new.iter().all(|c| c.2 > 5), "the smallest are left out");
+        let mut e = Entry::default();
+        add_coin(&mut e, &c(1, 10), true, 239, 240);
+        add_coin(&mut e, &c(2, 20), true, 240, 240);
+        add_coin(&mut e, &c(3, 40), false, 1, 240);
+        assert_eq!((e.immature, e.confirmed, e.list.len()), (10, 60, 2));
     }
 
     #[test]

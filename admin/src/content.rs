@@ -145,6 +145,19 @@ pub fn serve(app: Arc<App>, listen: String) {
                 });
                 continue;
             }
+            // Explorer (explorer.rs): in einem eigenen Faden, geliehene Ketten antworten erst nach einer Frage ans Mesh
+            if path.starts_with("/r/explorer/") && req.method().as_str() == "GET" {
+                let (app, path, query) = (app.clone(), path.to_string(), url.split_once('?').map(|x| x.1.to_string()).unwrap_or_default());
+                std::thread::spawn(move || {
+                    let h = |s: &str| s.parse::<tiny_http::Header>().unwrap();
+                    let (code, v) = crate::explorer::page_read(&app, &path, &query).unwrap_or((404, serde_json::json!({"ok": false, "error": "unknown"})));
+                    let _ = req.respond(tiny_http::Response::from_string(v.to_string()).with_status_code(code)
+                        .with_header(h("Content-Type: application/json; charset=utf-8"))
+                        .with_header(h("Access-Control-Allow-Origin: *"))
+                        .with_header(h("Cache-Control: no-store")));
+                });
+                continue;
+            }
             // Lese-Schnittstellen fuer Apps (r.rs)
             if req.method().as_str() == "GET" {
                 let query = url.split_once('?').map(|x| x.1).unwrap_or("");

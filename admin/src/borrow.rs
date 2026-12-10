@@ -189,6 +189,14 @@ pub fn pool(net: &str) -> Vec<String> {
     g.pool.get(net).map(|p| p.order.iter().map(|h| h.to_hex()).collect()).unwrap_or_default()
 }
 
+/// Die Hoehe, die die Teiler einer Chain nennen (die mittlere; ohne Anfrage, aus ihren Angeboten). None: niemand teilt sie
+pub fn offered_height(net: &str) -> Option<u64> {
+    let g = st().lock().unwrap();
+    let mut v: Vec<u64> = g.offers.values().filter_map(|o| o.get(net)?["h"].as_u64()).collect();
+    v.sort_unstable();
+    v.get(v.len() / 2).copied()
+}
+
 /// Eine gepushte Transaktion, roh (schon geprueft)
 pub fn pool_tx(net: &str, txid: &Hash256) -> Option<Vec<u8>> {
     st().lock().unwrap().pool.get(net)?.txs.get(txid).map(|e| e.0.clone())
@@ -524,7 +532,7 @@ fn link_ok(peer: &str, net: &str, p: &'static ChainParams, raw_hex: &str) -> Res
 
 /// Die Hoehe eines Blocks aus seiner Coinbase (BIP34: der erste Push ihrer scriptSig), nur ab der BIP34-Hoehe der
 /// Chain und bei Version >= 2 (davor steht dort, was der Miner wollte)
-fn coinbase_height(p: &ChainParams, b: &Block) -> Option<u32> {
+pub(crate) fn coinbase_height(p: &ChainParams, b: &Block) -> Option<u32> {
     let s = &b.txs.first()?.inputs.first()?.script_sig;
     let n = *s.first()? as usize;
     if !(1..=4).contains(&n) || s.len() < 1 + n {
