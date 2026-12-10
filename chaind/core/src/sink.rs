@@ -1,5 +1,5 @@
 //! Zusatz-Indizes eines Moduls (Omni zuerst, docs: /state/log/omni-plan-2026-12-02.md): was ausser den Muenzen aus den
-//! Bloecken einer Kette gelesen wird, laeuft im SELBEN Durchlauf wie der Index des Moduls, in derselben LMDB-Umgebung
+//! Bloecken einer Kette gelesen wird, laeuft im SELBEN Durchlauf wie der Index des Moduls, in derselben Datenbank
 //! und derselben Schreib-Transaktion. So kommt ein Zusatz-Index nie vor oder hinter den Index (ein Absturz mitten in
 //! einem Stapel nimmt beide zurueck), und er sieht, was nur der Index beim Eintragen weiss: welche Muenzen ein Block
 //! ausgibt, mit Skript, Betrag und Hoehe (die Absender, die etwa Omni braucht; einen txindex gibt es nicht).
@@ -17,16 +17,16 @@ pub trait BlockSink: Send + Sync {
     /// Kurzname (fuer Meldungen und die Tabellen-Namen)
     fn name(&self) -> &'static str;
     /// Die eigenen Tabellen in der Umgebung des Moduls anlegen (einmal beim Start)
-    fn open(&self, env: &heed::Env, w: &mut heed::RwTxn) -> Result<(), String>;
+    fn open(&self, env: &crate::kv::Env, w: &mut crate::kv::RwTxn) -> Result<(), String>;
     /// Ein Block ist eingetragen: `spent[i]` sind die Muenzen, die Transaktion i ausgibt, in der Reihenfolge ihrer
     /// Eingaenge (die Coinbase gibt keine aus). Ein Fehler haelt den Index an (wie ein Regelbruch).
-    fn connect(&self, w: &mut heed::RwTxn, block: &Block, height: u32, spent: &[Vec<Coin>]) -> Result<(), String>;
+    fn connect(&self, w: &mut crate::kv::RwTxn, block: &Block, height: u32, spent: &[Vec<Coin>]) -> Result<(), String>;
     /// Der Block an `height` wird zurueckgenommen (eine Reorg), der hoechste zuerst
-    fn disconnect(&self, w: &mut heed::RwTxn, height: u32) -> Result<(), String>;
+    fn disconnect(&self, w: &mut crate::kv::RwTxn, height: u32) -> Result<(), String>;
     /// Eigene Arbeit in Stuecken (z.B. ein Neu-Einlesen aus `blocks`), je Aufruf ein Stueck in einer eigenen
     /// Schreib-Transaktion; `indexed` = der Block, den der Index haelt. Der Index ruft das vor jedem Stapel; true = es
     /// bleibt Arbeit, dann traegt er keine neuen Bloecke ein, bis es false ist.
-    fn pending_work(&self, _w: &mut heed::RwTxn, _blocks: &dyn BlockSource, _indexed: u32) -> Result<bool, String> {
+    fn pending_work(&self, _w: &mut crate::kv::RwTxn, _blocks: &dyn BlockSource, _indexed: u32) -> Result<bool, String> {
         Ok(false)
     }
     /// Bloecke bis einschliesslich `height` sind "gesetzt" (Kopf-Spitze − Rueckweg-Tiefe des Index): kein Reorg kommt
@@ -40,7 +40,7 @@ pub trait BlockSink: Send + Sync {
         0
     }
     /// Bei einem Sink mit Abstand: der letzte Block, den er bekommen hat
-    fn done(&self, _r: &heed::RoTxn) -> Result<u32, String> {
+    fn done(&self, _r: &crate::kv::RoTxn) -> Result<u32, String> {
         Ok(0)
     }
     /// Schreib-Puffer (crate::cache) beim Aufholen: ab jetzt duerfen Aenderungen im Speicher bleiben, bis `buffer_flush`
@@ -51,7 +51,7 @@ pub trait BlockSink: Send + Sync {
     fn buffered(&self) -> u64 {
         0
     }
-    fn buffer_flush(&self, _w: &mut heed::RwTxn) -> Result<(), String> {
+    fn buffer_flush(&self, _w: &mut crate::kv::RwTxn) -> Result<(), String> {
         Ok(())
     }
     fn buffer_drop(&self) {}

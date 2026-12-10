@@ -45,7 +45,7 @@ use crate::{Charm, Height, Sat};
 use arcade_chain::params::ChainParams;
 use arcade_chain::{Block, Hash256, Tx};
 use chaind_core::sink::BlockSource;
-use heed::RoTxn;
+use chaind_core::kv::RoTxn;
 use serde_json::{json, Map, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
 

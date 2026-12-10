@@ -16,7 +16,7 @@ use chaind_ord::index::entry::key as ordkey;
 use chaind_ord::index::store::Store as OrdStore;
 use chaind_ord::inscriptions::inscription_id::txid_from_hex;
 use chaind_ord::inscriptions::InscriptionId;
-use heed::RoTxn;
+use chaind_core::kv::RoTxn;
 use serde_json::{json, Map, Value};
 use std::ops::Bound;
 
@@ -1181,8 +1181,8 @@ fn status(sink: &ProtocolsSink, chain: &dyn ProtoChain, r: &RoTxn, db: &Db, done
   let anchor = chain.block_hash(start.saturating_sub(1));
   let lag = indexed.map_or(source_tip.saturating_sub(start.saturating_sub(1)), |h| source_tip.saturating_sub(h));
   let phase = if lag == 0 { "tip" } else { "indexing" };
-  let rows = db.len(r).map_err(internal)?;
-  let bytes = sink.db().ok().and_then(|(e, _)| e.non_free_pages_size().ok()).unwrap_or(0);
+  let rows = db.rows(r).map_err(internal)?;
+  let bytes = sink.db().ok().map(|(e, _)| e.size_on_disk()).unwrap_or(0);
   let indexed_blocks = indexed.map_or(0, |h| u64::from(h - start + 1));
   let total = u64::from(source_tip.saturating_sub(start) + 1);
   let remaining = total.saturating_sub(indexed_blocks);

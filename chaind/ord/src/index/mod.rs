@@ -16,7 +16,7 @@ use crate::runes::Network;
 use arcade_chain::Block;
 use chaind_core::mempool::Coin;
 use chaind_core::sink::BlockSink;
-use heed::{Env, RwTxn};
+use chaind_core::kv::{Env, RwTxn};
 use crate::inscriptions::inscription_id::Txid;
 use chaind_core::sink::BlockSource;
 use std::collections::HashMap;
@@ -37,8 +37,6 @@ pub struct OrdSink {
   /// Sat-Index (ord --index-sats, Schritt 7): Sat-Ranges je Ausgang ab Genesis; nur beim Anlegen waehlbar
   sats: bool,
   db: OnceLock<(Env, Store)>,
-  /// ord-metaprotocols (LTC-20, .ltc, .litemap; Schritt 6): eigene Engine, Tabellen `meta`/`meta_undo`
-  meta: Option<Meta>,
   /// Bestaetigungen vor dem Eintragen (BlockSink::lag): ltcmain `LAG`, die Tests 0
   lag: u32,
   /// Die Rohbloecke der aktiven Kette: die Verweise (Hoehe, Position) werden beim Abfragen zu txids (Nutzer
@@ -50,12 +48,12 @@ pub struct OrdSink {
 impl OrdSink {
   /// Nur Inscriptions (ord ohne --index-runes)
   pub fn new(heights: Heights) -> OrdSink {
-    OrdSink { heights, runes: None, sats: false, db: OnceLock::new(), meta: None, lag: 0, blocks: OnceLock::new(), txids: Mutex::default() }
+    OrdSink { heights, runes: None, sats: false, db: OnceLock::new(), lag: 0, blocks: OnceLock::new(), txids: Mutex::default() }
   }
 
   /// Inscriptions und Runen (ord --index-runes)
   pub fn with_runes(heights: Heights, network: Network) -> OrdSink {
-    OrdSink { heights, runes: Some(network), sats: false, db: OnceLock::new(), meta: None, lag: 0, blocks: OnceLock::new(), txids: Mutex::default() }
+    OrdSink { heights, runes: Some(network), sats: false, db: OnceLock::new(), lag: 0, blocks: OnceLock::new(), txids: Mutex::default() }
   }
 
   pub fn has_rune_index(&self) -> bool {
@@ -111,77 +109,6 @@ impl OrdSink {
   pub fn db(&self) -> Result<&(Env, Store), String> {
     self.db.get().ok_or_else(|| "ord: Tabellen nicht offen".to_string())
   }
-
-  /// Dazu ord-metaprotocols mit den Litecoin-Plugins (ltc20, ltc_names, litemaps) dieses Netzes und Profils
-  pub fn with_meta(mut self, network: crate::meta::config::Network, profile: crate::meta::config::ProtocolProfile) -> Result<OrdSink, String> {
-    let chain = crate::meta::config::Chain::Litecoin;
-    let registry = crate::meta::plugins::Registry::with_profile(chain, network, &[], profile).map_err(|e| e.to_string())?;
-    self.meta = Some(Meta { params: chain.params(network), registry, store: OnceLock::new() });
-    Ok(self)
-  }
-
-  pub fn meta(&self) -> Option<&Meta> {
-    self.meta.as_ref()
-  }
-}
-
-/// ord-metaprotocols im Index: Kette/Netz, Plugins und die Tabelle `meta`
-pub struct Meta {
-  pub params: crate::meta::config::ChainParams,
-  pub registry: crate::meta::plugins::Registry,
-  store: OnceLock<Store>,
-}
-
-impl Meta {
-  pub fn store(&self) -> Result<&Store, String> {
-    self.store.get().ok_or_else(|| "meta: Tabellen nicht offen".to_string())
-  }
-
-  /// Indexer::run_session der Referenz: vor dem Einlesen die Aktivitaet in Runden zu 1000 nachtragen, bis sie
-  /// vollstaendig ist (leerer Index: sofort; legt den Fortschritt an, ab dann schreibt jeder Block mit)
-  fn backfill(&self, w: &mut RwTxn, store: &Store) -> Result<(), String> {
-    let setup = self.registry.setup();
-    {
-      // Store::open der Referenz: die Index-Identitaet
-      let mut b = store.batch(w, 0);
-      crate::meta::routes::record_identity(&mut crate::meta::store::MetaBatch(&mut b, self.params))
-        .map_err(|e| format!("meta: Identitaet: {e}"))?;
-    }
-    loop {
-      // Rueckweg-Hoehe 0: es wird nur ohne Rueckweg geschrieben (Hilfstabellen)
-      let mut b = store.batch(w, 0);
-      let done = crate::meta::activity::backfill_activity_batch(
-        &mut crate::meta::store::MetaBatch(&mut b, self.params),
-        &setup,
-        self.params,
-        self.params.first_inscription(),
-        1000,
-      )
-      .map_err(|e| format!("meta: Aktivitaet nachtragen: {e}"))?;
-      if done {
-        return Ok(());
-      }
-    }
-  }
-
-  /// Ein Block: ab der ersten Inscription-Hoehe (Wiedergabe-Untergrenze der Referenz) durch die Engine
-  fn connect(&self, w: &mut RwTxn, block: &Block, height: u32, spent: &[Vec<Coin>]) -> Result<(), String> {
-    let store = self.store()?;
-    if height >= self.params.first_inscription() {
-      let mut b = store.batch(w, height);
-      let mut kv = crate::meta::store::MetaBatch(&mut b, self.params);
-      let empty = crate::meta::store::tip(&kv).map_err(|e| format!("meta: {e}"))?.is_none();
-      if height == 1 && self.params.first_inscription() == 0 && empty {
-        // chaind beginnt bei Block 1; die Referenz traegt bei Wiedergabe ab 0 den Genesis-Block ein (Regtest)
-        crate::meta::indexer::apply_genesis(&mut kv, &self.registry, self.params).map_err(|e| format!("meta: Genesis: {e}"))?;
-      }
-      let wire_bytes = block.txs.iter().map(|tx| tx.raw.len() as u64).sum();
-      crate::meta::indexer::apply_block(&mut kv, &self.registry, self.params, height, block, spent, wire_bytes)
-        .map_err(|e| format!("meta: Hoehe {height}: {e}"))?;
-    }
-    Ok(())
-  }
-
 }
 
 impl BlockSink for OrdSink {
@@ -192,7 +119,7 @@ impl BlockSink for OrdSink {
   fn open(&self, env: &Env, w: &mut RwTxn) -> Result<(), String> {
     let s = Store::open(env, w)?;
     // ord: index_sats wird beim Anlegen festgelegt (Statistik IndexSats) und laesst sich spaeter nicht aendern
-    let fresh = s.len(w)? == 0;
+    let fresh = s.is_empty(w)?;
     let index_sats_key = entry::key::statistic(entry::Statistic::IndexSats);
     if fresh {
       s.put_raw(w, &index_sats_key, &u64::from(self.sats).to_be_bytes())?;
@@ -216,11 +143,6 @@ impl BlockSink for OrdSink {
       rune_updater::genesis_rune(&mut b)?;
     }
     let _ = self.db.set((env.clone(), s));
-    if let Some(meta) = &self.meta {
-      let store = Store::open_named(env, w, "ordmeta")?;
-      meta.backfill(w, &store)?;
-      let _ = meta.store.set(store);
-    }
     Ok(())
   }
 
@@ -228,9 +150,6 @@ impl BlockSink for OrdSink {
     let (_, store) = self.db()?;
     updater::index_block(store, w, self.heights, self.sats, self.runes, block, height, spent)?;
     store.put_raw(w, &entry::key::done(), &height.to_be_bytes())?;
-    if let Some(meta) = &self.meta {
-      meta.connect(w, block, height, spent)?;
-    }
     Ok(())
   }
 
@@ -264,7 +183,7 @@ impl BlockSink for OrdSink {
     }
   }
 
-  fn done(&self, r: &heed::RoTxn) -> Result<u32, String> {
+  fn done(&self, r: &chaind_core::kv::RoTxn) -> Result<u32, String> {
     let (_, store) = self.db()?;
     Ok(store.get(r, &entry::key::done())?.map(|v| u32::from_be_bytes(v.as_slice().try_into().unwrap_or_default())).unwrap_or(0))
   }

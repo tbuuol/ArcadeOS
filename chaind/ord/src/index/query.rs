@@ -12,11 +12,11 @@ use crate::runes::{Pile, Rune, RuneId, SpacedRune};
 use std::collections::BTreeMap;
 use crate::inscriptions::{Inscription, InscriptionId, ParsedEnvelope};
 use chaind_core::sink::BlockSource;
-use heed::RoTxn;
+use chaind_core::kv::RoTxn;
 
 type R<T> = Result<T, String>;
 
-fn e(x: heed::Error) -> String {
+fn e(x: chaind_core::kv::Error) -> String {
   x.to_string()
 }
 

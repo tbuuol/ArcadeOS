@@ -8,7 +8,6 @@
 //! height_limit, --no-index-inscriptions, Event-Kanaele), Adressen und Runes (eigene Schritte).
 //! `Context::configurations()` ist wie bei ord: ohne und mit --index-sats.
 
-mod meta;
 mod rpc;
 mod runes;
 mod sats;
@@ -93,8 +92,6 @@ pub struct ContextBuilder {
   sats: bool,
   /// --index-addresses (Schritt 8: die addr-Tabelle von chaind)
   addresses: bool,
-  /// ord-metaprotocols (Schritt 6) mit Profil standard dazu
-  meta: bool,
   /// Bestaetigungen vor dem Eintragen (OrdSink::with_lag; ltcmain 6)
   lag: u32,
 }
@@ -111,7 +108,7 @@ impl ContextBuilder {
       Chain::Mainnet => super::LTC_MAINNET,
     };
     let mut context =
-      Context::start_full(heights, self.runes.then(|| self.chain.network()), self.meta.then_some(self.chain), self.sats, self.lag);
+      Context::start_full(heights, self.runes.then(|| self.chain.network()), self.sats, self.lag);
     context.chain = self.chain;
     context.addresses = self.addresses;
     context
@@ -125,12 +122,6 @@ impl ContextBuilder {
       "--index-addresses" => self.addresses = true,
       _ => panic!("unbekanntes Argument {arg}"),
     }
-    self
-  }
-
-  /// ord-metaprotocols (LTC-20, .ltc, .litemap; Profil standard) dazu
-  pub fn meta(mut self) -> Self {
-    self.meta = true;
     self
   }
 
@@ -226,16 +217,13 @@ impl Drop for Context {
     if let Some(t) = self.run.take() {
       let _ = t.join();
     }
-    // heed 0.20 haelt jede offene Umgebung in seiner globalen Tabelle fest; ohne prepare_for_closing bliebe die
-    // 64-GiB-Abbildung jedes Tests bis zum Prozessende stehen (nach ~126 Tests: mmap EAGAIN)
-    let _ = self.i.env.clone().prepare_for_closing();
     let _ = std::fs::remove_dir_all(&self.dir);
   }
 }
 
 impl Context {
   pub fn builder() -> ContextBuilder {
-    ContextBuilder { chain: Chain::Regtest, runes: false, sats: false, addresses: false, meta: false, lag: 0 }
+    ContextBuilder { chain: Chain::Regtest, runes: false, sats: false, addresses: false, lag: 0 }
   }
 
   /// ord: [ohne --index-sats, mit --index-sats]
@@ -243,8 +231,8 @@ impl Context {
     vec![Context::builder().build(), Context::builder().arg("--index-sats").build()]
   }
 
-  /// `meta`: ord-metaprotocols (Profil standard) fuer das Netz dieser Kette dazu; `sats`: --index-sats
-  fn start_full(heights: Heights, runes: Option<Network>, meta: Option<Chain>, sats: bool, lag: u32) -> Context {
+  /// `sats`: --index-sats
+  fn start_full(heights: Heights, runes: Option<Network>, sats: bool, lag: u32) -> Context {
     static N: AtomicU32 = AtomicU32::new(0);
     let tag = format!("ord{}", N.fetch_add(1, Ordering::SeqCst));
     let dir = std::env::temp_dir().join(format!("chaind-ord-{tag}-{}", std::process::id()));
@@ -257,10 +245,7 @@ impl Context {
       true => ord.with_sats().with_lag(lag),
       false => ord.with_lag(lag),
     };
-    let ord = Arc::new(match meta {
-      Some(chain) => ord.with_meta(chain.meta_network(), crate::meta::config::ProtocolProfile::Standard).unwrap(),
-      None => ord,
-    });
+    let ord = Arc::new(ord);
     // wie ltcmain (Schritt 9): Omni (hier OmniLite-Regtest) laeuft im selben Durchlauf mit
     let omni = Arc::new(chaind_omni::state::OmniSink::new(&chaind_omni::params::OMNILITE_LTCREGTEST));
     let i = Arc::new(Index::open_with(&dir, vec![ord.clone() as Arc<dyn BlockSink>, omni as Arc<dyn BlockSink>]).unwrap());
@@ -3705,13 +3690,6 @@ impl Chain {
     }
   }
 
-  /// das Netz fuer ord-metaprotocols
-  pub fn meta_network(self) -> crate::meta::config::Network {
-    match self {
-      Chain::Regtest => crate::meta::config::Network::Regtest,
-      Chain::Mainnet => crate::meta::config::Network::Mainnet,
-    }
-  }
 }
 
 impl Context {

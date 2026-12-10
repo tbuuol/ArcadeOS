@@ -2,14 +2,13 @@
 name = "chaind-ord"
 version = "0.1.0"
 edition = "2021"
-description = "Ordinals (ord-litecoin 0.29.1: sats, inscriptions, runes; ord20-indexer: LTC-20, .ltc, .litemap) inside the chaind index, ported line by line"
+description = "Ordinals (ord-litecoin 0.29.1: sats, inscriptions, runes) inside the chaind index, ported line by line"
 license = "MIT"
 publish = false
 
 [dependencies]
 chaind-core = { path = "../core" }
 arcade-chain = { path = "../vendor/arcade-chain" }
-heed = "0.20"
 serde_json = { version = "1", features = ["arbitrary_precision"] }
 # Entpacker wie in ord-litecoin 0.29.1 (Cargo.lock): Brotli (brotli::Decompressor = brotli-decompressor), CBOR, Regex
 brotli-decompressor = "=6.0.1"
@@ -18,16 +17,6 @@ regex = "=1.13.1"
 # Properties (Galerie, Attribute) dekodiert ord mit minicbor-Derive: gleiche Versionen fuer gleiche Dekodierung
 minicbor = { version = "=2.3.1", features = ["alloc", "derive", "half"] }
 minicbor-derive = "=0.19.5"
-# ord-metaprotocols 0.1.1 (Cargo.lock): Speicherwerte (bincode), .ltc-Namen (json5 mit pest)
-bincode = "=1.3.3"
-serde = { version = "1", features = ["derive"] }
-json5 = "=0.4.1"
-pest = "=2.9.4"
-pest_derive = "=2.9.4"
-hex = "=0.4.3"
-sha2 = "0.10"
-# Speicherform normalized-v1 der Referenz (storage_codec.rs: zstd mit Woerterbuch)
-zstd = "0.13"
 
 [dev-dependencies]
 chaind-ltc = { path = "../chains/ltc" }

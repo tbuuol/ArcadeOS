@@ -9,7 +9,6 @@ publish = false
 [dependencies]
 chaind-core = { path = "../core" }
 arcade-chain = { path = "../vendor/arcade-chain" }
-heed = "0.20"
 serde_json = "1"
 sha2 = "0.10"
 

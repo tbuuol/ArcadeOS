@@ -238,8 +238,11 @@ impl Ctx<'_, '_, '_> {
     /// Ein Parameter, wie er gerade gilt (C++ int)
     pub(crate) fn param(&self, r: Rule) -> R<i64> {
         if let Some(id) = feature_id(self.net.rules, r) {
-            if let Some(v) = self.act()?["params"][id.to_string()].as_i64() {
-                return Ok(v);
+            // without a stored state (no activation yet) nothing is built just to find it empty
+            if self.b.get(K_ACT)?.is_some() {
+                if let Some(v) = self.act()?["params"][id.to_string()].as_i64() {
+                    return Ok(v);
+                }
             }
         }
         Ok(default_param(self.net, r))

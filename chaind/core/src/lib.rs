@@ -6,6 +6,8 @@
 //! - `store`    a chain's files: headers, raw blocks (no database: the index is the module's)
 //! - `sync`     headers (proof of work on all cores), raw blocks to disk
 //! - `net`      one lasting connection per peer (as Core): headers, blocks, transactions go over it
+//! - `ahead`    reads and parses the next blocks on several threads while the index works on this one
+//! - `kv`       the database of a module's index (RocksDB)
 //! - `cache`    a write buffer in memory for a module's index while it catches up (as Core's coins cache)
 //! - `module`   what a chain module offers the core and what the core offers it
 //! - `engine`   adds, changes and removes chains while the process runs
@@ -14,10 +16,12 @@
 //! only place that says which modules are compiled in.
 
 pub mod addr;
+pub mod ahead;
 pub mod cache;
 pub mod config;
 pub mod consensus;
 pub mod engine;
+pub mod kv;
 pub mod listen;
 pub mod log;
 pub mod mempool;

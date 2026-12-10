@@ -20,7 +20,7 @@ use crate::store::Store;
 use arcade_chain::params::ChainParams;
 use arcade_chain::{Block, Hash256, Tx};
 use chaind_core::mempool::Coin;
-use heed::RoTxn;
+use chaind_core::kv::RoTxn;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 

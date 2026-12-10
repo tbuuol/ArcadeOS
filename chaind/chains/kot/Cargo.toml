@@ -9,6 +9,9 @@ publish = false
 [dependencies]
 chaind-core = { path = "../../core" }
 arcade-chain = { path = "../../vendor/arcade-chain" }
-heed = "0.20"
 serde_json = "1"
 k256 = { version = "0.13", features = ["ecdsa"] }
+
+[dev-dependencies]
+# only to read indexes of the LMDB versions, for comparing
+heed = "0.20"

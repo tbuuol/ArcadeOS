@@ -8,7 +8,7 @@ use arcade_chain::Block;
 use chaind_core::mempool::Coin;
 use chaind_core::sink::{BlockSink, BlockSource};
 use chaind_ord::index::OrdSink;
-use heed::{Env, RoTxn, RwTxn};
+use chaind_core::kv::{Env, RoTxn, RwTxn};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 

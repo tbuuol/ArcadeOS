@@ -13,7 +13,7 @@ use chaind_ord::index::store::Store as OrdStore;
 use chaind_ord::index::updater::parse_inscriptions;
 use chaind_ord::inscriptions::inscription_id::txid_hex;
 use chaind_ord::Charm;
-use heed::RoTxn;
+use chaind_core::kv::RoTxn;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 

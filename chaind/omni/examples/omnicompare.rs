@@ -1,14 +1,13 @@
 //! Etappe 8: den Omni-Stand von chaind (tLTC) gegen omnilited vergleichen. Nur lesend auf beiden Seiten.
-//!   cargo run --release --example omnicompare -- <index.lmdb> <omnilited datadir> <rpc port> [--wait] [--chaind <host:port> [--chaind-cookie <datei>]]
+//!   cargo run --release --example omnicompare -- <index.rocks> <omnilited datadir> <rpc port> [--wait] [--chaind <host:port> [--chaind-cookie <datei>]]
 //! chaind: die LMDB-Umgebung des Index wird READ_ONLY geoeffnet (chaind schreibt weiter, LMDB erlaubt Leser daneben).
 //! omnilited: JSON-RPC ueber 127.0.0.1 mit dem Cookie aus <datadir>/testnet4/.cookie.
 //! Verglichen wird bei gleicher Blockhoehe: Konsens-Hash, jede Omni-Transaktion (gueltig, Grund, Block, Typ,
 //! Absender), alle Properties und alle Guthaben/Reserven. Abweichungen werden nur ausgegeben, nichts wird geaendert.
 //! Mit --chaind zusaetzlich die Antworten der omni_*-Methoden von chaind (chaind_omni::rpc, Teil-Port ohne Cookie oder
 //! RPC-Port mit Cookie) gegen dieselben von omnilited, Feld fuer Feld (ohne "ismine": omnilited hat eine Wallet).
+use chaind_core::kv::{Env, Table};
 use chaind_omni::state::{tally_decode, OmniSink};
-use heed::types::Bytes;
-use heed::{Database, EnvFlags, EnvOpenOptions};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
@@ -70,7 +69,7 @@ impl Report {
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a.len() < 4 {
-        eprintln!("omnicompare <index.lmdb> <omnilited datadir> <rpc port> [--wait] [--chaind <host:port> [--chaind-cookie <datei>]]");
+        eprintln!("omnicompare <index.rocks> <omnilited datadir> <rpc port> [--wait] [--chaind <host:port> [--chaind-cookie <datei>]]");
         std::process::exit(2);
     }
     let opt = |name: &str| a.iter().position(|x| x == name).and_then(|i| a.get(i + 1)).cloned();
@@ -95,19 +94,15 @@ fn run(index: &str, datadir: &str, port: u16, wait: bool, chaind: Option<&Rpc>) 
     let cookie = std::fs::read(format!("{datadir}/testnet4/.cookie")).map_err(|e| format!("cookie: {e}"))?;
     let rpc = Rpc { addr: format!("127.0.0.1:{port}"), auth: Some(b64(cookie.trim_ascii())) };
     // wie chains/ltc/src/index.rs, aber READ_ONLY
-    let env = unsafe { EnvOpenOptions::new().map_size(64 << 30).max_dbs(32).flags(EnvFlags::READ_ONLY).open(index) }.map_err(|e| format!("lmdb: {e}"))?;
-    let meta: Database<Bytes, Bytes> = {
-        let r = env.read_txn().map_err(|e| e.to_string())?;
-        let m = env.open_database(&r, Some("meta")).map_err(|e| e.to_string())?.ok_or("meta fehlt")?;
-        r.commit().map_err(|e| e.to_string())?;
-        m
-    };
+    let open = || Env::open_read_only(std::path::Path::new(index)).map_err(|e| e.to_string());
+    // nur lesend geoeffnet sieht man den Stand beim Oeffnen: fuer die Hoehe jedes Mal neu
     let indexed = || -> R<u32> {
+        let env = open()?;
+        let meta: Table = env.open_table("meta").ok_or("meta fehlt")?;
         let r = env.read_txn().map_err(|e| e.to_string())?;
         Ok(meta.get(&r, b"indexed").map_err(|e| e.to_string())?.and_then(|v| v.try_into().ok()).map(u32::from_be_bytes).unwrap_or(0))
     };
     let omni = OmniSink::new(&chaind_omni::params::OMNILITE_LTCTEST);
-    omni.attach_ro(&env)?;
 
     // gleiche Hoehe abwarten (mit --wait bis 30 min)
     let mut tries = 0;
@@ -124,6 +119,7 @@ fn run(index: &str, datadir: &str, port: u16, wait: bool, chaind: Option<&Rpc>) 
         tries += 1;
         std::thread::sleep(std::time::Duration::from_secs(5));
     };
+    omni.attach_ro(&open()?)?;
     let hash_c = omni.consensus_hash()?;
     println!("Hoehe {hc}\n  Konsens-Hash chaind    {hash_c}\n  Konsens-Hash omnilited {hash_o}\n  {}", if hash_c == hash_o { "GLEICH" } else { "VERSCHIEDEN" });
     let mut rep = Report { diffs: BTreeMap::new() };

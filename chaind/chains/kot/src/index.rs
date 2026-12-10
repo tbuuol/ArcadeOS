@@ -1,17 +1,16 @@
 //! The Kotia module's index run: the UTXO set grouped by address (as the Litecoin module's), the stake modifier of
 //! every block, and Kotia's rules from stage Live on.
 //!
-//! One LMDB database per chain (`<chain dir>/index.lmdb`), its own, written only by this module:
+//! One RocksDB database per chain (`<chain dir>/index.rocks`), its own, written only by this module:
 //!
 //!   out   outpoint (36)  -> owner (33) | value u64 BE | height u32 BE | tx time u32 BE | flags (1: coinbase/coinstake)
 //!                           [| script: ONLY for an owner of kind OTHER, whose script cannot be told from the owner]
-//!   addr  owner (33)     -> outpoint (36) | value u64 BE | height u32 BE        (DUP_SORT: an owner ONCE, its UTXOs
-//!                           together under it)
+//!   addr  owner (33) | outpoint (36) | value u64 BE | height u32 BE -> nothing  (an owner's UTXOs together)      
 //!   pos   height u32 BE  -> stake modifier after the block (32) | 1 if staked else 0      (every block: the staker and
 //!                           the difficulty rule read back from here)
 //!   ids   height u32 BE  -> block id (32)      the last UNDO_KEEP blocks: tells a reorg
 //!   undo  height u32 BE  -> what the block spent and made, to take it back (the last UNDO_KEEP blocks)
-//!   meta  "indexed"      -> the highest block the index holds
+//!   meta  "indexed"      -> the highest block the index holds; "utxos" -> how many coins `out` holds (u64 BE)
 //!
 //! Kotia's own (as chaind-old and Kotia Core): a coin carries the time of its transaction (the kernel of a stake
 //! needs it); outputs of a coinstake mature as a coinbase's; an empty output (value 0, no script: the first output of
@@ -26,8 +25,7 @@ use arcade_chain::{Block, Hash256, Tx};
 use chaind_core::consensus::{self, Spent};
 use chaind_core::mempool::{Coin, CoinSource};
 use chaind_core::ChainView;
-use heed::types::Bytes;
-use heed::{Database, DatabaseFlags, Env, EnvFlags, EnvOpenOptions, RoTxn, RwTxn};
+use chaind_core::kv::{self, Env, RoTxn, RwTxn, Table};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -50,12 +48,12 @@ pub type OutPoint = [u8; 36];
 
 pub struct Index {
     pub env: Env,
-    meta: Database<Bytes, Bytes>,
-    out: Database<Bytes, Bytes>,
-    addr: Database<Bytes, Bytes>,
-    pos: Database<Bytes, Bytes>,
-    ids: Database<Bytes, Bytes>,
-    undo: Database<Bytes, Bytes>,
+    meta: Table,
+    out: Table,
+    addr: Table,
+    pos: Table,
+    ids: Table,
+    undo: Table,
 }
 
 pub fn outpoint(txid: &[u8; 32], vout: u32) -> OutPoint {
@@ -110,6 +108,13 @@ impl Rec {
         let script = if self.owner[0] == OTHER { self.script.clone() } else { script_of_owner(&self.owner)? };
         Some(Coin { value: self.value, height: self.height, coinbase: self.flags & COINBASE != 0, pegout: false, script })
     }
+}
+
+fn addr_key(owner: &Owner, val: &[u8; ADDR_LEN]) -> [u8; OWNER_LEN + ADDR_LEN] {
+    let mut k = [0u8; OWNER_LEN + ADDR_LEN];
+    k[..OWNER_LEN].copy_from_slice(owner);
+    k[OWNER_LEN..].copy_from_slice(val);
+    k
 }
 
 fn addr_val(op: &OutPoint, value: u64, height: u32) -> [u8; ADDR_LEN] {
@@ -184,18 +189,17 @@ impl Undo {
 
 impl Index {
     pub fn open(dir: &Path) -> Result<Index, String> {
-        let path = dir.join("index.lmdb");
+        let path = dir.join("index.rocks");
         std::fs::create_dir_all(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        // address space, not memory; WRITE_MAP: what is dirty is page cache the kernel can take back
-        let env = unsafe { EnvOpenOptions::new().map_size(16 << 30).max_dbs(8).flags(EnvFlags::WRITE_MAP).open(&path) }.map_err(|e| format!("lmdb: {e}"))?;
+        let env = Env::open(&path).map_err(|e| e.to_string())?;
         let mut w = env.write_txn().map_err(|e| e.to_string())?;
-        let e = |x: heed::Error| x.to_string();
-        let meta = env.create_database(&mut w, Some("meta")).map_err(e)?;
-        let out = env.create_database(&mut w, Some("out")).map_err(e)?;
-        let addr = env.database_options().types::<Bytes, Bytes>().name("addr").flags(DatabaseFlags::DUP_SORT).create(&mut w).map_err(e)?;
-        let pos = env.create_database(&mut w, Some("pos")).map_err(e)?;
-        let ids = env.create_database(&mut w, Some("ids")).map_err(e)?;
-        let undo = env.create_database(&mut w, Some("undo")).map_err(e)?;
+        let e = |x: kv::Error| x.to_string();
+        let meta = env.create_table(&mut w, "meta").map_err(e)?;
+        let out = env.create_table(&mut w, "out").map_err(e)?;
+        let addr = env.create_table(&mut w, "addr").map_err(e)?;
+        let pos = env.create_table(&mut w, "pos").map_err(e)?;
+        let ids = env.create_table(&mut w, "ids").map_err(e)?;
+        let undo = env.create_table(&mut w, "undo").map_err(e)?;
         w.commit().map_err(|x| x.to_string())?;
         Ok(Index { env, meta, out, addr, pos, ids, undo })
     }
@@ -205,18 +209,29 @@ impl Index {
         self.meta.get(&r, b"indexed").ok().flatten().and_then(|v| v.try_into().ok()).map(u32::from_be_bytes).unwrap_or(0)
     }
 
-    /// How many UTXOs the index holds (LMDB keeps the count: no scan).
+    /// How many UTXOs the index holds (kept as a number: no scan).
     pub fn utxo_count(&self) -> u64 {
         let Ok(r) = self.env.read_txn() else { return 0 };
-        self.out.len(&r).unwrap_or(0)
+        self.utxos(&r)
+    }
+
+    fn utxos(&self, r: &RoTxn) -> u64 {
+        self.meta.get(r, b"utxos").ok().flatten().and_then(|v| v.try_into().ok()).map(u64::from_be_bytes).unwrap_or(0)
+    }
+
+    /// The count of UTXOs moves with the coins, in the same transaction
+    fn count_utxos(&self, w: &mut RwTxn, made: usize, spent: usize) -> Result<(), String> {
+        let n = (self.utxos(w) + made as u64).checked_sub(spent as u64).ok_or("the count of UTXOs went below zero")?;
+        self.meta.put(w, b"utxos", &n.to_be_bytes()).map_err(|e| e.to_string())
     }
 
     /// The UTXOs of an owner: (outpoint, value, height, coinbase), read in one transaction (a consistent picture).
     pub fn utxos_of(&self, owner: &Owner) -> Vec<(OutPoint, u64, u32, bool)> {
         let Ok(r) = self.env.read_txn() else { return vec![] };
-        let Ok(Some(it)) = self.addr.get_duplicates(&r, &owner[..]) else { return vec![] };
+        let Ok(it) = self.addr.prefix_iter(&r, &owner[..]) else { return vec![] };
         it.flatten()
-            .filter_map(|(_, v)| {
+            .filter_map(|(k, _)| {
+                let v = k.get(OWNER_LEN..)?;
                 let op: OutPoint = v.get(..36)?.try_into().ok()?;
                 let value = u64::from_be_bytes(v.get(36..44)?.try_into().ok()?);
                 let height = u32::from_be_bytes(v.get(44..48)?.try_into().ok()?);
@@ -229,11 +244,12 @@ impl Index {
     /// The UTXOs of an owner with their transactions' times: (outpoint, value, height, tx time). For the staker.
     pub fn coins_of(&self, owner: &Owner) -> Vec<(OutPoint, u64, u32, u32)> {
         let Ok(r) = self.env.read_txn() else { return vec![] };
-        let Ok(Some(it)) = self.addr.get_duplicates(&r, &owner[..]) else { return vec![] };
+        let Ok(it) = self.addr.prefix_iter(&r, &owner[..]) else { return vec![] };
         it.flatten()
-            .filter_map(|(_, v)| {
+            .filter_map(|(k, _)| {
+                let v = k.get(OWNER_LEN..)?;
                 let op: OutPoint = v.get(..36)?.try_into().ok()?;
-                let rec = Rec::decode(self.out.get(&r, &op[..]).ok()??)?;
+                let rec = Rec::decode(&self.out.get(&r, &op[..]).ok()??)?;
                 Some((op, rec.value, rec.height, rec.time))
             })
             .collect()
@@ -242,7 +258,7 @@ impl Index {
     /// A confirmed coin, with its script.
     pub fn coin(&self, txid: &Hash256, vout: u32) -> Option<Coin> {
         let r = self.env.read_txn().ok()?;
-        Rec::decode(self.out.get(&r, &outpoint(&txid.0, vout)[..]).ok()??)?.coin()
+        Rec::decode(&self.out.get(&r, &outpoint(&txid.0, vout)[..]).ok()??)?.coin()
     }
 
     /// Every UTXO: (outpoint, value, height, tx time, coinbase/coinstake). For comparing with another node's set.
@@ -251,7 +267,7 @@ impl Index {
         for kv in self.out.iter(&r).map_err(|e| e.to_string())? {
             let (k, v) = kv.map_err(|e| e.to_string())?;
             let op: OutPoint = k.try_into().map_err(|_| "bad out key")?;
-            let rec = Rec::decode(v).ok_or("bad out record")?;
+            let rec = Rec::decode(&v).ok_or("bad out record")?;
             f(&op, rec.value, rec.height, rec.time, rec.flags & COINBASE != 0);
         }
         Ok(())
@@ -262,17 +278,18 @@ impl Index {
     pub fn apply_tx(&self, w: &mut RwTxn, tx: &Tx, height: u32, undo: &mut Undo) -> Result<Vec<SpentCoin>, String> {
         let coinbase = tx.is_coinbase();
         let mut spent = Vec::new();
+        let (made_before, mut replaced) = (undo.made.len(), 0);
         if !coinbase {
             for i in &tx.inputs {
                 let op = outpoint(&i.prevout.txid.0, i.prevout.vout);
                 let raw = match self.out.get(w, &op[..]).map_err(|e| e.to_string())? {
-                    Some(r) => r.to_vec(),
+                    Some(r) => r,
                     None => return Err(format!("tx {}: input {}:{} is not in the set (bad-txns-inputs-missingorspent)", tx.txid.to_hex(), i.prevout.txid.to_hex(), i.prevout.vout)),
                 };
                 let rec = Rec::decode(&raw).ok_or("out record unreadable")?;
                 spent.push(SpentCoin { coin: rec.coin().ok_or("out record: no script for its owner")?, time: rec.time });
                 self.out.delete(w, &op[..]).map_err(|e| e.to_string())?;
-                self.addr.delete_one_duplicate(w, &rec.owner[..], &addr_val(&op, rec.value, rec.height)[..]).map_err(|e| e.to_string())?;
+                self.addr.delete(w, &addr_key(&rec.owner, &addr_val(&op, rec.value, rec.height))).map_err(|e| e.to_string())?;
                 undo.spent.push((op, raw));
             }
         }
@@ -286,11 +303,15 @@ impl Index {
             if let Some(owner) = owner_of(&o.script_pubkey) {
                 let op = outpoint(&tx.txid.0, n as u32);
                 let rec = Rec { owner, value: o.value, height, time, flags, script: o.script_pubkey.clone() };
+                if coinbase && self.out.get(w, &op[..]).map_err(|e| e.to_string())?.is_some() {
+                    replaced += 1;
+                }
                 self.out.put(w, &op[..], &rec.encode()).map_err(|e| e.to_string())?;
-                self.addr.put(w, &owner[..], &addr_val(&op, o.value, height)).map_err(|e| e.to_string())?;
+                self.addr.put(w, &addr_key(&owner, &addr_val(&op, o.value, height)), &[]).map_err(|e| e.to_string())?;
                 undo.made.push((op, owner, o.value));
             }
         }
+        self.count_utxos(w, undo.made.len() - made_before, spent.len() + replaced)?;
         Ok(spent)
     }
 
@@ -334,7 +355,7 @@ impl Index {
     /// What block `height` spent: (outpoint, (value, script)), from its undo record (the last UNDO_KEEP blocks).
     pub fn spent_in(&self, height: u32) -> Option<Vec<(OutPoint, (u64, Vec<u8>))>> {
         let r = self.env.read_txn().ok()?;
-        let u = Undo::decode(self.undo.get(&r, &height.to_be_bytes()[..]).ok()??)?;
+        let u = Undo::decode(&self.undo.get(&r, &height.to_be_bytes()[..]).ok()??)?;
         u.spent.iter().map(|(op, raw)| {
             let c = Rec::decode(raw)?.coin()?;
             Some((*op, (c.value, c.script)))
@@ -345,7 +366,7 @@ impl Index {
     /// last UNDO_KEEP blocks).
     pub fn spent_coin(&self, height: u32, op: &OutPoint) -> Option<(u64, Vec<u8>, u32, u32)> {
         let r = self.env.read_txn().ok()?;
-        let u = Undo::decode(self.undo.get(&r, &height.to_be_bytes()[..]).ok()??)?;
+        let u = Undo::decode(&self.undo.get(&r, &height.to_be_bytes()[..]).ok()??)?;
         let (_, raw) = u.spent.iter().find(|(o, _)| o == op)?;
         let rec = Rec::decode(raw)?;
         let c = rec.coin()?;
@@ -356,15 +377,16 @@ impl Index {
     pub fn unapply_block(&self, w: &mut RwTxn, height: u32) -> Result<(), String> {
         let key = height.to_be_bytes();
         let rec = self.undo.get(w, &key[..]).map_err(|e| e.to_string())?.ok_or_else(|| format!("no undo record for block {height} (a reorg deeper than {UNDO_KEEP}: index again)"))?;
-        let u = Undo::decode(rec).ok_or("undo record unreadable")?;
+        let u = Undo::decode(&rec).ok_or("undo record unreadable")?;
+        self.count_utxos(w, u.spent.len(), u.made.len())?;
         for (op, owner, value) in u.made.iter().rev() {
             self.out.delete(w, &op[..]).map_err(|e| e.to_string())?;
-            self.addr.delete_one_duplicate(w, &owner[..], &addr_val(op, *value, height)[..]).map_err(|e| e.to_string())?;
+            self.addr.delete(w, &addr_key(&owner, &addr_val(op, *value, height))).map_err(|e| e.to_string())?;
         }
         for (op, raw) in u.spent.iter().rev() {
             let r = Rec::decode(raw).ok_or("undo: out record unreadable")?;
             self.out.put(w, &op[..], &raw[..]).map_err(|e| e.to_string())?;
-            self.addr.put(w, &r.owner[..], &addr_val(op, r.value, r.height)).map_err(|e| e.to_string())?;
+            self.addr.put(w, &addr_key(&r.owner, &addr_val(op, r.value, r.height)), &[]).map_err(|e| e.to_string())?;
         }
         self.ids.delete(w, &key[..]).map_err(|e| e.to_string())?;
         self.undo.delete(w, &key[..]).map_err(|e| e.to_string())?;

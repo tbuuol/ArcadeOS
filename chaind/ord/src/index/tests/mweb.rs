@@ -39,7 +39,7 @@ fn the_hogex_is_skipped_and_mweb_sats_are_unknown() {
   let dir = std::env::temp_dir().join(format!("chaind-ord-hogex-{}", std::process::id()));
   let _ = std::fs::remove_dir_all(&dir);
   std::fs::create_dir_all(&dir).unwrap();
-  let env = unsafe { heed::EnvOpenOptions::new().map_size(1 << 30).max_dbs(4).open(&dir) }.unwrap();
+  let env = chaind_core::kv::Env::open(&dir).unwrap();
   let mut w = env.write_txn().unwrap();
   let s = Store::open(&env, &mut w).unwrap();
   let block = |txs: Vec<arcade_chain::Tx>| Block {
@@ -52,7 +52,7 @@ fn the_hogex_is_skipped_and_mweb_sats_are_unknown() {
   };
   let cb = |h: u8, value: u64| raw_tx(&[([0; 32], u32::MAX, vec![1, h], Witness::new())], &[(value, vec![0x51, h])]);
   let coin = |value: u64, pegout: bool| Coin { value, height: 1, coinbase: false, pegout, script: vec![0x51] };
-  let ranges = |w: &heed::RwTxn, o: OutPoint| -> Option<Vec<(u64, u64)>> {
+  let ranges = |w: &chaind_core::kv::RwTxn, o: OutPoint| -> Option<Vec<(u64, u64)>> {
     s.get(w, &key::sat_ranges(&o)).unwrap().map(|v| v.chunks_exact(11).map(|c| sat_range_load(c.try_into().unwrap())).collect())
   };
   let known = |r: Vec<(u64, u64)>| -> Vec<(u64, u64)> { r.into_iter().filter(|(s, _)| !super::super::entry::is_unknown_sat(*s)).collect() };
@@ -96,6 +96,5 @@ fn the_hogex_is_skipped_and_mweb_sats_are_unknown() {
   let v = raw_tx(&[(hogex.txid.0, 0, vec![], Witness::new())], &[(30 * COIN_VALUE, vec![0x57])]);
   assert!(index_block(&s, &mut w, REGTEST, true, None, &block(vec![cb(4, fifty), v]), 4, &[vec![], vec![coin(30 * COIN_VALUE, false)]]).is_err());
   drop(w);
-  let _ = env.prepare_for_closing();
   let _ = std::fs::remove_dir_all(&dir);
 }

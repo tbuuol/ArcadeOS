@@ -638,7 +638,7 @@ fn write_output(b: &mut Batch, at: (u32, u32), outpoint: OutPoint, inscriptions:
 #[allow(clippy::too_many_arguments)]
 pub fn index_block(
   store: &Store,
-  w: &mut heed::RwTxn,
+  w: &mut chaind_core::kv::RwTxn,
   heights: Heights,
   sats: bool,
   runes: Option<Network>,
@@ -684,7 +684,7 @@ fn hex_decode(s: &str) -> Option<Vec<u8>> {
 
 /// ord liest Block 0 mit; chaind traegt ab Block 1 ein. Mit Sat-Index traegt der Sink Block 0 beim Anlegen selbst ein
 /// (Coinbase [0, 50 LTC) an den Genesis-Coinbase-Ausgang; die Inscriptions-Seite ab Hoehe 0 auf Regtest).
-pub fn index_genesis(store: &Store, w: &mut heed::RwTxn, heights: Heights) -> R<()> {
+pub fn index_genesis(store: &Store, w: &mut chaind_core::kv::RwTxn, heights: Heights) -> R<()> {
   index_block(store, w, heights, true, None, &genesis_block(), 0, &[Vec::new()])?;
   Ok(())
 }

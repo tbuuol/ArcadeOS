@@ -57,7 +57,7 @@ use crate::store::{Batch, Store};
 use arcade_chain::{Block, Tx};
 use chaind_core::mempool::Coin;
 use chaind_core::sink::BlockSource;
-use heed::{Env, RoTxn, RwTxn};
+use chaind_core::kv::{Env, RoTxn, RwTxn};
 use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use std::sync::OnceLock;
@@ -1077,9 +1077,7 @@ impl OmniSink {
 
     /// Nur lesend an eine bestehende Index-Umgebung haengen (Vergleichswerkzeug; schreibt nie)
     pub fn attach_ro(&self, env: &Env) -> R<()> {
-        let r = env.read_txn().map_err(|e| e.to_string())?;
-        let s = Store::open_ro(env, &r)?;
-        r.commit().map_err(|e| e.to_string())?;
+        let s = Store::open_ro(env)?;
         let _ = self.db.set((env.clone(), s));
         Ok(())
     }
@@ -1108,13 +1106,18 @@ impl OmniSink {
         c.expire_crowds()?;
         let mut found = Vec::new();
         if height >= self.net.start {
+            // NULLDATA_BLOCK, wie er vor der jeweiligen Transaktion gilt (Feature 1): nur eine Omni-Transaktion kann ihn
+            // aendern, also wird er nur nach einer solchen neu gelesen
+            let (mut nulldata, mut reread) = (c.param(Rule::ClassC)?, false);
             for (idx, tx) in block.txs.iter().enumerate() {
-                // NULLDATA_BLOCK, wie er vor dieser Transaktion gilt (Feature 1)
-                let nulldata = c.param(Rule::ClassC)?;
+                if std::mem::take(&mut reread) {
+                    nulldata = c.param(Rule::ClassC)?;
+                }
                 // die Eingaenge liest Omni nur bei einer Omni-Klasse: genau dann merkt Weg 1 sie, und Weg 2 nimmt sie von dort
                 if decode::class_at(self.net, tx, height, nulldata).is_none() {
                     continue;
                 }
+                reread = true;
                 let ik = k_id(b'I', tx.txid.to_hex().as_bytes());
                 let coins: Vec<(Vec<u8>, u64)> = match inputs {
                     Inputs::Live(spent) => {
@@ -1415,7 +1418,7 @@ impl OmniSink {
             let rec = store.get(&w, &k_id(b't', txid.as_bytes()))?.and_then(|v| serde_json::from_slice(&v).ok()).unwrap_or(Value::Null);
             out.push((txid, rec));
         }
-        w.abort();
+        drop(w);
         Ok(out)
     }
 

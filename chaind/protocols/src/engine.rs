@@ -11,7 +11,7 @@ use chaind_ord::index::store::Store as OrdStore;
 use chaind_ord::inscriptions::inscription_id::txid_hex;
 use chaind_ord::inscriptions::{InscriptionId, ParsedEnvelope, RawEnvelope};
 use chaind_ord::Charm;
-use heed::RwTxn;
+use chaind_core::kv::RwTxn;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 

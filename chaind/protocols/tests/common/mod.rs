@@ -162,7 +162,6 @@ impl Drop for Context {
     if let Some(t) = self.run.take() {
       let _ = t.join();
     }
-    let _ = self.i.env.clone().prepare_for_closing();
     let _ = std::fs::remove_dir_all(&self.dir);
   }
 }

@@ -1,4 +1,4 @@
-//! The table of the protocols (one LMDB table in the index's environment, name = the sink's table name) and its keys.
+//! The table of the protocols (one table in the index's database, name = the sink's table name) and its keys.
 //!
 //! | key | value |
 //! |---|---|
@@ -21,36 +21,35 @@
 //! p = `m` (litemaps), `t` (ltc20), `n` (ltc_names). len = u16 BE length of the script.
 
 use crate::addr::{address_of, hex, unhex};
-use heed::types::Bytes;
-use heed::{Database, Env, RoTxn, RwTxn};
+use chaind_core::kv::{self, Env, RoTxn, RwTxn, Table};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::ops::Bound;
 
 pub type R<T> = Result<T, String>;
 
-fn e(x: heed::Error) -> String {
+fn e(x: kv::Error) -> String {
   x.to_string()
 }
 
-/// LMDB's key size limit (default build)
+/// The longest key stored (the keys below were laid out for it)
 pub const MAX_KEY: usize = 511;
 
 pub struct Db {
-  kv: Database<Bytes, Bytes>,
+  kv: Table,
 }
 
 impl Db {
   pub fn open(env: &Env, w: &mut RwTxn, name: &str) -> R<Db> {
-    Ok(Db { kv: env.create_database(w, Some(name)).map_err(e)? })
+    Ok(Db { kv: env.create_table(w, name).map_err(e)? })
   }
 
-  /// A key longer than LMDB allows (a query with a long text) cannot be stored, so it is not there
+  /// A key longer than that (a query with a long text) cannot be stored, so it is not there
   pub fn get(&self, r: &RoTxn, k: &[u8]) -> R<Option<Vec<u8>>> {
     if k.len() > MAX_KEY {
       return Ok(None);
     }
-    Ok(self.kv.get(r, k).map_err(e)?.map(|v| v.to_vec()))
+    self.kv.get(r, k).map_err(e)
   }
 
   pub fn has(&self, r: &RoTxn, k: &[u8]) -> R<bool> {
@@ -86,16 +85,16 @@ impl Db {
     }
     let b = (lower, upper);
     if rev {
-      for x in self.kv.rev_range(r, &b).map_err(e)? {
+      for x in self.kv.rev_range(r, b).map_err(e)? {
         let (k, v) = x.map_err(e)?;
-        if !f(k, v)? {
+        if !f(&k, &v)? {
           break;
         }
       }
     } else {
-      for x in self.kv.range(r, &b).map_err(e)? {
+      for x in self.kv.range(r, b).map_err(e)? {
         let (k, v) = x.map_err(e)?;
-        if !f(k, v)? {
+        if !f(&k, &v)? {
           break;
         }
       }
@@ -110,7 +109,7 @@ impl Db {
     }
     for x in self.kv.prefix_iter(r, pre).map_err(e)? {
       let (k, v) = x.map_err(e)?;
-      if !f(k, v)? {
+      if !f(&k, &v)? {
         break;
       }
     }
@@ -124,7 +123,7 @@ impl Db {
     }
     for x in self.kv.rev_prefix_iter(r, pre).map_err(e)? {
       let (k, v) = x.map_err(e)?;
-      if !f(k, v)? {
+      if !f(&k, &v)? {
         break;
       }
     }
@@ -136,7 +135,7 @@ impl Db {
     let mut out = Vec::new();
     for x in self.kv.iter(r).map_err(e)? {
       let (k, v) = x.map_err(e)?;
-      out.push((k.to_vec(), v.to_vec()));
+      out.push((k, v));
     }
     Ok(out)
   }
@@ -156,7 +155,7 @@ pub fn k(parts: &[&[u8]]) -> Vec<u8> {
   v
 }
 
-/// Scripts longer than this are keyed by their SHA-256 (LMDB keys are at most 511 bytes)
+/// Scripts longer than this are keyed by their SHA-256 (MAX_KEY)
 pub const KEY_SCRIPT_MAX: usize = 256;
 
 /// A script as a key part: its length in front (so a shorter script is not a prefix of a longer one's key); a
@@ -377,8 +376,8 @@ impl BlockHash {
 }
 
 impl Db {
-  /// Number of entries (LMDB statistics)
-  pub fn len(&self, r: &RoTxn) -> R<u64> {
-    self.kv.len(r).map_err(e)
+  /// Number of entries for status reports (a large table: an estimate)
+  pub fn rows(&self, r: &RoTxn) -> R<u64> {
+    self.kv.rows(r).map_err(e)
   }
 }

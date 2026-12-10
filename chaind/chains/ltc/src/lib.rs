@@ -10,6 +10,7 @@ mod index;
 pub use index::{run, Index, BUFFER_MAX};
 mod owner;
 mod swapwatch;
+pub mod txindex;
 pub use swapwatch::SwapWatch;
 
 use arcade_chain::params::{ChainParams, BITCOIN_MAIN, BITCOIN_TEST4, LITECOIN_MAIN, LITECOIN_TEST};
@@ -59,13 +60,13 @@ impl ChainModule for Ltc {
         let mut ord = None;
         let mut proto = None;
         if chain == "ltcmain" {
-            let s = Arc::new(ord_mainnet()?);
+            let s = Arc::new(ord_mainnet());
             // die Verweise des Ord-Index (Hoehe, Position) werden beim Abfragen aus den Rohbloecken zu txids
             s.set_blocks(Box::new(OwnBlocks(view.clone())));
             sinks.push(s.clone());
             // LTC-20, .ltc, .litemap from the Ordinals movement log (chaind-protocols, MIT, spec 2026-12-07): right after
             // the Ordinals sink (it reads the log ord wrote for the same block), same lag, own table and done height; an
-            // empty table catches up by itself. The older engine inside ord stays wired next to it for now.
+            // empty table catches up by itself.
             let p = Arc::new(ProtocolsSink::new(chaind_protocols::LTC_MAINNET, s.clone()));
             sinks.push(p.clone());
             proto = Some(p);
@@ -82,13 +83,12 @@ impl ChainModule for Ltc {
     }
 }
 
-/// The Ordinals sink of ltcmain (ord-litecoin mainnet heights, ord --index-runes --index-sats, metaprotocols standard),
+/// The Ordinals sink of ltcmain (ord-litecoin mainnet heights, ord --index-runes --index-sats),
 /// LAG blocks behind the index and without undo (user 2026-12-06)
-fn ord_mainnet() -> Result<OrdSink, String> {
+fn ord_mainnet() -> OrdSink {
     OrdSink::with_runes(chaind_ord::index::LTC_MAINNET, chaind_ord::runes::Network::Bitcoin)
         .with_sats()
         .with_lag(chaind_ord::index::LAG)
-        .with_meta(chaind_ord::meta::config::Network::Mainnet, chaind_ord::meta::config::ProtocolProfile::Standard)
 }
 
 /// chaind chain module: Bitcoin, `btcmain` (since 2026-12-07) and `btctest` (testnet4, user 2026-12-01: "tBTC").
@@ -148,8 +148,12 @@ fn start_index_with(
     let name = format!("{}-idx", view.chain);
     let rpc = Arc::new(LtcRpc { view: view.clone(), idx: idx.clone(), omni, ord, proto, swap, started: SystemTime::now() });
     let idx_for_coins = idx.clone();
+    // the transaction index (as Core's txindex=1): its own database and thread, behind the coin index
+    let tx = Arc::new(txindex::TxIndex::open(&view.dir)?);
+    let (tx_view, tx_idx) = (view.clone(), idx.clone());
+    let t = std::thread::Builder::new().name(format!("{}-tx", view.chain)).spawn(move || txindex::run(tx_view, tx, move || tx_idx.indexed())).map_err(|e| e.to_string())?;
     let h = std::thread::Builder::new().name(name).spawn(move || index::run(view, idx)).map_err(|e| e.to_string())?;
-    Ok(ModuleRun { handles: vec![h], rpc: Some(rpc), coins: Some(Arc::new(index::Coins(idx_for_coins))) })
+    Ok(ModuleRun { handles: vec![h, t], rpc: Some(rpc), coins: Some(Arc::new(index::Coins(idx_for_coins))) })
 }
 
 /// The module's RPC: what its index can answer.
@@ -160,7 +164,7 @@ struct LtcRpc {
     omni: Option<Arc<OmniSink>>,
     /// on ltcmain: the Ordinals sink in the index pass, for the ord_* methods (chaind_ord::rpc)
     ord: Option<Arc<OrdSink>>,
-    /// on ltcmain: the protocols sink (LTC-20, .ltc, .litemap; chaind_protocols::rpc), see PROTO_PREFIX
+    /// on ltcmain: the protocols sink (LTC-20, .ltc, .litemap; chaind_protocols::rpc)
     proto: Option<Arc<ProtocolsSink>>,
     /// on ltctest/btctest: the swapwatch sink (atomic swaps, plan step S3), see SWAP_METHODS
     swap: Option<Arc<SwapWatch>>,
@@ -182,12 +186,10 @@ fn shared_list(omni: bool, ord: bool, proto: bool, swap: bool) -> &'static [&'st
         }
         if ord {
             l.extend(chaind_ord::rpc::METHODS.iter().copied());
-            // ord-metaprotocols (LTC-20, .ltc, .litemap; plan step 10.5): their names are built once, kept for the process
-            l.extend(chaind_ord::meta::rpc::methods().into_iter().map(|m| &*Box::leak(m.into_boxed_str())));
         }
         if proto {
-            // chaind-protocols under PROTO_PREFIX (the plain names belong to the older engine while it is wired)
-            l.extend(chaind_protocols::rpc::methods().into_iter().map(|m| &*Box::leak(format!("{PROTO_PREFIX}{m}").into_boxed_str())));
+            // LTC-20, .ltc, .litemap (chaind-protocols): the names are built once and kept for the process
+            l.extend(chaind_protocols::rpc::methods().into_iter().map(|m| &*Box::leak(m.into_boxed_str())));
         }
         l
     }
@@ -198,10 +200,6 @@ fn shared_list(omni: bool, ord: bool, proto: bool, swap: bool) -> &'static [&'st
 /// The methods of the swapwatch sink (ltctest, btctest), also on the share port
 pub const SWAP_METHODS: &[&str] = &["watchaddress", "unwatchaddress", "getspender", "getrawtransaction"];
 
-/// The methods of chaind-protocols (spec 6: ltc20_*, ltcnames_*, litemaps_*, ordmeta_*) are served with this prefix in
-/// front ("proto_ltc20_ticker"), the rest of the name exactly as the spec says. Without the prefix a name goes to the
-/// older engine first (still wired); one it does not know falls through to chaind-protocols.
-pub const PROTO_PREFIX: &str = "proto_";
 
 impl ChainRpc for LtcRpc {
     fn call(&self, method: &str, p: &[Value]) -> Option<Result<Value, RpcError>> {
@@ -220,16 +218,7 @@ impl ChainRpc for LtcRpc {
                 let ord = self.ord.as_ref()?;
                 chaind_ord::rpc::call(ord, &OrdView(self), method, p)
             }
-            m if m.starts_with(PROTO_PREFIX) => {
-                let proto = self.proto.as_ref()?;
-                chaind_protocols::rpc::call(proto, &ProtoView(self), &m[PROTO_PREFIX.len()..], p)
-            }
             _ => {
-                if let Some(ord) = self.ord.as_ref() {
-                    if let Some(r) = chaind_ord::meta::rpc::call(ord, &OrdView(self), method, p) {
-                        return Some(r);
-                    }
-                }
                 if let Some(proto) = self.proto.as_ref() {
                     if let Some(r) = chaind_protocols::rpc::call(proto, &ProtoView(self), method, p) {
                         return Some(r);
@@ -387,6 +376,9 @@ impl LtcRpc {
         let (at, htip) = (self.idx.indexed(), self.view.htip());
         if at + MAX_LAG < htip {
             return Err((-28, format!("the index is at block {at}, the headers at {htip}: still catching up")));
+        }
+        if !self.idx.addr_ready() {
+            return Err((-28, "the index is making its address list (the end of a rebuild)".into()));
         }
         Ok(())
     }
@@ -641,11 +633,11 @@ mod tests {
     type Dump = std::collections::BTreeMap<String, Vec<(Vec<u8>, Vec<u8>)>>;
     fn dump(idx: &index::Index) -> Dump {
         let r = idx.env.read_txn().unwrap();
-        ["meta", "out", "addr", "ids", "undo", "ord", "ordmeta", "protocols", "omni", "omni_undo"]
+        ["meta", "out", "addr", "ids", "undo", "ord", "protocols", "omni", "omni_undo"]
             .iter()
             .filter_map(|n| {
-                let db = idx.env.open_database::<heed::types::Bytes, heed::types::Bytes>(&r, Some(n)).unwrap()?;
-                Some((n.to_string(), db.iter(&r).unwrap().map(|x| x.unwrap()).map(|(k, v)| (k.to_vec(), v.to_vec())).collect()))
+                let db = idx.env.open_table(n)?;
+                Some((n.to_string(), db.iter(&r).unwrap().map(|x| x.unwrap()).collect()))
             })
             .collect()
     }
@@ -729,7 +721,7 @@ mod tests {
         let open = |n: &str| {
             let d = std::env::temp_dir().join(format!("chaind-ltc-buffer-{n}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&d);
-            let ord = Arc::new(ord_mainnet().unwrap());
+            let ord = Arc::new(ord_mainnet());
             let proto = Arc::new(ProtocolsSink::new(chaind_protocols::LTC_MAINNET, ord.clone()));
             let omni = Arc::new(OmniSink::new(&chaind_omni::params::OMNILITE_LTC));
             (index::Index::open_with(&d, vec![ord, proto, omni]).unwrap(), d)
@@ -739,16 +731,26 @@ mod tests {
             if buffered {
                 idx.buffer_begin();
             }
-            for h in from..=to {
-                idx.apply_block_from(&mut w, &blocks.0[h as usize - 1], h, &blocks).unwrap();
-            }
             if buffered {
+                // as the index run does it: the coins of the next blocks asked ahead, on other threads
+                chaind_core::ahead::run(from, to, 3, 1 << 20, |h| Some((idx.look_up(&blocks.0[h as usize - 1]).unwrap(), 1000)), |n| {
+                    for h in from..=to {
+                        let coins = n.next().unwrap();
+                        idx.apply_block_with(&mut w, &blocks.0[h as usize - 1], h, &blocks, Some(coins)).unwrap();
+                    }
+                });
                 assert!(idx.buffered() > 0);
+            } else {
+                for h in from..=to {
+                    idx.apply_block_from(&mut w, &blocks.0[h as usize - 1], h, &blocks).unwrap();
+                }
             }
             idx.buffer_flush(&mut w).unwrap();
             assert_eq!(idx.buffered(), 0);
             idx.set_indexed(&mut w, to).unwrap();
             w.commit().unwrap();
+            let r = idx.env.read_txn().unwrap();
+            assert_eq!(idx.utxo_count(), idx.env.open_table("out").unwrap().len(&r).unwrap(), "the count kept is the number of coins");
         };
         let ((plain, d1), (buf, d2)) = (open("plain"), open("buf"));
         let mut at = 0;
@@ -802,8 +804,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         let progress = Arc::new(Progress::default());
         let view = mainnet_view(&d, progress.clone());
-        let ord = Arc::new(ord_mainnet().unwrap());
-        assert!(ord.has_rune_index() && ord.has_sat_index() && ord.meta().is_some());
+        let ord = Arc::new(ord_mainnet());
+        assert!(ord.has_rune_index() && ord.has_sat_index());
         let omni = Arc::new(OmniSink::new(&chaind_omni::params::OMNILITE_LTC));
         let proto = Arc::new(ProtocolsSink::new(chaind_protocols::LTC_MAINNET, ord.clone()));
         let sinks: Vec<Arc<dyn chaind_core::sink::BlockSink>> = vec![ord.clone(), proto.clone(), omni.clone()];
@@ -812,10 +814,9 @@ mod tests {
         let shared = rpc.shared();
         assert_eq!(
             shared.len(),
-            1 + chaind_omni::rpc::METHODS.len() + chaind_ord::rpc::METHODS.len() + chaind_ord::meta::rpc::methods().len() + chaind_protocols::rpc::methods().len()
+            1 + chaind_omni::rpc::METHODS.len() + chaind_ord::rpc::METHODS.len() + chaind_protocols::rpc::methods().len()
         );
-        assert!(shared.contains(&"proto_ltc20_block_height") && shared.contains(&"proto_ordmeta_state_hashes") && shared.contains(&"proto_litemaps_claim"));
-        assert!(shared.contains(&"ltc20_block_height") && shared.contains(&"ordmeta_status") && shared.contains(&"litemaps_state_hash"));
+        assert!(shared.contains(&"ltc20_block_height") && shared.contains(&"ordmeta_status") && shared.contains(&"litemaps_state_hash") && shared.contains(&"litemaps_claim"));
         assert!(shared.contains(&"getaddresscoins") && shared.contains(&"omni_getinfo") && shared.contains(&"ord_status") && shared.contains(&"ord_outputs_address"));
         // stage Init: both answer with an error, as getaddresscoins
         assert_eq!(rpc.call("ord_status", &[]).unwrap().unwrap_err().0, -28);
@@ -825,17 +826,14 @@ mod tests {
         assert_eq!((s["chain"].clone(), s["sat_index"].clone(), s["rune_index"].clone(), s["address_index"].clone()), (json!("mainnet"), json!(true), json!(true), json!(true)));
         assert!(rpc.call("omni_getinfo", &[]).unwrap().is_ok());
         assert!(rpc.call("ord_nosuchmethod", &[]).is_none() && rpc.call("getblockcount", &[]).is_none());
-        // the meta methods answer (read only)
-        assert!(rpc.call("ltc20_block_height", &[]).is_some());
-        // chaind-protocols under its prefix: nothing indexed yet
-        assert_eq!(rpc.call("proto_ltc20_block_height", &[]).unwrap().unwrap_err().1, "no indexed blocks");
-        assert!(rpc.call("proto_nosuch", &[]).is_none());
+        // LTC-20: nothing indexed yet
+        assert_eq!(rpc.call("ltc20_block_height", &[]).unwrap().unwrap_err().1, "no indexed blocks");
+        assert!(rpc.call("nosuch_method", &[]).is_none());
         // plan step 10.4: more than 6 blocks behind the headers (a rebuild): -28, no partial state; at 6 behind it answers
         progress.htip.store(7, Ordering::SeqCst);
         assert_eq!(rpc.call("ord_status", &[]).unwrap().unwrap_err().0, -28);
         assert_eq!(rpc.call("omni_getinfo", &[]).unwrap().unwrap_err().0, -28);
         assert_eq!(rpc.call("ltc20_block_height", &[]).unwrap().unwrap_err().0, -28);
-        assert_eq!(rpc.call("proto_ltc20_block_height", &[]).unwrap().unwrap_err().0, -28);
         assert_eq!(rpc.call("getaddresscoins", &[json!("LTceXoduS2cetpWJSe47M25i5oKjEccN1h")]).unwrap().unwrap_err().0, -28);
         progress.htip.store(6, Ordering::SeqCst);
         assert!(rpc.call("ord_status", &[]).unwrap().is_ok());
@@ -857,7 +855,7 @@ mod tests {
             idx.set_indexed(&mut w, 2_900_000).unwrap();
             w.commit().unwrap();
         }
-        let ord: Arc<dyn chaind_core::sink::BlockSink> = Arc::new(ord_mainnet().unwrap());
+        let ord: Arc<dyn chaind_core::sink::BlockSink> = Arc::new(ord_mainnet());
         let omni: Arc<dyn chaind_core::sink::BlockSink> = Arc::new(OmniSink::new(&chaind_omni::params::OMNILITE_LTC));
         for s in [ord.clone(), omni.clone()] {
             let err = index::Index::open_with(&d, vec![s.clone()]).err().unwrap();
@@ -873,7 +871,9 @@ mod tests {
             idx.set_indexed(&mut w, 5).unwrap();
             w.commit().unwrap();
         }
-        let ord2: Arc<dyn chaind_core::sink::BlockSink> = Arc::new(ord_mainnet().unwrap());
+        // the sinks hold the database open, and it opens only once at a time
+        drop((ord, omni));
+        let ord2: Arc<dyn chaind_core::sink::BlockSink> = Arc::new(ord_mainnet());
         let omni2: Arc<dyn chaind_core::sink::BlockSink> = Arc::new(OmniSink::new(&chaind_omni::params::OMNILITE_LTC));
         assert!(index::Index::open_with(&d, vec![ord2, omni2]).is_ok());
         let _ = std::fs::remove_dir_all(&d);

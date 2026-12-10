@@ -1,36 +1,35 @@
-//! Der Omni-Zustand in der LMDB-Umgebung des Index: eine Tabelle `omni` (Schluessel mit Vorsilbe je Art) und ein
+//! Der Omni-Zustand in der Datenbank des Index: eine Tabelle `omni` (Schluessel mit Vorsilbe je Art) und ein
 //! Rueckweg `omni_undo`. Jede Aenderung in einem Block schreibt vorher den alten Wert in den Rueckweg
 //! (Hoehe + laufende Nummer); disconnect spielt ihn rueckwaerts ab. So bleibt jede spaetere Etappe (Crowdsales, DEx, ...)
 //! von selbst reorg-fest, ohne eigenen Rueckweg.
 
-use heed::types::Bytes;
-use heed::{Database, Env, RoTxn, RwTxn};
+use chaind_core::kv::{self, Env, RoTxn, RwTxn, Table};
 
 pub struct Store {
-    kv: Database<Bytes, Bytes>,
-    undo: Database<Bytes, Bytes>,
+    kv: Table,
+    undo: Table,
 }
 
-fn e(x: heed::Error) -> String {
+fn e(x: kv::Error) -> String {
     x.to_string()
 }
 
 impl Store {
     pub fn open(env: &Env, w: &mut RwTxn) -> Result<Store, String> {
-        let kv = env.create_database(w, Some("omni")).map_err(e)?;
-        let undo = env.create_database(w, Some("omni_undo")).map_err(e)?;
+        let kv = env.create_table(w, "omni").map_err(e)?;
+        let undo = env.create_table(w, "omni_undo").map_err(e)?;
         Ok(Store { kv, undo })
     }
 
     /// Nur lesend an bestehende Tabellen haengen (Vergleichswerkzeug): legt nichts an
-    pub fn open_ro(env: &Env, r: &RoTxn) -> Result<Store, String> {
-        let kv = env.open_database(r, Some("omni")).map_err(e)?.ok_or("omni: Tabelle fehlt")?;
-        let undo = env.open_database(r, Some("omni_undo")).map_err(e)?.ok_or("omni_undo: Tabelle fehlt")?;
+    pub fn open_ro(env: &Env) -> Result<Store, String> {
+        let kv = env.open_table("omni").ok_or("omni: Tabelle fehlt")?;
+        let undo = env.open_table("omni_undo").ok_or("omni_undo: Tabelle fehlt")?;
         Ok(Store { kv, undo })
     }
 
     pub fn get(&self, r: &RoTxn, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
-        Ok(self.kv.get(r, key).map_err(e)?.map(|v| v.to_vec()))
+        self.kv.get(r, key).map_err(e)
     }
 
     /// Alle Eintraege, in Schluessel-Reihenfolge (fuer Vergleiche in den Tests)
@@ -39,7 +38,7 @@ impl Store {
         let mut out = Vec::new();
         for x in self.kv.iter(r).map_err(e)? {
             let (k, v) = x.map_err(e)?;
-            out.push((k.to_vec(), v.to_vec()));
+            out.push((k, v));
         }
         Ok(out)
     }
@@ -49,7 +48,7 @@ impl Store {
         let mut out = Vec::new();
         for x in self.kv.prefix_iter(r, pre).map_err(e)? {
             let (k, v) = x.map_err(e)?;
-            out.push((k.to_vec(), v.to_vec()));
+            out.push((k, v));
         }
         Ok(out)
     }
@@ -62,7 +61,7 @@ impl Store {
     /// Den Rueckweg eines alten Blocks vergessen (tiefer als der Index zuruecknehmen kann, braucht ihn keiner)
     pub fn forget_block(&self, w: &mut RwTxn, height: u32) -> Result<(), String> {
         let pre = height.to_be_bytes();
-        let keys: Vec<Vec<u8>> = self.undo.prefix_iter(w, &pre).map_err(e)?.filter_map(|x| x.ok().map(|(k, _)| k.to_vec())).collect();
+        let keys: Vec<Vec<u8>> = self.undo.prefix_iter(w, &pre).map_err(e)?.filter_map(|x| x.ok().map(|(k, _)| k)).collect();
         for k in keys {
             self.undo.delete(w, &k).map_err(e)?;
         }
@@ -75,7 +74,7 @@ impl Store {
         let mut log = Vec::new();
         for x in self.undo.prefix_iter(w, &pre).map_err(e)? {
             let (k, v) = x.map_err(e)?;
-            log.push((k.to_vec(), v.to_vec()));
+            log.push((k, v));
         }
         for (k, v) in log.iter().rev() {
             let (key, old) = decode_undo(v).ok_or("omni: kaputter Rueckweg")?;
@@ -132,7 +131,7 @@ impl Batch<'_, '_> {
     }
 
     fn log(&mut self, key: &[u8]) -> Result<(), String> {
-        let old = self.s.kv.get(self.w, key).map_err(e)?.map(|v| v.to_vec());
+        let old = self.s.kv.get(self.w, key).map_err(e)?;
         let mut k = self.height.to_be_bytes().to_vec();
         k.extend_from_slice(&self.seq.to_be_bytes());
         self.seq += 1;
@@ -180,7 +179,7 @@ impl Store {
         for x in self.kv.iter(w).map_err(e)? {
             let (k, _) = x.map_err(e)?;
             if !keep.iter().any(|p| k.starts_with(p)) {
-                gone.push(k.to_vec());
+                gone.push(k);
             }
         }
         for k in gone {
@@ -204,7 +203,7 @@ impl Store {
                 break;
             }
             let (k, v) = x.map_err(e)?;
-            out.push((k.to_vec(), v.to_vec()));
+            out.push((k, v));
         }
         Ok(out)
     }

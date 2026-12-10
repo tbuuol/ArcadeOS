@@ -12,8 +12,7 @@ use crate::index::UNDO_KEEP;
 use crate::owner::{owner_of, Owner};
 use arcade_chain::{Block, Hash256};
 use chaind_core::mempool::Coin;
-use heed::types::Bytes;
-use heed::{Database, RwTxn};
+use chaind_core::kv::{Env, RwTxn, Table};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
@@ -24,7 +23,7 @@ const FILE: &str = "swapwatch.json";
 pub struct SwapWatch {
     file: PathBuf,
     watch: Mutex<HashSet<Owner>>,
-    db: OnceLock<(heed::Env, Database<Bytes, Bytes>)>,
+    db: OnceLock<(Env, Table)>,
 }
 
 fn hex(b: &[u8]) -> String {
@@ -107,7 +106,7 @@ impl SwapWatch {
         Some((Hash256(v.get(..32)?.try_into().ok()?), u32::from_be_bytes(v.get(32..36)?.try_into().ok()?)))
     }
 
-    fn table(&self) -> Result<&Database<Bytes, Bytes>, String> {
+    fn table(&self) -> Result<&Table, String> {
         self.db.get().map(|(_, d)| d).ok_or_else(|| "not open".to_string())
     }
 
@@ -124,8 +123,8 @@ impl chaind_core::sink::BlockSink for SwapWatch {
         TABLE
     }
 
-    fn open(&self, env: &heed::Env, w: &mut RwTxn) -> Result<(), String> {
-        let db = env.create_database::<Bytes, Bytes>(w, Some(TABLE)).map_err(|e| e.to_string())?;
+    fn open(&self, env: &Env, w: &mut RwTxn) -> Result<(), String> {
+        let db = env.create_table(w, TABLE).map_err(|e| e.to_string())?;
         let _ = self.db.set((env.clone(), db));
         Ok(())
     }
@@ -163,7 +162,7 @@ impl chaind_core::sink::BlockSink for SwapWatch {
     fn disconnect(&self, w: &mut RwTxn, height: u32) -> Result<(), String> {
         let db = *self.table()?;
         let k = height_key(height);
-        let Some(list) = db.get(w, &k[..]).map_err(|e| e.to_string())?.map(<[u8]>::to_vec) else { return Ok(()) };
+        let Some(list) = db.get(w, &k[..]).map_err(|e| e.to_string())? else { return Ok(()) };
         for op in list.chunks_exact(36) {
             db.delete(w, op).map_err(|e| e.to_string())?;
         }

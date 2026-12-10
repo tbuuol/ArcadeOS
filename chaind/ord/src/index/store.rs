@@ -1,18 +1,17 @@
-//! Der Ordinals-Zustand in der LMDB-Umgebung des ltcmain-Index: eine Tabelle `ord` (Schluessel mit Vorsilbe je Art,
+//! Der Ordinals-Zustand in der Datenbank des ltcmain-Index: eine Tabelle `ord` (Schluessel mit Vorsilbe je Art,
 //! Datenmodell in /state/log/ordinals-plan-2026-12-06.md). Ohne Rueckweg (Nutzer 2026-12-06): der Ord-Index traegt
 //! nur Bloecke mit `OrdSink::lag` Bestaetigungen ein, bis dorthin kommt kein Reorg (ein tieferer haelt laut an und
 //! braucht einen Neuaufbau). ord selbst nimmt Reorgs mit redb-Savepoints zurueck; hier gibt es nichts zurueckzunehmen.
 
 use chaind_core::cache::{Cache, Found};
-use heed::types::Bytes;
-use heed::{Database, Env, RoTxn, RwTxn};
+use chaind_core::kv::{self, Env, RoTxn, RwTxn, Table};
 use std::sync::Mutex;
 
 /// Schluessel einer Sat-Liste: `R` + Outpoint
 type SatKey = [u8; 37];
 
 pub struct Store {
-    kv: Database<Bytes, Bytes>,
+    kv: Table,
     /// Beim Aufholen: die Sat-Listen (`R`) im Speicher (chaind_core::cache). Nur `Batch` (der Index-Faden) sieht sie;
     /// Abfragen lesen, was auf der Platte steht.
     sats: Mutex<Option<Cache<SatKey>>>,
@@ -25,7 +24,7 @@ fn sat_key(key: &[u8]) -> Option<SatKey> {
     key.try_into().ok()
 }
 
-fn e(x: heed::Error) -> String {
+fn e(x: kv::Error) -> String {
     x.to_string()
 }
 
@@ -36,17 +35,17 @@ impl Store {
 
     /// Eine weitere Tabelle in derselben Umgebung (ord-metaprotocols: `ordmeta`)
     pub fn open_named(env: &Env, w: &mut RwTxn, kv: &str) -> Result<Store, String> {
-        let kv = env.create_database(w, Some(kv)).map_err(e)?;
+        let kv = env.create_table(w, kv).map_err(e)?;
         Ok(Store { kv, sats: Mutex::new(None) })
     }
 
     /// Nur lesend an eine bestehende Tabelle haengen (Vergleichswerkzeug): legt nichts an
-    pub fn open_ro(env: &Env, r: &RoTxn) -> Result<Store, String> {
-        Store::open_ro_named(env, r, "ord")
+    pub fn open_ro(env: &Env) -> Result<Store, String> {
+        Store::open_ro_named(env, "ord")
     }
 
-    pub fn open_ro_named(env: &Env, r: &RoTxn, name: &str) -> Result<Store, String> {
-        let kv = env.open_database(r, Some(name)).map_err(e)?.ok_or_else(|| format!("{name}: Tabelle fehlt"))?;
+    pub fn open_ro_named(env: &Env, name: &str) -> Result<Store, String> {
+        let kv = env.open_table(name).ok_or_else(|| format!("{name}: Tabelle fehlt"))?;
         Ok(Store { kv, sats: Mutex::new(None) })
     }
 
@@ -61,15 +60,7 @@ impl Store {
     /// Den Puffer in Schluessel-Reihenfolge schreiben; danach wird wieder direkt geschrieben
     pub fn buffer_flush(&self, w: &mut RwTxn) -> Result<(), String> {
         let Some(mut c) = self.sats.lock().unwrap().take() else { return Ok(()) };
-        for (k, v) in c.drain_sorted() {
-            match v {
-                Some(v) => self.kv.put(w, &k, &v).map_err(e)?,
-                None => {
-                    self.kv.delete(w, &k).map_err(e)?;
-                }
-            }
-        }
-        Ok(())
+        w.append(self.kv, c.drain_sorted()).map_err(e)
     }
 
     pub fn buffer_drop(&self) {
@@ -78,7 +69,7 @@ impl Store {
 
 
     pub fn get(&self, r: &RoTxn, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
-        Ok(self.kv.get(r, key).map_err(e)?.map(|v| v.to_vec()))
+        Ok(self.kv.get(r, key).map_err(e)?)
     }
 
     /// Alle Eintraege, in Schluessel-Reihenfolge (fuer Vergleiche in den Tests)
@@ -87,7 +78,7 @@ impl Store {
         let mut out = Vec::new();
         for x in self.kv.iter(r).map_err(e)? {
             let (k, v) = x.map_err(e)?;
-            out.push((k.to_vec(), v.to_vec()));
+            out.push((k, v));
         }
         Ok(out)
     }
@@ -97,7 +88,7 @@ impl Store {
         let mut out = Vec::new();
         for x in self.kv.prefix_iter(r, pre).map_err(e)? {
             let (k, v) = x.map_err(e)?;
-            out.push((k.to_vec(), v.to_vec()));
+            out.push((k, v));
         }
         Ok(out)
     }
@@ -111,9 +102,9 @@ impl Store {
             return Ok(out);
         }
         let bounds = (Bound::Included(start), Bound::Excluded(end));
-        for x in self.kv.range(r, &bounds).map_err(e)? {
+        for x in self.kv.range(r, bounds).map_err(e)? {
             let (k, v) = x.map_err(e)?;
-            out.push((k.to_vec(), v.to_vec()));
+            out.push((k, v));
         }
         Ok(out)
     }
@@ -129,16 +120,16 @@ impl Store {
     ) -> Result<(), String> {
         let bounds = (std::ops::Bound::Included(lower), upper);
         if rev {
-            for x in self.kv.rev_range(r, &bounds).map_err(e)? {
+            for x in self.kv.rev_range(r, bounds).map_err(e)? {
                 let (k, v) = x.map_err(e)?;
-                if !f(k, v)? {
+                if !f(&k, &v)? {
                     break;
                 }
             }
         } else {
-            for x in self.kv.range(r, &bounds).map_err(e)? {
+            for x in self.kv.range(r, bounds).map_err(e)? {
                 let (k, v) = x.map_err(e)?;
-                if !f(k, v)? {
+                if !f(&k, &v)? {
                     break;
                 }
             }
@@ -146,9 +137,13 @@ impl Store {
         Ok(())
     }
 
-    /// Anzahl der Eintraege (LMDB-Statistik, ohne Lesen)
-    pub fn len(&self, r: &RoTxn) -> Result<u64, String> {
-        self.kv.len(r).map_err(e)
+    pub fn is_empty(&self, r: &RoTxn) -> Result<bool, String> {
+        self.kv.is_empty(r).map_err(e)
+    }
+
+    /// Anzahl der Eintraege fuer Statusmeldungen (eine grosse Tabelle: geschaetzt)
+    pub fn rows(&self, r: &RoTxn) -> Result<u64, String> {
+        self.kv.rows(r).map_err(e)
     }
 
     /// Alle Eintraege, in Schluessel-Reihenfolge
@@ -156,7 +151,7 @@ impl Store {
         let mut out = Vec::new();
         for x in self.kv.iter(r).map_err(e)? {
             let (k, v) = x.map_err(e)?;
-            out.push((k.to_vec(), v.to_vec()));
+            out.push((k, v));
         }
         Ok(out)
     }
@@ -268,7 +263,7 @@ impl Store {
         for x in self.kv.iter(w).map_err(e)? {
             let (k, _) = x.map_err(e)?;
             if !keep.iter().any(|p| k.starts_with(p)) {
-                gone.push(k.to_vec());
+                gone.push(k);
             }
         }
         for k in gone {
@@ -292,7 +287,7 @@ impl Store {
                 break;
             }
             let (k, v) = x.map_err(e)?;
-            out.push((k.to_vec(), v.to_vec()));
+            out.push((k, v));
         }
         Ok(out)
     }
