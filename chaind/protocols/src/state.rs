@@ -20,6 +20,16 @@ use std::collections::HashMap;
 pub const OPI_REVISION: &str = "7933f5d05d978fc226df8126026ed92f8c45d03b";
 pub const APP_VERSION: &str = "0.1.1";
 pub const RULESET: &str = "litecoin-ord-cf15b1ca/sparse-v2";
+/// Bitcoin (user 2026-12-11): the same port of ord, with Bitcoin's parameters
+pub const BTC_RULESET: &str = "bitcoin-ord-cf15b1ca/sparse-v2";
+
+/// The ruleset of this thread's chain
+pub fn ruleset() -> &'static str {
+  match crate::chain() {
+    crate::Chain::Litecoin => RULESET,
+    crate::Chain::Bitcoin => BTC_RULESET,
+  }
+}
 pub const ENGINE_SCHEMA: &str = "opi-inscription-engine-v1";
 
 /// Plugin identities (spec 9.1): (kind, version, parameters, state schema). Bitcoin (user 2026-12-11): its own tag,
@@ -414,7 +424,7 @@ pub fn report(cfg: &Config, cp: &Checkpoint, engine: Option<(String, u64)>, plug
   let commitment = canonical_hash(&json!({"domain":"ord-metaprotocol/checkpoint/v1","state_hash":state_hash,
     "height":cp.height,"block_hash":cp.hash}))?;
   Ok(json!({
-    "algorithm":"sha256","encoding":"ord-metaprotocol-state-v1","application_version":APP_VERSION,"index_ruleset":RULESET,
+    "algorithm":"sha256","encoding":"ord-metaprotocol-state-v1","application_version":APP_VERSION,"index_ruleset":ruleset(),
     "context":{"chain":crate::chain().name(),"network":cfg.network_report,"start_height":cfg.start},
     "checkpoint":{"height":cp.height,"hash":cp.hash,"previous_hash":cp.previous_hash,"timestamp":cp.timestamp},
     "engine": engine.map(|(h, n)| json!({"schema": ENGINE_SCHEMA, "hash": h, "records": n})),

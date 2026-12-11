@@ -1238,7 +1238,7 @@ fn status(sink: &ProtocolsSink, chain: &dyn ProtoChain, r: &RoTxn, db: &Db, done
   let total = u64::from(source_tip.saturating_sub(start) + 1);
   let remaining = total.saturating_sub(indexed_blocks);
   let percent = if total == 0 { 100.0 } else { (indexed_blocks as f64 * 100.0 / total as f64).min(100.0) };
-  let identity_ = json!({"chain": crate::chain().name(), "network": cfg.network_report, "start_height": start, "ruleset": state::RULESET});
+  let identity_ = json!({"chain": crate::chain().name(), "network": cfg.network_report, "start_height": start, "ruleset": state::ruleset()});
   Ok(json!({
     "app": "ord-metaprotocols", "version": APP_VERSION, "chain": crate::chain().name(), "anchor": anchor, "anchor_kind": "predecessor",
     "indexed_block_timestamp": ts, "indexed_block_time": time,

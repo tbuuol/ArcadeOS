@@ -83,7 +83,8 @@ fn b1_tag_prefixes_and_four_bytes() {
   }
   let e = c.ok("brc20_events", json!({"address": "tb1qqyqszqgpqyqszqgpqyqszqgpqyqszqgpw0yxjz", "ticker": "ordi"})).to_string();
   assert!(e.contains("\"protocol\":\"brc20\"") && e.contains("\"event_id\":\"brc20:"), "{e}");
-  for not in ["\"ltc-20\"", "\".ltc\"", "\".litemap\"", "unicode-16", "\"ltc20\"", "ltc_names", "litemaps"] {
+  assert!(all.contains("\"index_ruleset\":\"bitcoin-ord-"), "{all}");
+  for not in ["\"ltc-20\"", "\".ltc\"", "\".litemap\"", "unicode-16", "\"ltc20\"", "ltc_names", "litemaps", "litecoin"] {
     assert!(!all.contains(not), "{not} in {all}");
   }
 }
