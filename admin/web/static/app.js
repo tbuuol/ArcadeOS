@@ -10,7 +10,7 @@ let S = null;          // letzter Status der Box
 let acct = null;       // entsperrtes Konto (nur im Speicher dieses Tabs)
 let draft = null;      // neue Woerter waehrend der Einrichtung
 let timer = null;
-let tab = 'setup';     // Reiter: setup (Arcade), chains, apps
+let tab = 'setup';     // Reiter: setup (Arcade), chains, apps, miner
 
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const pep = (s) => (Number(s || 0) / 1e8).toLocaleString('de-DE', { maximumFractionDigits: 8 });
@@ -69,6 +69,7 @@ function render() {
   document.querySelectorAll('#tabs button').forEach((b) => { b.className = b.dataset.tab === tab ? 'on' : ''; });
   if (me && tab === 'chains') return chainsView();
   if (me && tab === 'apps') return appsView();
+  if (me && tab === 'miner') return minerView();
   if (!S.operator) return draft ? confirmWords() : start();
   if (!acct) return unlock();
   if (acct.address !== S.operator.address) {
@@ -422,6 +423,49 @@ async function appsView() {
       msg(box, 'Gespeichert.', 'ok');
     } catch (e) { msg(box, e.message); }
   };
+}
+
+// ------------------------------------------------------------------ Reiter: Miner (Merge-Mining mit der GPU)
+const NAMES = { pep: 'Pepecoin', doge: 'Dogecoin', flop: 'Flopcoin', shic: 'Shibacoin', lky: 'Luckycoin', jkc: 'Junkcoin' };
+function since(t) {
+  const s = Math.max(0, Math.floor(Date.now() / 1000) - t);
+  return s < 120 ? `vor ${s} s` : s < 7200 ? `vor ${Math.round(s / 60)} min` : `vor ${Math.round(s / 3600)} h`;
+}
+async function minerView(quiet) {
+  if (!quiet) view.innerHTML = '<div class="box"><p class="muted">Lade …</p></div>';
+  let a;
+  try { a = await api('/miner'); } catch (e) { view.innerHTML = `<div class="box"><p class="msg err">${esc(e.message)}</p></div>`; return; }
+  if (tab !== 'miner') return;
+  const m = a.miner;
+  const state = !a.watcher ? '<span class="bad">Wächter läuft nicht – der Schalter wirkt erst, wenn er wieder läuft</span>'
+    : a.running ? (m ? '<span class="ok">läuft</span>' : '<span class="warn">startet …</span>') : a.switch ? '<span class="warn">startet …</span>' : 'aus';
+  const blk = (x) => x ? `${nf(x.h)} (${since(x.t)})` : '–';
+  let body = '';
+  if (m) {
+    const rows = m.riders.map((r) => `<div class="chain"><div class="name">${esc(NAMES[r.chain] || r.chain)}</div><div>${r.h != null ? 'Block ' + nf(r.h + 1) : '<span class="muted">wartet</span>'}</div>
+      <div class="info">${r.tx != null ? nf(r.tx) + ' Transaktionen' : 'noch keine Vorlage'} · ${nf(r.peers)} Knoten</div></div>`).join('');
+    body = `<div class="box"><h2>Testnetze</h2>
+      <div class="chain"><div class="name">Litecoin Testnet</div><div>Block ${nf(m.ltc.h + 1)}${m.ltc.pause ? ' <span class="pill">Pause</span>' : ''}</div>
+        <div class="info">eigene in Folge ${nf(m.ltc.row)} · letzter eigener ${blk(m.last1)} · ${nf(m.ltc.peers)} Knoten${m.chain1 != null ? ` · ${nf(m.chain1)} von ${nf(m.sent1)} gesendeten in der Kette` : ''}</div></div>
+      <div class="chain"><div class="name">Pepecoin Testnet</div><div>Block ${nf(m.pep.h + 1)}</div>
+        <div class="info">letzter eigener ${blk(m.last2)} · ${nf(m.pep.peers)} Knoten · ${nf(m.sent2)} gesendet</div></div></div>
+      <div class="box"><h2>Mainnet <span class="pill${m.won ? ' on' : ''}">${nf(m.won)} Treffer</span></h2>${rows}
+      ${m.hits.length ? `<p>${m.hits.map((h) => `${esc(NAMES[h.chain] || h.chain)} Block ${nf(h.h)} ${since(h.t)}`).join('<br>')}</p>` : ''}</div>`;
+  }
+  view.innerHTML = `<div class="box"><h2>Merge-Miner</h2>
+      <div class="chain"><div class="name">Miner an</div>${sw('mn-on', a.switch, !a.watcher)}
+        <div class="info">${state}${m ? ` · ${nf(m.rate)} H/s · seit ${since(m.start)}` : ''}<br>Nach einem Neustart der Box ist er aus. Schalten signiert dein Admin-Konto.</div></div></div>${body}`;
+  $('#mn-on').onchange = async (ev) => {
+    const on = ev.target.checked, box = ev.target.closest('.box');
+    try {
+      msg(box, 'Signiere …', 'wait');
+      await signed('/miner', 'arcadeos-miner', ['miner ' + (on ? 'on' : 'off')], { on });
+      msg(box, on ? 'An – startet in wenigen Sekunden.' : 'Aus – stoppt in wenigen Sekunden.', 'ok');
+      setTimeout(() => { if (tab === 'miner') minerView(true); }, 5000);
+    } catch (e) { ev.target.checked = !on; msg(box, e.message); }
+  };
+  clearInterval(timer);
+  timer = setInterval(() => { if (tab === 'miner' && !document.querySelector('.msg.wait')) minerView(true); }, 10000);
 }
 
 refresh();

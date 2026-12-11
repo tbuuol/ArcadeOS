@@ -51,6 +51,7 @@ mod names;
 mod chainwatch;
 mod swaps;
 mod webpush;
+mod miner;
 use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
 use ripemd::Ripemd160;
 use serde_json::{json, Value};
@@ -612,6 +613,28 @@ fn set_apps(app: &App, b: &Value) -> Resp {
     (200, apps::status(app))
 }
 
+/// Merge-Miner an/aus (miner.rs), signiert vom Betreiber wie die Apps
+fn set_miner(app: &App, b: &Value) -> Resp {
+    let Some(addr) = app.operator_addr() else { return err(409, "noch kein Betreiber") };
+    let (Some(on), Some(nonce), Some(sig)) = (b["on"].as_bool(), b["nonce"].as_str(), b["sig"].as_str()) else {
+        return err(400, "on, nonce, sig fehlen");
+    };
+    if app.nonces.lock().unwrap().remove(nonce).is_none() {
+        return err(400, "Zufallszahl unbekannt oder abgelaufen, bitte neu laden");
+    }
+    let Some(node) = app.node_id() else { return err(503, "meshd laeuft nicht") };
+    if !verify_message(sig, &miner::message(&node, nonce, on), &addr) {
+        return err(403, "Signatur passt nicht zum Betreiber-Konto");
+    }
+    match miner::set(&app.cfg.state, on) {
+        Ok(v) => {
+            log(&format!("Miner {}", if on { "an" } else { "aus" }));
+            (200, v)
+        }
+        Err(e) => err(500, &e),
+    }
+}
+
 fn route(app: &App, method: &str, url: &str, body: &Value) -> Resp {
     let (path, query) = url.split_once('?').unwrap_or((url, ""));
     let path = path.trim_start_matches("/admin/api");
@@ -631,6 +654,8 @@ fn route(app: &App, method: &str, url: &str, body: &Value) -> Resp {
         ("POST", "/chains") => set_chains(app, body),
         ("GET", "/apps") => (200, apps::status(app)),
         ("POST", "/apps") => set_apps(app, body),
+        ("GET", "/miner") => (200, miner::status(&app.cfg.state)),
+        ("POST", "/miner") => set_miner(app, body),
         _ => err(404, "unbekannt"),
     }
 }
