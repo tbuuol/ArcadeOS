@@ -8,8 +8,9 @@
 // leere Zustaende fuehren weiter; Nachrichten wie ein Messenger; Handy: Panel-Reiter unten.
 import * as C from './crypto.js?v=15';
 import * as W from './wallet.js?v=11';
-import * as O from './omni.js?v=6';
+import * as O from './omni.js?v=7';
 import * as S from './swap.js?v=2';
+import * as D from './ord.js?v=1';
 import { qrSvg } from './qr.js?v=1';
 // Die Heimat ist ARCADE (Plan arcade-heimat): Konto-Adressen in ARCADE-Form, Signaturen mit dem v1-Praefix (/api/home)
 const HOME = await fetch('/api/home', { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
@@ -478,33 +479,48 @@ const curUnit = () => cw()?.unit || cp()?.unit || (curChain === ACC ? HU : '');
 const isAccount = () => curChain === ACC && curType() === 'legacy' && accOpen();
 let accMode = null;       // mit welcher Ansicht walletArea zuletzt gebaut hat (Konto oder Muenzen)
 
-// Token (OmniLite) nur auf Litecoin-Testnet: zweiter Reiter der Muenzliste "Coins | Tokens" (omni.js, Plan v3 2026-12-06)
-const hasTokens = () => curChain === 'ltctest';
+// Reiter der Muenzliste auf den Testnetzen mit Ord/Omni (Nutzer 2026-12-11): "Coins | Omnilayer | Ordinals".
+// Omnilayer = omni.js (tLTC und tBTC), Ordinals = ord.js. Die Box rechts folgt dem Reiter: Send / Omni actions / Ord actions.
+const hasTokens = () => curChain === 'ltctest' || curChain === 'btctest';
 let coinTab = store.get('arcade-ltctest-tab', 'coins');
+if (!['coins', 'tokens', 'ord'].includes(coinTab)) coinTab = 'coins';
 let omniReady = false;
+let ordReady = false;
 function coinTabs() {
   if (!omniReady) {
     omniReady = true;
-    O.setup({ api, esc, msg, toast, confirmCard, unlock, txLink, cw, cp, curType, setType, panel: showPanel, acct: () => acct, setBusy: (on) => { busyNow = on; } });
+    O.setup({ api, esc, msg, toast, confirmCard, unlock, txLink, cw, cp, curType, setType, panel: showPanel, acct: () => acct, chain: () => curChain, setBusy: (on) => { busyNow = on; } });
   }
-  // Die Box rechts folgt dem Reiter: "Send" (Muenzen) bzw. "Token actions" (omni.js, Umbau 2026-12-06)
+  if (!ordReady) {
+    ordReady = true;
+    D.setup({ api, esc, msg, toast, confirmCard, unlock, txLink, cw, cp, curType, setType, panel: showPanel, acct: () => acct, chain: () => curChain, chainParams: () => chainParams, setBusy: (on) => { busyNow = on; } });
+  }
   const show = () => {
     const tok = coinTab === 'tokens';
+    const ord = coinTab === 'ord';
     $('#ct').querySelectorAll('button').forEach((b) => b.classList.toggle('on', b.dataset.t === coinTab));
-    $('#coinspane').classList.toggle('hidden', tok);
+    $('#coinspane').classList.toggle('hidden', tok || ord);
     $('#tokens').classList.toggle('hidden', !tok);
-    $('#sendh').textContent = tok ? 'Token actions' : 'Send';
-    $('#sendform').classList.toggle('hidden', tok);
+    $('#ordpane').classList.toggle('hidden', !ord);
+    $('#sendh').textContent = tok ? 'Omni actions' : ord ? 'Ord actions' : 'Send';
+    $('#sendform').classList.toggle('hidden', tok || ord);
     $('#tokact').classList.toggle('hidden', !tok);
+    $('#ordact').classList.toggle('hidden', !ord);
     $('#sendbox').querySelector(':scope > .msg')?.remove();
     const pt = (k, t) => { const b = $('#ptabs').querySelector(`[data-p="${k}"]`); if (b) b.textContent = t; };
-    pt('M', tok ? 'Tokens' : 'Coins'); pt('R', tok ? 'Actions' : 'Send');
+    pt('M', tok ? 'Omnilayer' : ord ? 'Ordinals' : 'Coins'); pt('R', tok || ord ? 'Actions' : 'Send');
     if (tok) { O.tokensPane($('#tokens')); O.actionsPane($('#tokact')); }
+    if (ord) { D.ordPane($('#ordpane')); D.actionsPane($('#ordact')); }
   };
   $('#ct').querySelectorAll('button').forEach((b) => { b.onclick = () => { coinTab = b.dataset.t; store.set('arcade-ltctest-tab', coinTab); show(); }; });
   show();
 }
-
+/** Nach neuem Block / neuen Muenzen: den offenen Reiter auffrischen */
+function coinTabsRefresh() {
+  if (!hasTokens()) return;
+  if (coinTab === 'tokens' && $('#tokens')) O.tokensRefresh($('#tokens'));
+  if (coinTab === 'ord' && $('#ordpane')) D.ordRefresh($('#ordpane'));
+}
 
 // Atomic Swaps (Testnet, swap.js): in der Account-Box nur der Knopf "Atomic swap" und – solange Muenzen gesperrt
 // sind – die Swap-Adressen mit Stand und naechstem Schritt; die Maske (Erklaerung, Angebote, neues Angebot) liegt darueber.
@@ -537,11 +553,11 @@ function walletArea() {
     ? `<div class="box"><div class="tabs" id="wt"><button type="button" data-t="hist">History</button><button type="button" data-t="coll">Collection</button></div>
       <div id="histpane"><div class="chips" id="hf"><button type="button" data-f="all">All</button><button type="button" data-f="in">In</button><button type="button" data-f="out">Out</button></div><div id="hist"><p class="muted">Loading …</p></div></div>
       <div id="collpane"><div id="insc"><p class="muted">Loading …</p></div></div></div>`
-    : `<div class="box">${hasTokens() ? `<div class="tabs" id="ct"><button type="button" data-t="coins">Coins</button><button type="button" data-t="tokens">Tokens</button></div>` : ''}
+    : `<div class="box">${hasTokens() ? `<div class="tabs" id="ct"><button type="button" data-t="coins">Coins</button><button type="button" data-t="tokens">Omnilayer</button><button type="button" data-t="ord">Ordinals</button></div>` : ''}
       <div id="coinspane"><h2 id="coinsh">Coins on this address</h2><div id="coins"><p class="muted">Loading …</p></div>
       <p class="muted small">The unspent coins of the selected address. History and collection exist only for the account address so far.</p></div>
-      ${hasTokens() ? '<div id="tokens" class="hidden"></div>' : ''}</div>`;
-  P.R.innerHTML = `<div class="box" id="sendbox"><h2 id="sendh">Send</h2><div id="sendform"></div>${hasTokens() ? '<div id="tokact" class="hidden"></div>' : ''}</div>
+      ${hasTokens() ? '<div id="tokens" class="hidden"></div><div id="ordpane" class="hidden"></div>' : ''}</div>`;
+  P.R.innerHTML = `<div class="box" id="sendbox"><h2 id="sendh">Send</h2><div id="sendform"></div>${hasTokens() ? '<div id="tokact" class="hidden"></div><div id="ordact" class="hidden"></div>' : ''}</div>
     <div class="box"><h2>Receive</h2><div id="recv"></div></div>`;
   drawChainSelect();
   drawTypes();
@@ -590,7 +606,7 @@ function walletRefresh() {
   firstSteps();
   swapSection();
   loadWallets();
-  if (hasTokens() && coinTab === 'tokens' && $('#tokens')) O.tokensRefresh($('#tokens'));
+  coinTabsRefresh();
 }
 
 // Dropdown: alle Ketten mit ihrem Total
@@ -779,7 +795,7 @@ async function loadWallets() {
       if ($('#kbody')) $('#kbody').dataset.sig = sig;
       if (!$('#cto')?.value && !$('#cam')?.value) sendFormChain();
       if (a?.ready || a?.sendable) loadCoins();
-      if (hasTokens() && coinTab === 'tokens' && $('#tokens')) O.tokensRefresh($('#tokens'));
+      coinTabsRefresh();
     }
   }
   const pending = (wallets.wallets || []).some((c) => (c.addresses || []).some((a) => (!a.ready && !a.error) || a.busy));

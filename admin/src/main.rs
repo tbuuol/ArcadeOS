@@ -39,6 +39,7 @@ mod trade;
 mod wallets;
 mod walletproofs;
 mod omni;
+mod ord;
 mod arc;
 mod appnets;
 mod arcpay;

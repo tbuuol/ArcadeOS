@@ -8,7 +8,7 @@
 //
 // Gebuendelt mit esbuild aus @noble/hashes, @noble/curves, @scure/base, @scure/bip32, @scure/bip39 (MIT, Paul Miller).
 
-import { secp256k1 } from '@noble/curves/secp256k1.js';
+import { secp256k1, schnorr } from '@noble/curves/secp256k1.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { ripemd160 } from '@noble/hashes/legacy.js';
 import { bytesToHex, hexToBytes, concatBytes, utf8ToBytes } from '@noble/hashes/utils.js';
@@ -44,6 +44,8 @@ export { bytesToHex, hexToBytes, wordlist };
 // Fuer wallet.js (Adressen aller Ketten, SegWit/Taproot-Signaturen): so wie im Bundle bis 2026-12-03 (ab9d8f4), das sie
 // beim Bauen zusaetzlich exportierte; seit dem Neubau 27e7f66 fehlten sie (Unlock leitete nichts mehr ab, 2026-12-08)
 export { HDKey, secp256k1, sha256, concatBytes, mnemonicToSeedSync as mnemonicToSeed, norm as normalizeWords };
+// BIP340 (Taproot): Signaturen fuer Ord-Commit/Reveal im Hintergrund (Plan ord-tool 2026-12-11)
+export { schnorr };
 
 export function newWords() { return generateMnemonic(wordlist, 128); }
 export function validWords(words) { return validateMnemonic(norm(words), wordlist); }

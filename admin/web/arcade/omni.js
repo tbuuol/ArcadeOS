@@ -12,7 +12,43 @@ import * as W from './wallet.js?v=11';
 let X = null;   // Helfer aus app.js (api, esc, msg, toast, confirmCard, unlock, acct, cp, cw, curType, setType, panel, setBusy, txLink)
 export function setup(helpers) { X = helpers; }
 
-const NET = 'ltctest';
+// Omnilayer auf tLTC und tBTC (Nutzer 2026-12-11): die Kette kommt aus dem Konto (X.chain()). Die Texte sind fuer tLTC
+// geschrieben; auf tBTC tauscht loc() Einheit, Name der Implementierung und Kette aus und nimmt die Saetze heraus, die nur
+// fuer Litecoin gelten (dort ist die Exodus-Adresse P2SH, auf unserem testnet4-Omni P2PKH).
+const SITES = {
+  ltctest: { unit: 'tLTC', engine: 'OmniLite', chain: 'Litecoin testnet' },
+  btctest: { unit: 'tBTC', engine: 'Omni Core', chain: 'Bitcoin testnet4' },
+};
+let NET = 'ltctest';
+const site = () => SITES[NET] || SITES.ltctest;
+const LTC_ONLY = [
+  / On Litecoin testnet OmniLite never sees DEx payments \(its Exodus address is P2SH\) – the dry run refuses it, nothing is sent\./g,
+  / On Litecoin testnet that payment is always refused \(see Pay\)\./g,
+];
+function loc(s) {
+  if (NET === 'ltctest' || typeof s !== 'string') return s;
+  const t = site();
+  for (const r of LTC_ONLY) s = s.replace(r, '');
+  return s.replace(/Litecoin testnet/g, t.chain).replace(/OmniLite/g, t.engine).replace(/\btLTC\b/g, t.unit).replace(/\bLTC\b/g, t.unit.slice(1));
+}
+// alles, was in den Reiter und die Aktionen-Box gezeichnet wird, laeuft durch loc() (Textknoten und Platzhalter)
+function locTree(root) {
+  if (NET === 'ltctest' || !root) return;
+  const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  for (let n = w.nextNode(); n; n = w.nextNode()) { const v = loc(n.nodeValue); if (v !== n.nodeValue) n.nodeValue = v; }
+  root.querySelectorAll?.('[placeholder],[title]').forEach((x) => {
+    for (const a of ['placeholder', 'title']) { const v = x.getAttribute(a); if (v) { const l = loc(v); if (l !== v) x.setAttribute(a, l); } }
+  });
+}
+const watched = new WeakSet();
+function watch(el) {
+  if (!el || watched.has(el)) return;
+  watched.add(el);
+  new MutationObserver((ms) => { for (const m of ms) m.addedNodes.forEach((n) => (n.nodeType === 3 ? (n.nodeValue = loc(n.nodeValue)) : locTree(n))); })
+    .observe(el, { childList: true, subtree: true });
+}
+/** Vor dem Zeichnen: die Kette des Kontos uebernehmen */
+function useChain(el) { NET = X.chain?.() || 'ltctest'; watch(el); }
 const st = {
   sub: 'list',      // list | hist | tools
   detail: null,     // Property-ID in den Details
@@ -25,7 +61,7 @@ const st = {
   tool: 'tx',
 };
 const e = (v) => X.esc(v);
-const q = (method, params = []) => X.api('/api/omni/q', { method, params });
+const q = (method, params = []) => X.api('/api/omni/q', { method, params, chain: NET });
 const num = (v) => Number(v || 0);
 // Test-Oekosystem wie OmniLite (2 = TOMN und ab 2147483651)
 const isTestEco = (id) => Number(id) === 2 || Number(id) >= 0x80000003;
@@ -55,6 +91,7 @@ function backToAll() { resetToken(); st.sub = 'list'; tokensPane(tokEl()); actio
 /** Der Reiter "Tokens" (Mitte) in das Element `el` zeichnen */
 export function tokensPane(el) {
   if (!el) return;
+  const was = NET; useChain(el); if (was !== NET) { propsP = null; st.addr = ''; st.sig = ''; }
   const a = tokenAddr();
   if ((a?.address || '') !== st.addr) { st.addr = a?.address || ''; resetToken(); }
   el.innerHTML = `<div class="tabs" id="osub">${[['list', 'Tokens'], ['hist', 'History'], ['tools', 'Tools']].map(([k, t]) => `<button type="button" data-s="${k}" class="${k === st.sub ? 'on' : ''}">${t}</button>`).join('')}</div>
@@ -71,6 +108,7 @@ export function tokensPane(el) {
 /** Nach einem Block / neuem Guthaben: Liste bzw. Details still neu (Formulare rechts bleiben, wenn sich nichts aendert) */
 export function tokensRefresh(el) {
   if (!el) return;
+  useChain(el);
   propsP = null;
   const a = tokenAddr();
   if ((a?.address || '') !== st.addr || !el.querySelector('#obody')) { tokensPane(el); actionsPane(actEl()); return; }
@@ -85,7 +123,7 @@ async function drawList(body, addr) {
   if (!addr) return;
   if (st.detail) return drawDetail(body, addr, st.detail);
   let r;
-  try { r = await X.api('/api/omni/wallet', { addresses: [addr] }); } catch (err) { body.innerHTML = `<p class="msg wait">${e(err.message)}</p>`; return; }
+  try { r = await X.api('/api/omni/wallet', { addresses: [addr], chain: NET }); } catch (err) { body.innerHTML = `<p class="msg wait">${e(err.message)}</p>`; return; }
   if (!body.isConnected || st.detail) return;
   const me = r.addresses[0] || {};
   const toks = me.tokens || [];
@@ -111,7 +149,7 @@ async function loadInfo(addr, id) {
   const nft = !!p['non-fungibletoken'];
   const crowd = !p.fixedissuance && !p.managedissuance;
   const [w, offers, ranges, c, g, holders] = await Promise.all([
-    X.api('/api/omni/wallet', { addresses: [addr] }).catch(() => null),
+    X.api('/api/omni/wallet', { addresses: [addr], chain: NET }).catch(() => null),
     q('omni_getactivedexsells').catch(() => []),
     nft ? q('omni_getnonfungibletokens', [addr, id]).then((r) => r?.[0]?.tokens || []).catch(() => []) : [],
     crowd ? q('omni_getcrowdsale', [id]).catch(() => null) : null,
@@ -376,6 +414,7 @@ function tokenActions(info, addr) {
 /** Die Box rechts (in "Send", wenn der Reiter "Tokens" offen ist) */
 export function actionsPane(el, quiet = false) {
   if (!el || el.classList.contains('hidden')) return;
+  useChain(el);
   const a = tokenAddr();
   if (!a) { st.sig = ''; noAddr(el); return; }
   const addr = a.address;
@@ -543,7 +582,7 @@ async function submit(box, addr, act, b, minRate) {
     // Gebuehr wie beim Senden von Muenzen: mit 0 bauen, signieren, vByte messen, mit vByte x Satz + 1 neu bauen
     let fee = 0, offer, signed;
     for (let n = 0; n < 5; n++) {
-      offer = await X.api('/api/omni/offer', { ...req, fee });
+      offer = await X.api('/api/omni/offer', { ...req, fee, chain: NET });
       signed = W.signInputs(offer.tx, keys);
       const want = Math.ceil(signed.vsize * rate) + 1;
       if (offer.tx.fee >= want) break;

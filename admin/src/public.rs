@@ -867,6 +867,17 @@ fn route(app: &App, p: &Pub, r: &Req) -> Out {
                 let (ticket, exp) = crate::viewer::mint(app, &pk, &addr, &card, &page);
                 return ok(json!({"ok": true, "ticket": ticket, "page": page, "expires": exp}));
             }
+            // Ordinals on tLTC and tBTC (ord.rs, user 2026-12-11): what the tab shows, previews; offers follow
+            if let Some(op) = path.strip_prefix("/api/ord/") {
+                if !p.limit(&format!("ord:{pk}"), 1200, 3600) {
+                    return bad(429, "too many requests");
+                }
+                let pk = pk.to_string();
+                return match crate::ord::api(app, &pk, r.method, op, r.body) {
+                    Ok(v) => ok(v),
+                    Err((c, e)) => bad(c, e),
+                };
+            }
             // OmniLite auf Litecoin-Testnet (omni.rs): Lesen, Token der Wallet, Angebote fuer alle Sende-Funktionen;
             // gesendet wird ueber /api/chainsend (dieselbe Pruefung: genau das Angebot)
             if let Some(op) = path.strip_prefix("/api/omni/") {
@@ -970,7 +981,9 @@ pub fn serve(app: Arc<App>, listen: String) {
     log(&format!("oeffentlich auf {listen} (Host {}, Arcades {:?})", p.host, p.peers));
     for mut req in server.incoming_requests() {
         let mut body = String::new();
-        let _ = req.as_reader().take(160 * 1024).read_to_string(&mut body);
+        // Ord: a file up to ~397,000 bytes (base64) and its reveal (hex) fit in 1 MiB (ord.rs); everything else 160 KiB
+        let limit = if req.url().starts_with("/api/ord/") { 1024 * 1024 } else { 160 * 1024 };
+        let _ = req.as_reader().take(limit).read_to_string(&mut body);
         let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
         let hdr = |name: &'static str| {
             req.headers().iter().find(|h| h.field.equiv(name)).map(|h| h.value.as_str().to_string()).unwrap_or_default()

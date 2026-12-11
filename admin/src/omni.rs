@@ -31,19 +31,55 @@
 //!     omni_senddexaccept: mindestens die "minimumfee" des Angebots (WalletTxBuilder min_fee).
 
 use super::*;
-use arcade_chain::params::{ChainParams, LITECOIN_TEST};
+use arcade_chain::params::{ChainParams, BITCOIN_TEST4, LITECOIN_TEST};
 
-pub const NET: &str = "ltctest";
+/// One Omni network the page serves (user 2026-12-11: Omnilayer also on tBTC)
+pub struct Site {
+    pub net: &'static str,
+    /// unit of the chain's coin in texts ("tLTC") and its plain name ("LTC")
+    pub unit: &'static str,
+    pub coin: &'static str,
+    /// the Omni implementation whose rules chaind follows there (in messages)
+    pub engine: &'static str,
+    /// Exodus address (chaind omni/src/params.rs)
+    pub exodus: &'static str,
+    /// FEATURE_FREEDEX active (RequirePrimaryToken off)
+    pub freedex: bool,
+    /// Class B possible (Exodus P2PKH); the page builds Class C only either way
+    pub exodus_p2pkh: bool,
+    pub hrp: &'static str,
+    pub params: &'static ChainParams,
+}
+
+/// OmniLite on Litecoin testnet (Exodus P2SH: Class C only; FREEDEX_FEATURE_BLOCK = 0)
+pub const LTCTEST: Site = Site { net: "ltctest", unit: "tLTC", coin: "LTC", engine: "OmniLite", exodus: "QeVAq4mudsSSvyM6mBkd7cUuPsgBBrLq83",
+    freedex: true, exodus_p2pkh: false, hrp: "tltc1", params: &LITECOIN_TEST };
+/// Our open Omni on Bitcoin testnet4 (chaind OMNI_BTCTEST4: Omni Core rules, from block 164,000; FreeDex at 999,999)
+pub const BTCTEST: Site = Site { net: "btctest", unit: "tBTC", coin: "BTC", engine: "Omni Core", exodus: "msAELzWWnMGAAJ5PKuoYwTjyBZt4rmD7pT",
+    freedex: false, exodus_p2pkh: true, hrp: "tb1", params: &BITCOIN_TEST4 };
+pub const SITES: &[&Site] = &[&LTCTEST, &BTCTEST];
+
+thread_local! {
+    static SITE: std::cell::Cell<&'static Site> = const { std::cell::Cell::new(&LTCTEST) };
+}
+/// The site of this request
+pub fn site() -> &'static Site {
+    SITE.with(|s| s.get())
+}
+/// Run `f` for the site of `net`
+pub fn with_site<T>(net: &str, f: impl FnOnce() -> T) -> Option<T> {
+    let s = SITES.iter().find(|s| s.net == net)?;
+    let old = SITE.with(|c| c.replace(s));
+    let r = f();
+    SITE.with(|c| c.set(old));
+    Some(r)
+}
+
 const OMNI_MARKER: &[u8] = b"omni";
-/// OmniLite testnet (chainparams.cpp strExodusAddress): P2SH, daher auf tLTC nur Class C
-const EXODUS: &str = "QeVAq4mudsSSvyM6mBkd7cUuPsgBBrLq83";
 /// nMaxDatacarrierBytes = MAX_OP_RETURN_RELAY (script/standard.h)
 const MAX_DATACARRIER: usize = 83;
 /// RequireSaneReferenceAmount: hoechstens 0.01 LTC
 const MAX_REFERENCE: i64 = (COIN / 100) as i64;
-/// FEATURE_FREEDEX: auf dem OmniLite-Testnet ab Block 0 aktiv (rules.cpp CTestNetConsensusParams FREEDEX_FEATURE_BLOCK = 0),
-/// RequirePrimaryToken entfaellt dort also immer.
-const FREEDEX_ACTIVE: bool = true;
 
 /// Lese-Methoden, die die Seite durchreichen darf (Schnittstelle chaind -> Admin, Plan v3)
 const READ: &[&str] = &[
@@ -83,12 +119,12 @@ impl Node for Live<'_> {
         crate::wallets::share_rpc(self.port, method, params)
     }
     fn coins(&self, address: &str) -> Result<Vec<Value>, String> {
-        crate::wallets::coins_on(self.app, NET, address)
+        crate::wallets::coins_on(self.app, site().net, address)
     }
 }
 
 fn live(app: &App) -> Result<Live<'_>, String> {
-    Ok(Live { app, port: crate::wallets::own_port(NET).ok_or("Litecoin testnet is not an own node here")? })
+    Ok(Live { app, port: crate::wallets::own_port(site().net).ok_or("this chain is not an own node here")? })
 }
 
 // ------------------------------------------------------------------ Werte wie OmniLite (rpcvalues.cpp, parse_string.cpp)
@@ -200,14 +236,14 @@ impl P<'_> {
 }
 
 fn chain() -> &'static ChainParams {
-    &LITECOIN_TEST
+    site().params
 }
 
 /// ParseAddress: eine gueltige Adresse auf tLTC (jeder Typ, wie DecodeDestination) -> (Adresse, Skript)
 fn parse_address(s: &str) -> Result<(String, Vec<u8>), String> {
     let s = s.trim();
     let script = crate::wallets::script_to(chain(), s).map_err(|_| "Invalid address".to_string())?;
-    let a = if s.chars().any(|c| c.is_ascii_lowercase()) && s.to_ascii_lowercase().starts_with("tltc1") { s.to_ascii_lowercase() } else { s.to_string() };
+    let a = if s.chars().any(|c| c.is_ascii_lowercase()) && s.to_ascii_lowercase().starts_with(site().hrp) { s.to_ascii_lowercase() } else { s.to_string() };
     Ok((a, hex::decode(script).unwrap_or_default()))
 }
 
@@ -351,7 +387,7 @@ impl Ctx<'_> {
         Ok(())
     }
     fn require_primary_token(&self, id: u32) -> Result<(), String> {
-        if !FREEDEX_ACTIVE && !(1..=2).contains(&id) {
+        if !site().freedex && !(1..=2).contains(&id) {
             return Err("Property identifier must be 1 (OMN) or 2 (TOMN)".into());
         }
         Ok(())
@@ -438,7 +474,7 @@ fn nft_range_owner(ranges: &[Value], start: i64, end: i64) -> (Option<String>, b
 
 fn require_sane_reference_amount(amount: i64) -> Result<(), String> {
     if MAX_REFERENCE < amount {
-        return Err("Reference amount higher is than 0.01 LTC".into());
+        return Err(format!("Reference amount higher is than 0.01 {}", site().coin));
     }
     Ok(())
 }
@@ -607,7 +643,7 @@ pub struct Draft {
 }
 
 fn funds_error(address: &str, have: u64, need: u64) -> String {
-    format!("Insufficient funds: {address} holds {} tLTC, outputs and fee need {} tLTC", format_money(have as i64), format_money(need as i64))
+    format!("Insufficient funds: {address} holds {} {u}, outputs and fee need {} {u}", format_money(have as i64), format_money(need as i64), u = site().unit)
 }
 
 /// Die Transaktion wie OmniLite (Reihenfolge der Ausgaenge siehe Kopf), mit genau `fee` sat Gebuehr (mindestens min_fee)
@@ -617,7 +653,7 @@ pub fn assemble(spec: &Spec, sender_coins: &[Coin], fee_coins: &[Coin], fee: u64
         Layout::Builder | Layout::DexPay { .. } => {
             let mut outputs: Vec<(u64, Vec<u8>)> = Vec::new();
             if let Layout::DexPay { seller_script, amount } = &spec.layout {
-                let exodus = hex::decode(crate::wallets::script_to(chain(), EXODUS)?).unwrap_or_default();
+                let exodus = hex::decode(crate::wallets::script_to(chain(), site().exodus)?).unwrap_or_default();
                 outputs.push((omni_dust(&exodus), exodus));
                 outputs.push((*amount, seller_script.clone()));
             } else {
@@ -631,7 +667,7 @@ pub fn assemble(spec: &Spec, sender_coins: &[Coin], fee_coins: &[Coin], fee: u64
                 }
             }
             if sender_coins.is_empty() {
-                return Err(format!("Error with selected inputs for the send transaction ({} has no confirmed tLTC to pay the fee)", spec.from));
+                return Err(format!("Error with selected inputs for the send transaction ({} has no confirmed {} to pay the fee)", spec.from, site().unit));
             }
             let need: u64 = outputs.iter().map(|o| o.0).sum::<u64>() + fee;
             let dust = omni_dust(&spec.from_script);
@@ -659,7 +695,7 @@ pub fn assemble(spec: &Spec, sender_coins: &[Coin], fee_coins: &[Coin], fee: u64
                 return Err("Error with the encoding of the transaction".into());
             }
             if sender_coins.is_empty() {
-                return Err(format!("Error choosing inputs for the send transaction ({} has no coins; OmniLite spends all of them)", spec.from));
+                return Err(format!("Error choosing inputs for the send transaction ({} has no coins; {} spends all of them)", spec.from, site().engine));
             }
             let mut inputs: Vec<Coin> = sender_coins.to_vec();
             let mut total: u64 = inputs.iter().map(|c| c.sats).sum();
@@ -690,7 +726,7 @@ pub fn assemble(spec: &Spec, sender_coins: &[Coin], fee_coins: &[Coin], fee: u64
                         inputs.push(c.clone());
                         total += c.sats;
                     }
-                    None => return Err(format!("Insufficient funds: {fee_address} holds too little to pay the fee of {} LTC", format_money(fee as i64))),
+                    None => return Err(format!("Insufficient funds: {fee_address} holds too little to pay the fee of {} {}", format_money(fee as i64), site().coin)),
                 }
             }
             let fee = total - outputs.iter().map(|o| o.0).sum::<u64>();
@@ -728,35 +764,36 @@ pub fn tx_json(d: &Draft, spec: &Spec) -> Value {
     json!({"version": 2, "locktime": 0,
         "inputs": d.inputs.iter().map(|c| json!({"txid": c.txid, "vout": c.vout, "script": hex::encode(&c.script), "amount": c.sats, "kind": c.kind, "address": c.address})).collect::<Vec<_>>(),
         "outputs": d.outputs.iter().map(|(v, s)| json!({"value": v, "script": hex::encode(s)})).collect::<Vec<_>>(),
-        "fee": d.fee, "chain": NET, "kind": kind_of(&spec.from_script).unwrap_or("legacy"), "omni": spec.function})
+        "fee": d.fee, "chain": site().net, "kind": kind_of(&spec.from_script).unwrap_or("legacy"), "omni": spec.function})
 }
 
 /// omni_dryrun: gueltig, vom Absender, an den genannten Empfaenger, vom erwarteten Typ - sonst kein Angebot
 fn dry_run(node: &dyn Node, spec: &Spec, raw: &[u8]) -> Result<Value, String> {
     let dex = matches!(spec.layout, Layout::DexPay { .. });
+    let (engine, unit) = (site().engine, site().unit);
     let r = match node.call("omni_dryrun", json!([hex::encode(raw)])) {
         Ok(r) => r,
-        Err(e) if dex => return Err(format!("OmniLite would not see this transaction as a DEx payment ({e}) – the tLTC would be lost. Not built. \
-On Litecoin testnet OmniLite never sees DEx payments: its Exodus address is a P2SH address, and a payment needs a P2PKH Exodus output (Class A).")),
+        Err(e) if dex => return Err(format!("{engine} would not see this transaction as a DEx payment ({e}) – the {unit} would be lost. Not built.{}", if site().exodus_p2pkh { "" } else { " \
+On Litecoin testnet OmniLite never sees DEx payments: its Exodus address is a P2SH address, and a payment needs a P2PKH Exodus output (Class A)." })),
         Err(e) => return Err(format!("Dry run: {e}")),
     };
     if r["valid"] != true {
         let why = r["invalidreason"].as_str().filter(|s| !s.is_empty()).unwrap_or("not valid");
         let code = r["code"].as_i64().map(|c| format!(" (code {c})")).unwrap_or_default();
-        return Err(if dex { format!("OmniLite would not book this DEx payment: {why}{code} – not built.") } else { format!("OmniLite would mark this transaction invalid: {why}{code} – not built.") });
+        return Err(if dex { format!("{engine} would not book this DEx payment: {why}{code} – not built.") } else { format!("{engine} would mark this transaction invalid: {why}{code} – not built.") });
     }
     if r["sendingaddress"].as_str().is_some_and(|s| s != spec.from) {
-        return Err(format!("OmniLite would see {} as the sender, not {} – not built.", r["sendingaddress"].as_str().unwrap_or(""), spec.from));
+        return Err(format!("{engine} would see {} as the sender, not {} – not built.", r["sendingaddress"].as_str().unwrap_or(""), spec.from));
     }
     if let (Some(want), Some(got)) = (&spec.expect_reference, r["referenceaddress"].as_str()) {
         if got != want {
-            return Err(format!("OmniLite would see {got} as the receiver, not {want} – not built."));
+            return Err(format!("{engine} would see {got} as the receiver, not {want} – not built."));
         }
     }
     if spec.type_int != u64::MAX {
         if let Some(t) = r["type_int"].as_u64() {
             if t != spec.type_int {
-                return Err(format!("OmniLite would read this as type {t}, not {} – not built.", spec.type_int));
+                return Err(format!("{engine} would read this as type {t}, not {} – not built.", spec.type_int));
             }
         }
     }
@@ -902,8 +939,8 @@ pub fn plan(node: &dyn Node, b: &Value) -> Result<Spec, String> {
             };
             let chosen = p.opt_s("fromaddress")?;
             if !chosen.is_empty() && chosen.trim() != derived {
-                return Err(format!("OmniLite sends this from {} ({}), not from the selected address – select that address (it must be yours).",
-                    if derived.is_empty() { "nobody" } else { &derived }, if issuer { "the issuer" } else { "the owner of the first token" }));
+                return Err(format!("{} sends this from {} ({}), not from the selected address – select that address (it must be yours).",
+                    site().engine, if derived.is_empty() { "nobody" } else { &derived }, if issuer { "the issuer" } else { "the owner of the first token" }));
             }
             set_from(&mut spec, &derived)?;
             spec.payload = payload(node, "setnonfungibledata", json!([id, start, end, issuer, data]))?;
@@ -1093,7 +1130,7 @@ pub fn plan(node: &dyn Node, b: &Value) -> Result<Spec, String> {
             spec.payload = payload(node, "dexsell", json!([id, format_mp(for_sale, div), format_mp(desired, true), window, format_mp(min_fee, true), action]))?;
             spec.lines = vec![("Action".into(), ["", "new offer", "update offer", "cancel offer"][action as usize].into()), ("Property".into(), pid_line(&ctx, id))];
             if action <= 2 {
-                spec.lines.extend([("For sale".to_string(), format_mp(for_sale, div)), ("Desired".into(), format!("{} tLTC", format_mp(desired, true))),
+                spec.lines.extend([("For sale".to_string(), format_mp(for_sale, div)), ("Desired".into(), format!("{} {}", format_mp(desired, true), site().unit)),
                     ("Payment window".into(), format!("{window} blocks")), ("Minimum accept fee".into(), format!("{} tLTC", format_mp(min_fee, true)))]);
             }
         }
@@ -1108,7 +1145,7 @@ pub fn plan(node: &dyn Node, b: &Value) -> Result<Spec, String> {
             let offer = ctx.require_matching_dex_offer(&to.0, id)?;
             if !over {
                 if units(&offer["minimumfee"]) > 1_000_000 {
-                    return Err("Minimum accept fee is higher than 0.02 LTC (use override = true to continue)".into());
+                    return Err(format!("Minimum accept fee is higher than 0.02 {} (use override = true to continue)", site().coin));
                 }
                 if offer["timelimit"].as_i64().unwrap_or(0) < 10 {
                     return Err("Payment window is less than 10 blocks (use override = true to continue)".into());
@@ -1117,8 +1154,8 @@ pub fn plan(node: &dyn Node, b: &Value) -> Result<Spec, String> {
             spec.min_fee = units(&offer["minimumfee"]).max(0) as u64;
             spec.payload = payload(node, "dexaccept", json!([id, format_mp(amount, div)]))?;
             spec.lines = vec![("Seller".into(), to.0.clone()), ("Property".into(), pid_line(&ctx, id)), ("Amount".into(), format_mp(amount, div)),
-                ("Price of the offer".into(), format!("{} tLTC for {}", offer["litecoindesired"].as_str().unwrap_or("?"), offer["amountavailable"].as_str().unwrap_or("?"))),
-                ("Payment window".into(), format!("{} blocks after the accept", offer["timelimit"])), ("Minimum fee".into(), format!("{} tLTC", format_mp(spec.min_fee as i64, true)))];
+                ("Price of the offer".into(), format!("{} {} for {}", offer["litecoindesired"].as_str().or(offer["bitcoindesired"].as_str()).unwrap_or("?"), site().unit, offer["amountavailable"].as_str().unwrap_or("?"))),
+                ("Payment window".into(), format!("{} blocks after the accept", offer["timelimit"])), ("Minimum fee".into(), format!("{} {}", format_mp(spec.min_fee as i64, true), site().unit))];
             spec.expect_reference = Some(to.0.clone());
             spec.receiver = Some(to);
         }
@@ -1138,20 +1175,20 @@ pub fn plan(node: &dyn Node, b: &Value) -> Result<Spec, String> {
             let to_pay = units(&accept["amounttopay"]);
             let tokens = accept["amount"].as_str().unwrap_or("?").to_string();
             if amount > to_pay {
-                return Err(format!("Paying more than required: {} LTC to pay for {tokens} tokens", format_money(to_pay)));
+                return Err(format!("Paying more than required: {} {} to pay for {tokens} tokens", format_money(to_pay), site().coin));
             }
             if !ctx.divisible(id) && amount < to_pay {
-                return Err(format!("Paying less than required: {} LTC to pay for {tokens} tokens", format_money(to_pay)));
+                return Err(format!("Paying less than required: {} {} to pay for {tokens} tokens", format_money(to_pay), site().coin));
             }
             spec.layout = Layout::DexPay { seller_script, amount: amount as u64 };
-            spec.lines = vec![("Seller".into(), seller), ("Property".into(), pid_line(&ctx, id)), ("Pays".into(), format!("{} tLTC", format_mp(amount, true))),
+            spec.lines = vec![("Seller".into(), seller), ("Property".into(), pid_line(&ctx, id)), ("Pays".into(), format!("{} {}", format_mp(amount, true), site().unit)),
                 ("For".into(), format!("{tokens} tokens (accepted, {} blocks left)", accept["blocksleft"]))];
         }
         _ => return Err(format!("unknown function {f}")),
     }
     if matches!(spec.layout, Layout::Builder) && spec.payload.len() + 1 + 2 + OMNI_MARKER.len() > MAX_DATACARRIER {
-        return Err(format!("The payload is {} bytes – too large for Class C (at most {}). OmniLite would send it as Class B (multisig), which Omni never sees on \
-Litecoin testnet (its Exodus address is P2SH). Not built – shorten the texts.", spec.payload.len(), MAX_DATACARRIER - 3 - OMNI_MARKER.len()));
+        return Err(format!("The payload is {} bytes – too large for Class C (at most {}). {} would send it as Class B (multisig){}. Not built – shorten the texts.", spec.payload.len(), MAX_DATACARRIER - 3 - OMNI_MARKER.len(), site().engine,
+        if site().exodus_p2pkh { ", which this page does not build" } else { ", which Omni never sees on Litecoin testnet (its Exodus address is P2SH)" }));
     }
     Ok(spec)
 }
@@ -1174,8 +1211,8 @@ pub fn build(node: &dyn Node, b: &Value) -> Result<(Spec, Draft, Value), String>
 // ------------------------------------------------------------------ Seite (/api/omni/...)
 
 fn info(node: &dyn Node) -> Value {
-    json!({"chain": NET, "unit": "tLTC", "info": node.call("omni_getinfo", json!([])).unwrap_or_else(|e| json!({"error": e})),
-        "functions": FUNCTIONS.iter().map(|f| f.0).collect::<Vec<_>>(), "exodus": EXODUS})
+    json!({"chain": site().net, "unit": site().unit, "engine": site().engine, "info": node.call("omni_getinfo", json!([])).unwrap_or_else(|e| json!({"error": e})),
+        "functions": FUNCTIONS.iter().map(|f| f.0).collect::<Vec<_>>(), "exodus": site().exodus})
 }
 
 /// Token der genannten Adressen (hoechstens 4): je Property Guthaben, reserviert, eingefroren, eigene unbestaetigte
@@ -1219,7 +1256,7 @@ pub fn wallet(node: &dyn Node, b: &Value) -> Result<Value, String> {
         }
         out.push(json!({"address": a, "kind": kind_of(&script), "omni": true, "tokens": items, "pending": pend_list}));
     }
-    Ok(json!({"chain": NET, "addresses": out}))
+    Ok(json!({"chain": site().net, "addresses": out}))
 }
 
 /// Eine Lese-Methode durchreichen (nur READ)
@@ -1237,6 +1274,12 @@ pub fn query(node: &dyn Node, b: &Value) -> Result<Value, String> {
 
 /// /api/omni/<op> (angemeldet; `account` = Pepecoin-Testnet-Adresse des Kontos, Besitzer des Angebots)
 pub fn api(app: &App, account: &str, method: &str, op: &str, body: &Value) -> Result<Value, (u16, String)> {
+    // the chain: body "chain" (user 2026-12-11: also btctest); without it tLTC as before
+    let net = body["chain"].as_str().unwrap_or(LTCTEST.net);
+    with_site(net, || api_on(app, account, method, op, body)).unwrap_or_else(|| Err((400, format!("no Omni on {net}"))))
+}
+
+fn api_on(app: &App, account: &str, method: &str, op: &str, body: &Value) -> Result<Value, (u16, String)> {
     let node = live(app).map_err(|e| (409, e))?;
     match (method, op) {
         ("GET", "status") => Ok(info(&node)),
@@ -1245,10 +1288,10 @@ pub fn api(app: &App, account: &str, method: &str, op: &str, body: &Value) -> Re
         ("POST", "offer") => {
             let (spec, draft, decoded) = build(&node, body).map_err(|e| (400, e))?;
             let tx = tx_json(&draft, &spec);
-            let id = crate::wallets::store_offer(app, NET, &tx, account);
-            Ok(json!({"offer": id, "tx": tx, "fn": spec.function, "from": spec.from, "kind": tx["kind"], "unit": "tLTC", "testnet": true,
+            let id = crate::wallets::store_offer(app, site().net, &tx, account);
+            Ok(json!({"offer": id, "tx": tx, "fn": spec.function, "from": spec.from, "kind": tx["kind"], "unit": site().unit, "testnet": true,
                 "decoded": decoded, "payload": hex::encode(&spec.payload), "lines": spec.lines.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
-                "min_fee": spec.min_fee, "min_rate": crate::wallets::min_rate(NET)}))
+                "min_fee": spec.min_fee, "min_rate": crate::wallets::min_rate(site().net)}))
         }
         _ => Err((404, "unknown".into())),
     }
@@ -1351,7 +1394,7 @@ mod tests {
             return None;
         }
         let sender = addr(first_input_script)?;
-        let cand: Vec<String> = tx.outputs.iter().filter_map(|o| addr(&o.script_pubkey)).filter(|a| a != EXODUS).collect();
+        let cand: Vec<String> = tx.outputs.iter().filter_map(|o| addr(&o.script_pubkey)).filter(|a| a != site().exodus).collect();
         let mut reference = String::new();
         if cand.len() == 1 {
             reference = cand[0].clone();
@@ -1467,7 +1510,7 @@ mod tests {
         assert_eq!(&s[..3], &[0x6a, 0x4c, 80]);
         assert_eq!(s.len(), 83);
         // Exodus auf tLTC ist P2SH
-        assert_eq!(kind_of(&hex::decode(crate::wallets::script_to(chain(), EXODUS).unwrap()).unwrap()), Some("nested"));
+        assert_eq!(kind_of(&hex::decode(crate::wallets::script_to(chain(), site().exodus).unwrap()).unwrap()), Some("nested"));
     }
 
     #[test]
@@ -1909,7 +1952,7 @@ mod tests {
         let b = json!({"fn": "dexpay", "fromaddress": buyer.0, "toaddress": seller.0, "propertyid": 5, "amount": "0.03", "fee": 700});
         let spec = plan(&m, &b).unwrap();
         let d = assemble(&spec, &spendable(&m, &buyer.0, &buyer.1).unwrap(), &[], 700).unwrap();
-        let exodus = hex::decode(crate::wallets::script_to(chain(), EXODUS).unwrap()).unwrap();
+        let exodus = hex::decode(crate::wallets::script_to(chain(), site().exodus).unwrap()).unwrap();
         assert_eq!(d.outputs, vec![(5_400, exodus), (3_000_000, seller.1.clone()), (5_000_000 - 5_400 - 3_000_000 - 700, buyer.1.clone())]);
         assert_eq!(d.inputs.len(), 1);
         // als Omni nicht lesbar (kein OP_RETURN mit "omni")
@@ -1979,5 +2022,25 @@ mod tests {
         assert!(t.outputs.len() == want_out.len() && t.outputs.iter().zip(want_out).all(|(o, w)| w["value"].as_u64() == Some(o.value) && w["script"].as_str() == Some(hex::encode(&o.script_pubkey).as_str())));
         let want_in = tx["inputs"].as_array().unwrap();
         assert!(t.inputs.iter().zip(want_in).all(|(i, w)| Some(i.prevout.txid.to_hex()) == w["txid"].as_str().map(String::from) && w["vout"].as_u64() == Some(i.prevout.vout as u64)));
+    }
+}
+
+#[cfg(test)]
+mod site_tests {
+    use super::*;
+
+    /// tBTC (user 2026-12-11): its own Exodus, unit and addresses; tLTC stays the default
+    #[test]
+    fn btctest_site() {
+        assert_eq!(site().net, "ltctest");
+        let (a, s) = with_site("btctest", || {
+            assert_eq!((site().unit, site().exodus, site().freedex), ("tBTC", "msAELzWWnMGAAJ5PKuoYwTjyBZt4rmD7pT", false));
+            parse_address(" tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx ").unwrap()
+        })
+        .unwrap();
+        assert_eq!((a.as_str(), hex::encode(s)), ("tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx", "0014751e76e8199196d454941c45d1b3a323f1433bd6".to_string()));
+        assert!(with_site("btctest", || parse_address("QeVAq4mudsSSvyM6mBkd7cUuPsgBBrLq83")).unwrap().is_err(), "a tLTC address is no tBTC address");
+        assert_eq!(site().net, "ltctest");
+        assert!(with_site("kot", || ()).is_none());
     }
 }
