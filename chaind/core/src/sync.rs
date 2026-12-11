@@ -54,10 +54,30 @@ const STALL_AFTER: Duration = Duration::from_secs(300);
 /// ... from this many different peers (tBTC 2026-12-02: headers 164389..164393 of a sibling branch whose blocks no peer
 /// had; the network's branch with the same work was ignored, so the chain stood at 164388 although its blocks were there)
 const STALL_PEERS: usize = 3;
+/// Live: new blocks up to this many above what is on disk come over the lasting connection that announced their headers
+/// (net.rs, plan /state/log/header-relay-plan-2026-12-11.md); further behind, the downloaders fetch as before
+pub(crate) const RELAY_BLOCKS: u32 = 16;
+/// ... and for this long after such headers came, the downloaders leave the new heights to that connection
+const RELAY_HOLD: Duration = Duration::from_secs(2);
+
+/// What became of headers a lasting connection brought (`Chain::headers_from_peer`)
+#[derive(Debug, PartialEq)]
+pub(crate) enum Relayed {
+    /// on the best chain now (`tip`); `full`: a whole answer of 2000, more are coming
+    Applied { tip: u32, full: bool },
+    /// the first one's parent is unknown here: we are further behind, ask that peer with our locator
+    NotConnected,
+    /// nothing to do here (Init, or nothing new)
+    Ignored,
+    /// a header broke the proof of work or a rule: the peer is wrong
+    Bad(String),
+}
 
 struct Sched {
     next: u32,
     requeue: VecDeque<Vec<(u32, Hash256)>>,
+    /// headers came over a lasting connection at this time: the new heights are its to fetch for RELAY_HOLD
+    relay_hold: Option<Instant>,
 }
 
 /// The next height to put on disk did not come: since when, and from which peers.
@@ -82,7 +102,7 @@ pub struct Chain {
     slot: Arc<InitSlot>,
     /// the peers and who may connect to which (peers.rs)
     book: Arc<PeerBook>,
-    /// the lasting peer connections for transactions and block announcements (net.rs); the sync does not use them
+    /// the lasting peer connections for transactions and block announcements (net.rs); in Live also new headers and blocks
     pub net: Arc<crate::net::Net>,
     downloaders: usize,
     batch: u32,
@@ -105,6 +125,8 @@ pub struct Chain {
     starved_logged: Mutex<Option<Instant>>,
     /// the next height to put on disk that peers did not give us (a branch of as much work may then replace ours)
     stall: Mutex<Option<Stall>>,
+    /// to the writer: blocks fetched over the lasting connections (net.rs) go the same way as the downloaders'
+    to_writer: Mutex<Option<Sender<Msg>>>,
 }
 
 /// The proof of work of a header (its own hash, or its AuxPoW parent's): the expensive part, done in parallel.
@@ -242,13 +264,14 @@ impl Chain {
             sample_gap: (conf.get_u64("pow_sample_min", 420_000) as u32, conf.get_u64("pow_sample_max", 500_000).max(conf.get_u64("pow_sample_min", 420_000)) as u32),
             last_persist: Mutex::new(Instant::now()),
             hdr: Mutex::new(()),
-            sched: Mutex::new(Sched { next: stored + 1, requeue: VecDeque::new() }),
+            sched: Mutex::new(Sched { next: stored + 1, requeue: VecDeque::new(), relay_hold: None }),
             cv: Condvar::new(),
             block_hint: AtomicBool::new(false),
             peer_heights: Mutex::new(VecDeque::new()),
             starved: AtomicBool::new(false),
             starved_logged: Mutex::new(None),
             stall: Mutex::new(None),
+            to_writer: Mutex::new(None),
         }))
     }
 
@@ -452,7 +475,7 @@ impl Chain {
     }
 
     /// Block locator from the best header: the last ten, then doubling steps, then genesis.
-    fn locator(&self) -> Vec<Hash256> {
+    pub(crate) fn locator(&self) -> Vec<Hash256> {
         let mut h = self.htip() as i64;
         let (mut v, mut step) = (Vec::new(), 1i64);
         while h > 0 {
@@ -489,7 +512,8 @@ impl Chain {
             // Init: blocks only in the blocks phase, up to the headers of that moment, and only for the chain that
             // holds the init slot. Live: follow the headers, no slot.
             let may = if self.is_live() {
-                true
+                // a lasting connection that just brought the headers fetches their blocks first (RELAY_HOLD)
+                s.relay_hold.is_none_or(|t| t.elapsed() >= RELAY_HOLD)
             } else if self.in_blocks_phase() {
                 limit = limit.min(self.progress.phase_target.load(Ordering::SeqCst));
                 self.slot.try_take(&self.name)
@@ -514,7 +538,7 @@ impl Chain {
     /// Ask again for heights that did not come. Always with the id the best chain has at that height NOW: a task asked
     /// before a reorg carries ids of the old branch, which peers ignore (Core sends no notfound for an unknown block),
     /// so requeueing those ids would ask for them forever (tBTC 2026-12-01: stuck at 164264 after a reorg).
-    fn requeue(&self, t: Vec<(u32, Hash256)>) {
+    pub(crate) fn requeue(&self, t: Vec<(u32, Hash256)>) {
         let stored = self.stored();
         let t: Vec<_> = t.into_iter().filter(|x| x.0 > stored).filter_map(|(h, _)| self.store.id_at(h).map(|id| (h, id))).collect();
         if !t.is_empty() {
@@ -752,8 +776,7 @@ impl Chain {
     }
 
     fn header_thread(self: Arc<Self>) {
-        static POW: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
-        let pool = POW.get_or_init(|| rayon::ThreadPoolBuilder::new().stack_size(16 << 20).thread_name(|i| format!("pow{i}")).build().unwrap());
+        let pool = pow_pool();
         if !self.is_live() {
             self.log(&format!("init: proof of work by random samples, one every {}-{} headers; from Live on every header", self.sample_gap.0, self.sample_gap.1));
         }
@@ -1098,6 +1121,7 @@ impl Chain {
     /// Start the chain's threads. They end when `progress.stop` is set; join the handles to wait for it.
     pub fn spawn(self: &Arc<Self>) -> Vec<JoinHandle<()>> {
         let (tx, rx) = channel();
+        *self.to_writer.lock().unwrap() = Some(tx.clone());
         let mut hs = Vec::new();
         let c = self.clone();
         hs.push(std::thread::Builder::new().name(format!("{}-hdr", self.name)).spawn(move || c.header_thread()).expect("thread"));
@@ -1112,6 +1136,117 @@ impl Chain {
 }
 
 
+
+/// The threads that check proof of work (a big stack: AuxPoW and scrypt), for the header thread and the lasting
+/// connections alike
+fn pow_pool() -> &'static rayon::ThreadPool {
+    static POW: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POW.get_or_init(|| rayon::ThreadPoolBuilder::new().stack_size(16 << 20).thread_name(|i| format!("pow{i}")).build().unwrap())
+}
+
+impl Chain {
+    // ---- new headers and blocks over the lasting connections (net.rs; plan /state/log/header-relay-plan-2026-12-11.md) ----
+
+    /// Headers a lasting connection brought (an announcement, or the answer to our getheaders over it). Live only: every
+    /// header's proof of work, then `apply_headers` with its rules and its reorg, as the header thread does them in Live.
+    /// Init stays the header thread's alone.
+    pub(crate) fn headers_from_peer(&self, entries: Vec<HeaderEntry>) -> Relayed {
+        if !self.is_live() || entries.is_empty() {
+            return Relayed::Ignored;
+        }
+        if self.store.height_of(&entries[0].header.prev).is_none() {
+            return Relayed::NotConnected;
+        }
+        let full = entries.len() == 2000;
+        let params = self.params;
+        let checked: Result<Vec<(Hash256, HeaderEntry)>, String> = pow_pool().install(|| {
+            entries
+                .into_par_iter()
+                .map(|e| {
+                    let id = params.block_id(&e.header);
+                    pow_ok(params, &id, &e).map(|_| (id, e)).map_err(|w| format!("header {}: {w}", id.to_hex()))
+                })
+                .collect()
+        });
+        let batch = match checked {
+            Ok(b) => b,
+            Err(e) => return Relayed::Bad(e),
+        };
+        if batch.iter().all(|(id, _)| self.store.height_of(id).is_some()) {
+            return Relayed::Ignored;
+        }
+        self.sched.lock().unwrap().relay_hold = Some(Instant::now());
+        match self.apply_headers(batch) {
+            Ok(tip) => Relayed::Applied { tip, full },
+            Err(e) => {
+                self.sched.lock().unwrap().relay_hold = None;
+                self.cv.notify_all();
+                Relayed::Bad(e)
+            }
+        }
+    }
+
+    /// The new blocks for the lasting connection that brought their headers: the heights not handed out yet, if the
+    /// headers are at most RELAY_BLOCKS above what is on disk (else none: the downloaders fetch, as before). Ends the hold;
+    /// `take` false (a peer without the chain's MWEB blocks): only that.
+    pub(crate) fn relay_task(&self, take: bool) -> Vec<(u32, Hash256)> {
+        let mut s = self.sched.lock().unwrap();
+        s.relay_hold = None;
+        let (stored, htip) = (self.stored(), self.htip());
+        let mut t = Vec::new();
+        if take && self.is_live() && htip <= stored + RELAY_BLOCKS && self.mem.room(&self.name) >= MIN_ROOM {
+            s.next = s.next.max(stored + 1);
+            t = (s.next..=htip).filter_map(|h| self.store.id_at(h).map(|id| (h, id))).collect();
+            s.next = s.next.max(htip + 1);
+        }
+        drop(s);
+        self.cv.notify_all();
+        t
+    }
+
+    /// Can a peer with these services give us this chain's blocks (with their MWEB data where the chain has MWEB)?
+    pub(crate) fn serves_blocks(&self, services: u64) -> bool {
+        !self.params.format.mweb || services & NODE_MWEB != 0
+    }
+
+    /// The id of a raw block (its header's), if it has one
+    pub(crate) fn raw_block_id(&self, raw: &[u8]) -> Option<Hash256> {
+        (raw.len() >= 80).then(|| self.params.block_id(&Header::parse(raw[..80].try_into().unwrap())))
+    }
+
+    /// A block a lasting connection gave us for `height`: checked as the downloaders' blocks are (check_raw), then the
+    /// same way to the writer. Err: it is not that block (the writer asks for the height again).
+    pub(crate) fn block_from_peer(&self, height: u32, id: Hash256, raw: Vec<u8>) -> Result<(), String> {
+        let ok = check_raw(self.params, id, &raw);
+        let bad = ok.as_ref().err().cloned();
+        let len = raw.len() as u64;
+        self.mem.charge(&self.name, len);
+        let sent = match self.to_writer.lock().unwrap().as_ref() {
+            Some(tx) => tx.send(Msg::Block { height, id, ok, raw }).is_ok(),
+            None => false,
+        };
+        if !sent {
+            self.mem.give_back(&self.name, len);
+            self.requeue(vec![(height, id)]);
+        }
+        bad.map_or(Ok(()), Err)
+    }
+
+    /// Tests: only the writer runs (no header thread, no downloaders), so a test's peers see only the lasting connections
+    #[cfg(test)]
+    pub(crate) fn spawn_writer_only(self: &Arc<Self>) -> JoinHandle<()> {
+        let (tx, rx) = channel();
+        *self.to_writer.lock().unwrap() = Some(tx);
+        let c = self.clone();
+        std::thread::spawn(move || c.writer_thread(rx))
+    }
+
+    /// Tests: the heights waiting to be asked for again
+    #[cfg(test)]
+    pub(crate) fn queued(&self) -> Vec<u32> {
+        self.sched.lock().unwrap().requeue.iter().flatten().map(|x| x.0).collect()
+    }
+}
 /// A random distance in lo..=hi (xorshift over the time and the height: no secret is needed, only that a peer cannot
 /// know in advance which headers are checked).
 pub fn gap_between(lo: u32, hi: u32, height: u32) -> u32 {
@@ -1458,6 +1593,51 @@ mod tests {
         c.progress.init_phase.store(1, Ordering::SeqCst);
         c.progress.phase_target.store(10, Ordering::SeqCst);
         assert!(c.in_blocks_phase());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn entries(b: &[(Hash256, HeaderEntry)]) -> Vec<HeaderEntry> {
+        b.iter().map(|(_, e)| HeaderEntry { header: e.header, auxpow: None }).collect()
+    }
+
+    #[test]
+    fn a_few_new_blocks_are_the_announcing_connections_and_many_the_downloaders() {
+        let d = tmp("relay-split");
+        let c = chain(&d, Arc::new(InitSlot::new()));
+        c.progress.live.store(true, Ordering::SeqCst);
+        // one new header from a lasting connection: the downloaders leave its block alone, the connection takes it
+        let a = branch(&c, 0, 1, 1);
+        assert_eq!(c.headers_from_peer(entries(&a)), Relayed::Applied { tip: 1, full: false });
+        assert_eq!(c.next_task(64, Duration::from_millis(100)), Some(vec![]));
+        assert_eq!(c.relay_task(true), vec![(1, a[0].0)]);
+        assert_eq!(c.next_task(64, Duration::from_millis(100)), Some(vec![]), "handed out once");
+        // the same headers again: nothing new, no hold
+        assert_eq!(c.headers_from_peer(entries(&a)), Relayed::Ignored);
+        // more than RELAY_BLOCKS above the disk: the downloaders fetch as before
+        let b = branch(&c, 1, RELAY_BLOCKS + 4, 1);
+        assert_eq!(c.headers_from_peer(entries(&b)), Relayed::Applied { tip: RELAY_BLOCKS + 5, full: false });
+        assert_eq!(c.relay_task(true), vec![]);
+        let t = c.next_task(64, Duration::from_millis(100)).unwrap();
+        assert_eq!(t.first().map(|x| x.0), Some(2));
+        assert_eq!(t.last().map(|x| x.0), Some(RELAY_BLOCKS + 5));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_hold_without_a_relay_task_ends_by_itself() {
+        let d = tmp("relay-hold");
+        let c = chain(&d, Arc::new(InitSlot::new()));
+        c.progress.live.store(true, Ordering::SeqCst);
+        let a = branch(&c, 0, 1, 2);
+        assert!(matches!(c.headers_from_peer(entries(&a)), Relayed::Applied { .. }));
+        // the connection never asks (it broke): after RELAY_HOLD the downloaders take the height
+        let t = c.next_task(64, RELAY_HOLD + Duration::from_secs(2)).unwrap();
+        assert_eq!(t, vec![(1, a[0].0)]);
+        // Init: nothing from the lasting connections
+        c.progress.live.store(false, Ordering::SeqCst);
+        let b = branch(&c, 1, 1, 2);
+        assert_eq!(c.headers_from_peer(entries(&b)), Relayed::Ignored);
+        assert_eq!(c.htip(), 1);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

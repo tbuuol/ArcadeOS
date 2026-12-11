@@ -4,8 +4,11 @@
 //! - ONE lasting connection per peer for transactions, block announcements, blocks made here, addresses and pings. Before,
 //!   every sent transaction and staked block went out over short extra connections of its own.
 //! - The SYNC is not in here (user 2026-12-09): headers and blocks are fetched by sync.rs over its own connections, with
-//!   its own peer book and the chain.conf values (per_peer, downloaders, batch), as before. A block announced here only
-//!   wakes the header thread. In the first sync (stage init) no outbound connection is opened here.
+//!   its own peer book and the chain.conf values (per_peer, downloaders, batch), as before. A block announced here wakes
+//!   the header thread; since 2026-12-11 (user, plan /state/log/header-relay-plan-2026-12-11.md) in Live its headers are
+//!   also taken from here (sendheaders, getheaders over this connection) and, when only a few blocks are new, their
+//!   blocks are fetched over the same connection (Core). The header thread and the downloaders stay as the fallback, and
+//!   Init is theirs alone. In the first sync (stage init) no outbound connection is opened here.
 //! - outbound: `outbound` (8) full-relay connections and `block_relay` (2) block-relay-only ones (Core's protection
 //!   against being cut off: they carry no transactions and no addresses), at most one per address and per network group
 //!   (/16, IPv6 /32). One that ends is replaced by ONE new connection; an address is tried again only 10 min after its
@@ -24,7 +27,7 @@ use crate::log::log;
 use crate::mempool::{CoinSource, Mempool};
 use crate::module::Stage;
 use crate::peers::{Lease, PeerBook};
-use crate::sync::Chain;
+use crate::sync::{Chain, Relayed};
 use arcade_chain::encode::write_varint;
 use arcade_chain::format::MSG_WITNESS_FLAG;
 use arcade_chain::hash::sha256d;
@@ -33,7 +36,7 @@ use arcade_chain::Hash256;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -65,6 +68,17 @@ const SEEN_MIN: u32 = 2;
 const MAX_LAG: u32 = 6;
 /// NODE_BLOOM: the peer serves bloom filters, and with them the `mempool` request (BIP111).
 const NODE_BLOOM: u64 = 1 << 2;
+/// A block asked for over a lasting connection (plan 2026-12-11) that has not come in this long goes back to the
+/// downloaders
+#[cfg(not(test))]
+const RELAY_BLOCK_WAIT: Duration = Duration::from_secs(60);
+#[cfg(test)]
+const RELAY_BLOCK_WAIT: Duration = Duration::from_secs(2);
+/// Headers in a row from one peer that do not connect: up to this many we ask it with our locator, then they only
+/// wake the header thread (Core: MAX_UNCONNECTING_HEADERS 10)
+const MAX_UNCONNECTING: u32 = 8;
+/// At most one getheaders for a block inv per connection in this time
+const HDR_ASK_GAP: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -134,6 +148,11 @@ pub struct Conn {
     pub ping_ms: AtomicU64,
     pub bytes_in: AtomicU64,
     pub bytes_out: AtomicU64,
+    /// our last getheaders over this connection, and its headers in a row that did not connect
+    hdr_asked: Mutex<Option<Instant>>,
+    unconnecting: AtomicU32,
+    /// new blocks asked for over this connection: id -> (height, since when)
+    blocks: Mutex<HashMap<Hash256, (u32, Instant)>>,
 }
 
 impl Conn {
@@ -193,6 +212,8 @@ pub struct Net {
     /// own transactions (from the RPC): announced to / fetched by how many peers (for the log)
     own: Mutex<HashMap<Hash256, (usize, usize)>>,
     stopping: AtomicBool,
+    /// new headers and blocks over these connections since the last log line (at most one a minute)
+    relayed: Mutex<(Instant, u32, u32)>,
 }
 
 impl Net {
@@ -213,6 +234,7 @@ impl Net {
             said: Mutex::new(None),
             own: Mutex::new(HashMap::new()),
             stopping: AtomicBool::new(false),
+            relayed: Mutex::new((Instant::now(), 0, 0)),
         })
     }
 
@@ -582,11 +604,16 @@ impl Net {
             ping_ms: AtomicU64::new(u64::MAX),
             bytes_in: AtomicU64::new(0),
             bytes_out: AtomicU64::new(0),
+            hdr_asked: Mutex::new(None),
+            unconnecting: AtomicU32::new(0),
+            blocks: Mutex::new(HashMap::new()),
         });
         self.conns.lock().unwrap().push(c.clone());
         if self.stopping() {
             c.close();
         }
+        // BIP130 (Core, after the handshake): new blocks announced to us as headers, not as inv
+        c.send("sendheaders", &[]);
         Ok(c)
     }
 
@@ -610,6 +637,13 @@ impl Net {
         };
         c.close();
         self.conns.lock().unwrap().retain(|x| x.id != c.id);
+        // the blocks still asked for over it go to the downloaders
+        let left: Vec<(u32, Hash256)> = c.blocks.lock().unwrap().drain().map(|(id, (h, _))| (h, id)).collect();
+        if !left.is_empty() {
+            if let Some(chain) = self.chain() {
+                chain.requeue(left);
+            }
+        }
         let bad = c.bad.load(Ordering::SeqCst);
         if let Some(mut l) = c.lease.lock().unwrap().take() {
             if bad {
@@ -681,6 +715,10 @@ impl Net {
                 for (kind, id) in crate::listen::parse_inv(p) {
                     if kind & 0xffff == MSG_BLOCK {
                         chain.hint_block();
+                        // a block we do not know: its headers over this connection (Core)
+                        if chain.store.height_of(&id).is_none() {
+                            self.ask_headers(&chain, c, false);
+                        }
                     } else if kind & 0xffff == MSG_TX && c.kind != Kind::BlockOnly {
                         c.known.lock().unwrap().insert(id);
                         let mut asked = c.asked.lock().unwrap();
@@ -723,9 +761,56 @@ impl Net {
                 for (_, h) in &items {
                     asked.remove(h);
                 }
+                drop(asked);
+                // a new block it cannot give after all: to the downloaders
+                let gone: Vec<(u32, Hash256)> = {
+                    let mut b = c.blocks.lock().unwrap();
+                    items.iter().filter(|(k, _)| k & 0xffff == MSG_BLOCK).filter_map(|(_, id)| b.remove(id).map(|(h, _)| (h, *id))).collect()
+                };
+                if !gone.is_empty() {
+                    chain.requeue(gone);
+                }
             }
-            // we ask for neither here: the peer tells of a new block, the header thread looks (over its own connection)
-            "headers" | "block" => chain.hint_block(),
+            // new headers (since 2026-12-11 taken from here in Live, plan /state/log/header-relay-plan-2026-12-11.md);
+            // the header thread is woken as before and stays the fallback
+            "headers" => {
+                chain.hint_block();
+                let entries = arcade_chain::p2p::parse_headers(p, &chain.params.format).map_err(|e| format!("headers that do not parse: {e}"))?;
+                let last = entries.last().map(|e| chain.params.block_id(&e.header));
+                match chain.headers_from_peer(entries) {
+                    Relayed::Applied { tip, full } => {
+                        c.unconnecting.store(0, Ordering::SeqCst);
+                        self.note_relayed(&chain, c, 1, 0, tip);
+                        if full {
+                            // a whole answer: the next ones from its last header at once
+                            if let Some(last) = last {
+                                self.send_getheaders(&chain, c, &[last, chain.params.genesis_hash()]);
+                            }
+                        }
+                        self.fetch_new_blocks(&chain, c);
+                    }
+                    Relayed::NotConnected => {
+                        // we are further behind than the announcement: our locator over this connection, a few times
+                        if c.unconnecting.fetch_add(1, Ordering::SeqCst) < MAX_UNCONNECTING {
+                            self.ask_headers(&chain, c, true);
+                        }
+                    }
+                    Relayed::Ignored => {}
+                    Relayed::Bad(e) => return Err(format!("bad headers: {e}")),
+                }
+            }
+            "block" => {
+                let Some(id) = chain.raw_block_id(p) else { return Ok(()) };
+                let asked = c.blocks.lock().unwrap().remove(&id);
+                match asked {
+                    Some((h, _)) => {
+                        chain.block_from_peer(h, id, p.to_vec()).map_err(|e| format!("block {h}: {e}"))?;
+                        self.note_relayed(&chain, c, 0, 1, h);
+                    }
+                    // not asked for here: the header thread looks, as before
+                    None => chain.hint_block(),
+                }
+            }
             "addr" => {
                 if c.kind == Kind::BlockOnly {
                     return Ok(()); // block-relay-only: no addresses (Core)
@@ -741,6 +826,55 @@ impl Net {
         Ok(())
     }
 
+    /// getheaders with our locator over this connection (Live only); `now` false: at most one per HDR_ASK_GAP
+    fn ask_headers(&self, chain: &Chain, c: &Conn, now: bool) {
+        if !chain.is_live() {
+            return;
+        }
+        {
+            let mut t = c.hdr_asked.lock().unwrap();
+            if !now && t.is_some_and(|t| t.elapsed() < HDR_ASK_GAP) {
+                return;
+            }
+            *t = Some(Instant::now());
+        }
+        self.send_getheaders(chain, c, &chain.locator());
+    }
+
+    fn send_getheaders(&self, chain: &Chain, c: &Conn, locator: &[Hash256]) {
+        let version = c.version.version.min(chain.params.protocol_version);
+        c.send("getheaders", &arcade_chain::p2p::getheaders_payload(version, locator, Hash256::ZERO));
+    }
+
+    /// After new headers from this connection: their blocks over it too, when they are only a few (sync.rs relay_task)
+    fn fetch_new_blocks(&self, chain: &Chain, c: &Conn) {
+        let t = chain.relay_task(chain.serves_blocks(c.services()));
+        if t.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        {
+            let mut b = c.blocks.lock().unwrap();
+            for (h, id) in &t {
+                b.insert(*id, (*h, now));
+            }
+        }
+        let ids: Vec<Hash256> = t.iter().map(|x| x.1).collect();
+        // a connection that broke here gives them back when its reader ends (read_loop)
+        c.send("getdata", &inv_payload(chain.params.format.block_inv(), &ids));
+    }
+
+    /// Counted for the log: one line a minute at most
+    fn note_relayed(&self, chain: &Chain, c: &Conn, headers: u32, blocks: u32, height: u32) {
+        let mut r = self.relayed.lock().unwrap();
+        r.1 += headers;
+        r.2 += blocks;
+        if r.0.elapsed() >= Duration::from_secs(60) {
+            self.log(&format!("over the lasting connections since the last line: {} header announcements, {} blocks (last: height {height} from {} ({}); on disk {})", r.1, r.2, c.addr, c.kind.name(), chain.stored()));
+            *r = (Instant::now(), 0, 0);
+        }
+    }
+
     /// Pings, silent peers, and new blocks of ours announced to every peer.
     fn keeper_thread(self: Arc<Self>) {
         let mut last_tip = self.chain().map(|c| c.stored()).unwrap_or(0);
@@ -751,6 +885,16 @@ impl Net {
             let Some(chain) = self.chain() else { return };
             let now = Instant::now();
             for c in self.conns() {
+                // new blocks asked for over it that did not come in time: to the downloaders
+                let late: Vec<(u32, Hash256)> = {
+                    let mut b = c.blocks.lock().unwrap();
+                    let late: Vec<Hash256> = b.iter().filter(|(_, (_, t))| t.elapsed() >= RELAY_BLOCK_WAIT).map(|(id, _)| *id).collect();
+                    late.into_iter().filter_map(|id| b.remove(&id).map(|(h, _)| (h, id))).collect()
+                };
+                if !late.is_empty() {
+                    self.log(&format!("peer {} ({}): {} new block(s) not given in {} s, to the downloaders", c.addr, c.kind.name(), late.len(), RELAY_BLOCK_WAIT.as_secs()));
+                    chain.requeue(late);
+                }
                 if now.duration_since(*c.last_recv.lock().unwrap()) >= SILENT {
                     self.log(&format!("peer {} ({}) silent for {} min: closed", c.addr, c.kind.name(), SILENT.as_secs() / 60));
                     c.close();
@@ -1373,5 +1517,164 @@ mod tests {
             h.join().unwrap();
         }
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // ---- new headers and blocks over the lasting connections (plan /state/log/header-relay-plan-2026-12-11.md) ----
+
+    use arcade_chain::p2p::HeaderEntry;
+    use arcade_chain::Header;
+
+    /// A block on `parent` with only a coinbase, mined for regtest (`good` false: a nonce that MISSES the target)
+    fn block_on(parent: &Header, salt: u8, good: bool) -> (Hash256, Header, Vec<u8>) {
+        let mut cb = 1i32.to_le_bytes().to_vec();
+        cb.push(1);
+        cb.extend([0u8; 32]);
+        cb.extend(0xffff_ffffu32.to_le_bytes());
+        cb.extend([3, 1, 1, salt]); // scriptSig: height 1, and the salt
+        cb.extend(0xffff_ffffu32.to_le_bytes());
+        cb.push(1);
+        cb.extend(0u64.to_le_bytes());
+        cb.extend([1, 0x51]);
+        cb.extend(0u32.to_le_bytes());
+        let mut h = Header { version: 0x2000_0000, prev: P.block_id(parent), merkle_root: sha256d(&cb), time: parent.time + 60, bits: 0x207f_ffff, nonce: 0 };
+        loop {
+            let id = P.block_id(&h);
+            if crate::sync::pow_ok(P, &id, &HeaderEntry { header: h, auxpow: None }).is_ok() == good {
+                let mut raw = h.encode().to_vec();
+                raw.push(1);
+                raw.extend(&cb);
+                return (id, h, raw);
+            }
+            h.nonce += 1;
+        }
+    }
+
+    fn headers_msg(hs: &[Header]) -> Vec<u8> {
+        let mut p = Vec::new();
+        write_varint(&mut p, hs.len() as u64);
+        for h in hs {
+            p.extend(h.encode());
+            p.push(0);
+        }
+        p
+    }
+
+    /// A Live chain with one outbound connection to a node of ours, and only the writer running; the node's stream
+    fn relay_setup(n: &str) -> (Arc<Chain>, std::path::PathBuf, Vec<JoinHandle<()>>, TcpStream) {
+        let (l, a) = listener();
+        let (c, _mp, d) = chain(n, &format!("peers={a}\noutbound=1\nblock_relay=0\n"));
+        let mut hs = c.net.spawn();
+        hs.push(c.spawn_writer_only());
+        let mut s = accept_within(&l, Duration::from_secs(5)).expect("our node connects");
+        shake(&mut s, true);
+        // BIP130: we ask to hear of new blocks as headers
+        wait_for(&mut s, "sendheaders");
+        (c, d, hs, s)
+    }
+
+    fn relay_end(c: Arc<Chain>, d: std::path::PathBuf, hs: Vec<JoinHandle<()>>) {
+        c.net.shutdown();
+        c.progress.stop.store(true, Ordering::SeqCst);
+        for h in hs {
+            h.join().unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn genesis(c: &Chain) -> Header {
+        c.store.header(0).unwrap().1
+    }
+
+    #[test]
+    fn a_new_header_and_its_block_come_over_the_lasting_connection() {
+        let (c, d, hs, mut s) = relay_setup("relay-block");
+        let (id, h, raw) = block_on(&genesis(&c), 1, true);
+        s.write_all(&encode_message(P.magic, "headers", &headers_msg(&[h]))).unwrap();
+        // the header is ours at once; its block is asked for over this same connection, with its MWEB data
+        assert!(until(Duration::from_secs(5), || c.htip() == 1));
+        let gd = wait_for(&mut s, "getdata");
+        assert_eq!(crate::listen::parse_inv(&gd), vec![(P.format.block_inv(), id)]);
+        s.write_all(&encode_message(P.magic, "block", &raw)).unwrap();
+        assert!(until(Duration::from_secs(5), || c.stored() == 1), "the block is on disk");
+        assert!(c.queued().is_empty());
+        relay_end(c, d, hs);
+    }
+
+    #[test]
+    fn an_inv_of_an_unknown_block_asks_for_headers_over_that_connection() {
+        let (c, d, hs, mut s) = relay_setup("relay-inv");
+        let (id, h, _) = block_on(&genesis(&c), 2, true);
+        s.write_all(&encode_message(P.magic, "inv", &inv_payload(MSG_BLOCK, &[id]))).unwrap();
+        let gh = wait_for(&mut s, "getheaders");
+        let (loc, _) = crate::listen::parse_locator(&gh).unwrap();
+        assert_eq!(loc.first(), Some(&P.genesis_hash()));
+        s.write_all(&encode_message(P.magic, "headers", &headers_msg(&[h]))).unwrap();
+        assert!(until(Duration::from_secs(5), || c.htip() == 1));
+        relay_end(c, d, hs);
+    }
+
+    #[test]
+    fn headers_that_do_not_connect_are_asked_for_with_our_locator() {
+        let (c, d, hs, mut s) = relay_setup("relay-gap");
+        let (_, h1, _) = block_on(&genesis(&c), 3, true);
+        let (_, h2, _) = block_on(&h1, 3, true);
+        // only the second: its parent is unknown here
+        s.write_all(&encode_message(P.magic, "headers", &headers_msg(&[h2]))).unwrap();
+        wait_for(&mut s, "getheaders");
+        assert_eq!(c.htip(), 0);
+        // the answer to our locator: both, and both are ours
+        s.write_all(&encode_message(P.magic, "headers", &headers_msg(&[h1, h2]))).unwrap();
+        assert!(until(Duration::from_secs(5), || c.htip() == 2));
+        relay_end(c, d, hs);
+    }
+
+    #[test]
+    fn a_header_that_misses_its_proof_of_work_closes_the_connection() {
+        let (c, d, hs, mut s) = relay_setup("relay-bad");
+        let (_, h, _) = block_on(&genesis(&c), 4, false);
+        s.write_all(&encode_message(P.magic, "headers", &headers_msg(&[h]))).unwrap();
+        assert!(until(Duration::from_secs(5), || c.net.counts() == (0, 0, 0)), "closed");
+        assert_eq!(c.htip(), 0);
+        relay_end(c, d, hs);
+    }
+
+    #[test]
+    fn a_new_block_that_does_not_come_goes_to_the_downloaders() {
+        let (c, d, hs, mut s) = relay_setup("relay-late");
+        let (_, h, _) = block_on(&genesis(&c), 5, true);
+        s.write_all(&encode_message(P.magic, "headers", &headers_msg(&[h]))).unwrap();
+        wait_for(&mut s, "getdata");
+        // the node never sends it: after RELAY_BLOCK_WAIT the height waits for the downloaders
+        assert!(until(RELAY_BLOCK_WAIT + Duration::from_secs(3), || c.queued() == vec![1]));
+        assert_eq!(c.stored(), 0);
+        relay_end(c, d, hs);
+    }
+
+    #[test]
+    fn a_wrong_block_closes_the_connection_and_its_height_is_asked_again() {
+        let (c, d, hs, mut s) = relay_setup("relay-wrong");
+        let (_, h, mut raw) = block_on(&genesis(&c), 6, true);
+        s.write_all(&encode_message(P.magic, "headers", &headers_msg(&[h]))).unwrap();
+        wait_for(&mut s, "getdata");
+        // same header, another coinbase: the merkle root does not match
+        let n = raw.len();
+        raw[n - 10] ^= 1;
+        s.write_all(&encode_message(P.magic, "block", &raw)).unwrap();
+        assert!(until(Duration::from_secs(5), || c.net.counts() == (0, 0, 0)), "closed");
+        assert!(until(Duration::from_secs(5), || c.queued() == vec![1]));
+        assert_eq!(c.stored(), 0);
+        relay_end(c, d, hs);
+    }
+
+    #[test]
+    fn in_init_announced_headers_are_left_to_the_header_thread() {
+        let (c, d, hs, mut s) = relay_setup("relay-init");
+        c.progress.live.store(false, Ordering::SeqCst);
+        let (_, h, _) = block_on(&genesis(&c), 7, true);
+        s.write_all(&encode_message(P.magic, "headers", &headers_msg(&[h]))).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(c.htip(), 0);
+        assert_eq!(c.net.counts(), (1, 0, 0), "not closed: only not taken");
+        relay_end(c, d, hs);
     }
 }

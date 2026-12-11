@@ -222,7 +222,7 @@ impl Rd<'_> {
 }
 
 /// getheaders / getblocks: (locator, stop)
-fn parse_locator(p: &[u8]) -> Option<(Vec<Hash256>, Hash256)> {
+pub(crate) fn parse_locator(p: &[u8]) -> Option<(Vec<Hash256>, Hash256)> {
     let mut r = Rd { b: p, i: 0 };
     r.take(4)?;
     let n = r.varint()?;
