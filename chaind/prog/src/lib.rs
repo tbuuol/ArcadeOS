@@ -218,6 +218,11 @@ impl Prog for Evm {
     Ok(hex_u128(&s)? as u64)
   }
 
+  fn discard(&self) -> R<()> {
+    let _g = self.guard();
+    now(self.p.brc20_clear_caches()).map_err(err("clear caches"))
+  }
+
   fn reorg(&self, to: u64) -> R<()> {
     let _g = self.guard();
     now(self.p.brc20_reorg(to)).map_err(err("reorg"))
@@ -351,10 +356,24 @@ mod tests {
       e.reorg(2).unwrap();
       assert_eq!((e.latest().unwrap(), e.balance(&pk, "ordi").unwrap()), (2, 300));
       e.finalise(&blk(2, 4), 0).unwrap();
+      // a RAM layer of Ord's LAG (21 blocks, more than the reorg history of 10): dropped back to the last commit
+      for n in 3..24u32 {
+        e.deposit(&pk, "ordi", 1, &blk(n, 0x40 + n as u8), 0, &format!("{:064x}i0", n)).unwrap();
+        e.finalise(&blk(n, 0x40 + n as u8), 1).unwrap();
+      }
+      assert_eq!((e.latest().unwrap(), e.balance(&pk, "ordi").unwrap()), (24, 321));
+      assert!(e.reorg(2).is_err(), "deeper than the reorg history");
+      e.discard().unwrap();
+      assert_eq!((e.latest().unwrap(), e.balance(&pk, "ordi").unwrap()), (2, 300));
+      // and on from there
+      e.finalise(&blk(2, 5), 0).unwrap();
+      e.commit().unwrap();
+      assert_eq!(e.latest().unwrap(), 3);
+      e.finalise(&blk(3, 6), 0).unwrap();
       // no commit: a crash
     }
     let e = Evm::open(&dir, "testnet4", Arc::new(Nothing)).unwrap();
-    assert_eq!((e.latest().unwrap(), e.balance(&pk, "ordi").unwrap()), (2, 300), "back at the last commit");
+    assert_eq!((e.latest().unwrap(), e.balance(&pk, "ordi").unwrap()), (3, 300), "back at the last commit");
     let _ = std::fs::remove_dir_all(&dir);
   }
 }

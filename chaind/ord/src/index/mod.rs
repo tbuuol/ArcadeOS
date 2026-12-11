@@ -24,8 +24,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use store::Store;
 pub use updater::{Heights, BTC_TESTNET4, LTC_MAINNET, LTC_TESTNET, REGTEST};
 
-/// Bestaetigungen, die ein Block auf ltcmain hat, bevor der Ord-Index ihn eintraegt (ohne Rueckweg, Nutzer 2026-12-06)
-pub const LAG: u32 = 6;
+/// Bestaetigungen, die ein Block hat, bevor der Ord-Index ihn auf die Platte eintraegt (ohne Rueckweg, Nutzer 2026-12-06);
+/// 21 seit 2026-12-11 (Nutzer: "reorg cap auf 21 Bloecke fuer ord", nach einem 10-Block-Reorg auf testnet4)
+pub const LAG: u32 = 21;
 
 /// Die Antwort, wenn eine Abfrage in einen Block der RAM-Schicht zeigt, den ein Reorg gerade ersetzt hat
 pub const REORG: &str = "Ord folgt gerade einem Reorg, bitte nochmal fragen";

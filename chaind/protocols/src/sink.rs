@@ -71,7 +71,13 @@ impl ProtocolsSink {
     let Some(p) = self.prog.get() else { return Ok(()) };
     // nothing processed yet: the engine's genesis and the blocks below the start (OPI mines them empty)
     let want = done.map_or(u64::from(self.cfg.start), evm_height);
-    let latest = p.latest()?;
+    let mut latest = p.latest()?;
+    if latest > want {
+      // the RAM layer's blocks were never committed (up to Ord's LAG, more than the EVM's reorg history of 10):
+      // dropped; what is still above is a commit the table never got (a crash in between, at most PROG_CHUNK)
+      p.discard()?;
+      latest = p.latest()?;
+    }
     if latest > want {
       p.reorg(want)?;
     } else if latest < want {

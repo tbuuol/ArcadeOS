@@ -50,6 +50,8 @@ pub trait Prog: Send + Sync {
   fn balance(&self, pkscript: &str, ticker: &str) -> R<u128>;
   /// The EVM's latest finalised block number
   fn latest(&self) -> R<u64>;
+  /// Drop everything not committed: back to the last `commit` (the RAM layer's blocks, however many)
+  fn discard(&self) -> R<()>;
   /// Back to EVM block `to` (at most 10 below the latest)
   fn reorg(&self, to: u64) -> R<()>;
   /// What OPI reads of EVM block `evm_block` after a Bitcoin block (brc20_indexer.rs: debug_getBlockTraceHash and

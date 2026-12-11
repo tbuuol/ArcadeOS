@@ -584,6 +584,8 @@ pub struct Fake {
   /// events of the block being built, then per EVM block
   pending: Mutex<Vec<chaind_protocols::prog::ProgEvent>>,
   blocks: Mutex<Vec<Vec<chaind_protocols::prog::ProgEvent>>>,
+  /// EVM blocks at the last commit
+  committed: Mutex<usize>,
   /// a withdraw more than this fails (the EVM's own rules)
   pub refuse_above: Mutex<u128>,
 }
@@ -595,6 +597,7 @@ impl Default for Fake {
       bal: Mutex::new(Default::default()),
       pending: Mutex::new(Vec::new()),
       blocks: Mutex::new(vec![Vec::new(), Vec::new()]),
+      committed: Mutex::new(2),
       refuse_above: Mutex::new(u128::MAX),
     }
   }
@@ -670,7 +673,13 @@ impl chaind_protocols::prog::Prog for Fake {
   fn latest(&self) -> Result<u64, String> {
     Ok(self.blocks.lock().unwrap().len() as u64 - 1)
   }
+  fn discard(&self) -> Result<(), String> {
+    let n = *self.committed.lock().unwrap();
+    self.blocks.lock().unwrap().truncate(n);
+    Ok(())
+  }
   fn reorg(&self, to: u64) -> Result<(), String> {
+    assert!(self.latest()? - to <= 10, "the EVM takes back at most 10 blocks");
     self.blocks.lock().unwrap().truncate(to as usize + 1);
     Ok(())
   }
@@ -680,6 +689,7 @@ impl chaind_protocols::prog::Prog for Fake {
     Ok((format!("{evm_block:064x}"), ev))
   }
   fn commit(&self) -> Result<(), String> {
+    *self.committed.lock().unwrap() = self.blocks.lock().unwrap().len();
     Ok(())
   }
 }
