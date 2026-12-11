@@ -22,7 +22,7 @@ use chaind_core::sink::BlockSource;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use store::Store;
-pub use updater::{Heights, LTC_MAINNET, REGTEST};
+pub use updater::{Heights, LTC_MAINNET, LTC_TESTNET, REGTEST};
 
 /// Bestaetigungen, die ein Block auf ltcmain hat, bevor der Ord-Index ihn eintraegt (ohne Rueckweg, Nutzer 2026-12-06)
 pub const LAG: u32 = 6;
@@ -109,7 +109,25 @@ impl OrdSink {
   pub fn db(&self) -> Result<&(Env, Store), String> {
     self.db.get().ok_or_else(|| "ord: Tabellen nicht offen".to_string())
   }
+
+  /// Der eigene Ord-Index (Schritt 4 des Index-Neubaus, eigene DB ord.rocks): einen Block mit eigenen Betraegen
+  /// eintragen (updater::index_block_own), dazu die erreichte Hoehe und die Kennung des Blocks
+  pub fn connect_own(&self, w: &mut RwTxn, block: &Block, height: u32, id: [u8; 32], lookup: updater::Lookup) -> Result<(), String> {
+    let (_, store) = self.db()?;
+    updater::index_block_own(store, w, self.heights, self.sats, self.runes, block, height, lookup)?;
+    store.put_raw(w, &entry::key::done(), &height.to_be_bytes())?;
+    store.put_raw(w, DONE_ID, &id)
+  }
+
+  /// Die Kennung des zuletzt eingetragenen Blocks (eigener Ord-Index; None = keiner oder der Sink im Index-Durchgang)
+  pub fn done_id(&self, r: &chaind_core::kv::RoTxn) -> Result<Option<[u8; 32]>, String> {
+    let (_, store) = self.db()?;
+    Ok(store.get(r, DONE_ID)?.and_then(|v| v.try_into().ok()))
+  }
 }
+
+/// Schluessel der Kennung zu `done` (eigener Ord-Index); die Vorsilbe `x` hat sonst keine Art
+const DONE_ID: &[u8] = b"xdone-id";
 
 impl BlockSink for OrdSink {
   fn name(&self) -> &'static str {

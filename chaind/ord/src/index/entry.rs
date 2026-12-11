@@ -430,6 +430,13 @@ pub mod key {
     k(b'z', &[&sat.to_be_bytes(), &seq.to_be_bytes()])
   }
   /// Der letzte eingetragene Block (BlockSink::done)
+  /// Schritt 4 des Index-Neubaus (eigener Ord-Index, eigene Betraege): `w` + Outpoint -> Betrag u64 BE + Peg-out 0/1;
+  /// ohne Sat-Index fuer jeden ausgebbaren Ausgang, mit Sat-Index nur wo keine Sat-Ranges stehen (Betrag 0, Peg-outs
+  /// der HogEx). Beim Ausgeben geloescht.
+  pub fn value(o: &OutPoint) -> Vec<u8> {
+    [&[b'w'][..], &o.store()].concat()
+  }
+
   pub fn done() -> Vec<u8> {
     k(b'H', &[])
   }

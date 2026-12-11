@@ -11,6 +11,7 @@ pub use index::{run, Index, BUFFER_MAX};
 mod owner;
 mod swapwatch;
 pub mod txindex;
+pub mod ordrun;
 pub use swapwatch::SwapWatch;
 
 use arcade_chain::params::{ChainParams, BITCOIN_MAIN, BITCOIN_TEST4, LITECOIN_MAIN, LITECOIN_TEST};
@@ -56,21 +57,24 @@ impl ChainModule for Ltc {
             "ltcregtest" => Some(&chaind_omni::params::OMNILITE_LTCREGTEST),
             _ => None,
         };
-        // Ordinals on ltcmain: everything ord does (inscriptions, runes, sat index; the address index is chaind's addr
-        // table) plus ord20-indexer's protocols with profile standard (LTC-20, .ltc, .litemap)
+        // Ordinals on ltcmain and (test bed, user 2026-12-11) ltctest: everything ord does (inscriptions, runes, sat
+        // index; the address index is chaind's addr table) plus ord20-indexer's protocols with profile standard (LTC-20,
+        // .ltc, .litemap). Since step 4 of the index rebuild an index of its own (ordrun: ord.rocks, its own thread),
+        // no longer a sink in the coin index's pass.
         let mut ord = None;
         let mut proto = None;
-        if chain == "ltcmain" {
-            let s = Arc::new(ord_mainnet());
+        let ord_net = match chain {
+            "ltcmain" => Some((chaind_ord::index::LTC_MAINNET, chaind_ord::runes::Network::Bitcoin, chaind_protocols::LTC_MAINNET)),
+            "ltctest" => Some((chaind_ord::index::LTC_TESTNET, chaind_ord::runes::Network::Testnet, chaind_protocols::LTC_TESTNET)),
+            _ => None,
+        };
+        if let Some((heights, network, cfg)) = ord_net {
+            let s = Arc::new(ord_sink(heights, network));
             // die Verweise des Ord-Index (Hoehe, Position) werden beim Abfragen aus den Rohbloecken zu txids
             s.set_blocks(Box::new(OwnBlocks(view.clone())));
-            sinks.push(s.clone());
             // LTC-20, .ltc, .litemap from the Ordinals movement log (chaind-protocols, MIT, spec 2026-12-07): right after
-            // the Ordinals sink (it reads the log ord wrote for the same block), same lag, own table and done height; an
-            // empty table catches up by itself.
-            let p = Arc::new(ProtocolsSink::new(chaind_protocols::LTC_MAINNET, s.clone()));
-            sinks.push(p.clone());
-            proto = Some(p);
+            // each Ord block in the same thread and database
+            proto = Some(Arc::new(ProtocolsSink::new(cfg, s.clone())));
             ord = Some(s);
         }
         let sink = omni.map(|net| omni_for(net, &mut sinks));
@@ -79,12 +83,10 @@ impl ChainModule for Ltc {
     }
 }
 
-/// The Ordinals sink of ltcmain (ord-litecoin mainnet heights, ord --index-runes --index-sats),
-/// LAG blocks behind the index and without undo (user 2026-12-06)
-fn ord_mainnet() -> OrdSink {
-    OrdSink::with_runes(chaind_ord::index::LTC_MAINNET, chaind_ord::runes::Network::Bitcoin)
-        .with_sats()
-        .with_lag(chaind_ord::index::LAG)
+/// The Ordinals index of ltcmain/ltctest (ord-litecoin heights, ord --index-runes --index-sats), LAG blocks behind the
+/// coin index and without undo (user 2026-12-06)
+fn ord_sink(heights: chaind_ord::index::Heights, network: chaind_ord::runes::Network) -> OrdSink {
+    OrdSink::with_runes(heights, network).with_sats().with_lag(chaind_ord::index::LAG)
 }
 
 /// chaind chain module: Bitcoin, `btcmain` (since 2026-12-07) and `btctest` (testnet4, user 2026-12-01: "tBTC").
@@ -158,6 +160,12 @@ fn start_index_with(
     let name = format!("{}-idx", view.chain);
     // the transaction index (as Core's txindex=1): its own database and thread, behind the coin index
     let tx = Arc::new(txindex::TxIndex::open(&view.dir)?);
+    // Ord on its own (step 4): its database first (the RPC reads it), then its thread behind coin index and txindex
+    if let Some(o) = &ord {
+        ordrun::open(&view, o, proto.as_deref())?;
+        let (v, o, p, i, t) = (view.clone(), o.clone(), proto.clone(), idx.clone(), tx.clone());
+        handles.push(std::thread::Builder::new().name(format!("{}-ord", view.chain)).spawn(move || ordrun::run(v, o, p, i, t)).map_err(|e| e.to_string())?);
+    }
     let rpc = Arc::new(LtcRpc { view: view.clone(), idx: idx.clone(), omni, ord, proto, swap, tx: Some(tx.clone()), started: SystemTime::now() });
     let idx_for_coins = idx.clone();
     let (tx_view, tx_idx) = (view.clone(), idx.clone());
@@ -323,7 +331,13 @@ struct OrdView<'a>(&'a LtcRpc);
 impl chaind_ord::rpc::OrdChain for OrdView<'_> {
     fn ready(&self) -> Result<(), RpcError> {
         // as getaddresscoins: only Live and caught up (plan step 10.4: no partial states during a rebuild)
-        self.0.ready()
+        self.0.ready()?;
+        // and Ord itself (its own thread since step 4): at most one block more behind than its LAG
+        let (tip, at) = (self.tip(), self.0.idx.indexed());
+        if tip + chaind_ord::index::LAG + 1 < at {
+            return Err((-28, format!("Ord is catching up: at block {tip}, the coin index at {at}")));
+        }
+        Ok(())
     }
     /// the block the Ord index holds (it runs LAG blocks behind the index, without undo)
     fn tip(&self) -> u32 {
@@ -335,7 +349,8 @@ impl chaind_ord::rpc::OrdChain for OrdView<'_> {
     fn chain(&self) -> &'static str {
         match self.0.view.chain.as_str() {
             "ltcmain" => "mainnet",
-            "ltctest" => "testnet4",
+            // ord-litecoin Chain::Testnet (rune rules Network::Testnet)
+            "ltctest" => "testnet",
             _ => "regtest",
         }
     }
@@ -751,7 +766,7 @@ mod tests {
         let open = |n: &str| {
             let d = std::env::temp_dir().join(format!("chaind-ltc-buffer-{n}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&d);
-            let ord = Arc::new(ord_mainnet());
+            let ord = Arc::new(ord_sink(chaind_ord::index::LTC_MAINNET, chaind_ord::runes::Network::Bitcoin));
             let proto = Arc::new(ProtocolsSink::new(chaind_protocols::LTC_MAINNET, ord.clone()));
             let omni = Arc::new(OmniSink::new(&chaind_omni::params::OMNILITE_LTC));
             (index::Index::open_with(&d, vec![ord, proto, omni]).unwrap(), d)
@@ -834,7 +849,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         let progress = Arc::new(Progress::default());
         let view = mainnet_view(&d, progress.clone());
-        let ord = Arc::new(ord_mainnet());
+        let ord = Arc::new(ord_sink(chaind_ord::index::LTC_MAINNET, chaind_ord::runes::Network::Bitcoin));
         assert!(ord.has_rune_index() && ord.has_sat_index());
         let omni = Arc::new(OmniSink::new(&chaind_omni::params::OMNILITE_LTC));
         let proto = Arc::new(ProtocolsSink::new(chaind_protocols::LTC_MAINNET, ord.clone()));
@@ -885,7 +900,7 @@ mod tests {
             idx.set_indexed(&mut w, 2_900_000).unwrap();
             w.commit().unwrap();
         }
-        let ord: Arc<dyn chaind_core::sink::BlockSink> = Arc::new(ord_mainnet());
+        let ord: Arc<dyn chaind_core::sink::BlockSink> = Arc::new(ord_sink(chaind_ord::index::LTC_MAINNET, chaind_ord::runes::Network::Bitcoin));
         let omni: Arc<dyn chaind_core::sink::BlockSink> = Arc::new(OmniSink::new(&chaind_omni::params::OMNILITE_LTC));
         for s in [ord.clone(), omni.clone()] {
             let err = index::Index::open_with(&d, vec![s.clone()]).err().unwrap();
@@ -903,7 +918,7 @@ mod tests {
         }
         // the sinks hold the database open, and it opens only once at a time
         drop((ord, omni));
-        let ord2: Arc<dyn chaind_core::sink::BlockSink> = Arc::new(ord_mainnet());
+        let ord2: Arc<dyn chaind_core::sink::BlockSink> = Arc::new(ord_sink(chaind_ord::index::LTC_MAINNET, chaind_ord::runes::Network::Bitcoin));
         let omni2: Arc<dyn chaind_core::sink::BlockSink> = Arc::new(OmniSink::new(&chaind_omni::params::OMNILITE_LTC));
         assert!(index::Index::open_with(&d, vec![ord2, omni2]).is_ok());
         let _ = std::fs::remove_dir_all(&d);

@@ -4,7 +4,9 @@
 //! `addr` was owner -> outpoint|value|height (duplicates) and is one key now: compared as that key. `ids` and `undo` keep
 //! a different number of blocks: compared where both have one. Omni has its own database since step 3 (omni.rocks next
 //! to index.rocks): its tables are compared with those in the LMDB index, once it is at the same block (its own `!d`
-//! left out). The Omni list (`omnilist`) has no counterpart: only counted.
+//! left out). The Omni list (`omnilist`) has no counterpart: only counted. Ord has its own database since step 4
+//! (ord.rocks): compared where the LMDB index has the same table (ltcmain; without Ord's own `w` and `x` entries),
+//! otherwise only counted (tLTC had no Ord before).
 use chaind_core::kv;
 use heed::types::Bytes;
 use heed::{Database, EnvFlags, EnvOpenOptions, RoTxn};
@@ -117,6 +119,22 @@ fn main() {
                 let inew = t.iter(r).unwrap().map(|x| x.unwrap()).filter(|(k, _)| !(name == "omni" && k == b"!d"));
                 let (n, diff) = compare(&name, old_rows(o, &ro, &name), inew);
                 println!("omni.rocks {name}: {n} entries, {diff} differ, {} MB on disk", e.disk_bytes(&name) >> 20);
+                bad += diff;
+            }
+        }
+        let ord_dir = Path::new(&a[2]).with_file_name("ord.rocks");
+        if ord_dir.exists() {
+            let e = kv::Env::open_read_only(&ord_dir).expect("ord rocksdb");
+            let r = e.read_txn().unwrap();
+            for name in e.tables() {
+                let t = e.open_table(&name).unwrap();
+                let Some(o) = table(&name) else {
+                    println!("ord.rocks {name}: {} entries (no counterpart), {} MB on disk", t.len(&r).unwrap(), e.disk_bytes(&name) >> 20);
+                    continue;
+                };
+                let inew = t.iter(&r).unwrap().map(|x| x.unwrap()).filter(|(k, _)| !(name == "ord" && (k[0] == b'w' || k[0] == b'x')));
+                let (n, diff) = compare(&name, old_rows(o, &ro, &name), inew);
+                println!("ord.rocks {name}: {n} entries, {diff} differ, {} MB on disk", e.disk_bytes(&name) >> 20);
                 bad += diff;
             }
         }

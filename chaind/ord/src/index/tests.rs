@@ -208,10 +208,19 @@ pub struct Context {
   chain: Chain,
   /// Plan Schritt 10.2: so viele Bloecke liegen die Koepfe vor dem Index (gesetzte Bloecke ohne Rueckweg)
   ahead: std::cell::Cell<u32>,
+  /// Schritt 4 des Index-Neubaus: derselbe Ord-Index mit eigenen Betraegen (OrdSink::connect_own, eigene DB) laeuft
+  /// jedem Test hinterher; am Ende muss er Eintrag fuer Eintrag gleich sein (ohne `w` und `x`, die es nur dort gibt)
+  shadow: (Arc<OrdSink>, chaind_core::kv::Env),
+  shadow_done: std::cell::Cell<u32>,
+  /// eine Reorg unter den Schatten-Stand: kein Vergleich (Ord hat keinen Rueckweg)
+  tainted: std::cell::Cell<bool>,
 }
 
 impl Drop for Context {
   fn drop(&mut self) {
+    if !std::thread::panicking() && !self.tainted.get() {
+      self.shadow_compare();
+    }
     self.progress.stop.store(true, Ordering::SeqCst);
     self.progress.wake();
     if let Some(t) = self.run.take() {
@@ -246,6 +255,19 @@ impl Context {
       false => ord.with_lag(lag),
     };
     let ord = Arc::new(ord);
+    let shadow = {
+      let o = match runes {
+        Some(network) => OrdSink::with_runes(heights, network),
+        None => OrdSink::new(heights),
+      };
+      let o = Arc::new(if sats { o.with_sats() } else { o });
+      std::fs::create_dir_all(dir.join("shadow")).unwrap();
+      let env = chaind_core::kv::Env::open(&dir.join("shadow")).unwrap();
+      let mut w = env.write_txn().unwrap();
+      o.open(&env, &mut w).unwrap();
+      w.commit().unwrap();
+      (o, env)
+    };
     // wie ltcmain (Schritt 9): Omni (hier OmniLite-Regtest) laeuft im selben Durchlauf mit
     let omni = Arc::new(chaind_omni::state::OmniSink::new(&chaind_omni::params::OMNILITE_LTCREGTEST));
     let i = Arc::new(Index::open_with(&dir, vec![ord.clone() as Arc<dyn BlockSink>, omni as Arc<dyn BlockSink>]).unwrap());
@@ -280,6 +302,49 @@ impl Context {
       chain: Chain::Regtest,
       addresses: false,
       ahead: std::cell::Cell::new(0),
+      shadow,
+      shadow_done: std::cell::Cell::new(0),
+      tainted: std::cell::Cell::new(false),
+    }
+  }
+
+  /// Der Schatten-Index (eigene Betraege) bis dorthin, wo der Ord-Index steht
+  fn shadow_sync(&self) {
+    let target = {
+      let (env, _) = self.ord.db().unwrap();
+      let r = env.read_txn().unwrap();
+      self.ord.done(&r).unwrap()
+    };
+    let (o, env) = &self.shadow;
+    let state = self.state.borrow();
+    // Skript und Hoehe einer ausgegebenen Muenze (wie im Betrieb ueber den txindex)
+    let lookup = |txid: &Txid, vout: u32| -> Result<Option<(Vec<u8>, u32)>, String> {
+      Ok(state.blocks.iter().enumerate().find_map(|(h, txs)| {
+        txs.iter().find(|t| &t.txid.0 == txid).and_then(|t| t.outputs.get(vout as usize)).map(|o| (o.script_pubkey.clone(), h as u32))
+      }))
+    };
+    for h in self.shadow_done.get() + 1..=target {
+      let b = StoreBlocks(&self.store).block(h).unwrap();
+      let mut w = env.write_txn().unwrap();
+      o.connect_own(&mut w, &b, h, self.store.id_at(h).unwrap().0, &lookup).unwrap_or_else(|e| panic!("Schatten-Index, Block {h}: {e}"));
+      w.commit().unwrap();
+      self.shadow_done.set(h);
+    }
+  }
+
+  /// Ord-Index (Muenzen aus dem chaind-Index) und Schatten-Index (eigene Betraege) Eintrag fuer Eintrag
+  fn shadow_compare(&self) {
+    self.shadow_sync();
+    let (env, store) = self.ord.db().unwrap();
+    let main = store.all(&env.read_txn().unwrap()).unwrap();
+    let (o, senv) = &self.shadow;
+    let own = o.db().unwrap().1.all(&senv.read_txn().unwrap()).unwrap();
+    let own: Vec<_> = own.into_iter().filter(|(k, _)| k[0] != b'w' && k[0] != b'x').collect();
+    if main != own {
+      let a: std::collections::BTreeMap<_, _> = main.iter().cloned().collect();
+      let b: std::collections::BTreeMap<_, _> = own.iter().cloned().collect();
+      let diff: Vec<_> = a.keys().chain(b.keys()).collect::<std::collections::BTreeSet<_>>().into_iter().filter(|k| a.get(*k) != b.get(*k)).take(5).map(|k| (k.clone(), a.get(k).cloned(), b.get(k).cloned())).collect();
+      panic!("Schatten-Index (eigene Betraege) weicht ab: {} gegen {} Eintraege, zuerst {diff:02x?}", main.len(), own.len());
     }
   }
 
@@ -405,6 +470,9 @@ impl Context {
     self.progress.stored.store(h, Ordering::SeqCst);
     assert!(self.wait_index(h), "der Index kam nicht ueber Block {h}");
     self.state.borrow_mut().blocks.push(b.txs.clone());
+    if !self.tainted.get() {
+      self.shadow_sync();
+    }
     b
   }
 
@@ -415,6 +483,9 @@ impl Context {
     self.progress.stored.store(h, Ordering::SeqCst);
     assert!(self.wait_index(h), "Reorg auf {h}");
     self.state.borrow_mut().blocks.pop();
+    if self.shadow_done.get() > h {
+      self.tainted.set(true);
+    }
   }
 
   fn wait_index(&self, h: u32) -> bool {

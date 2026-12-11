@@ -38,3 +38,5 @@ pub struct Config {
 
 /// Litecoin mainnet (spec: replay floor 2 424 429, jubilee 2 608 704)
 pub const LTC_MAINNET: Config = Config { start: 2_424_429, jubilee: 2_608_704, network: "main", network_report: "Mainnet" };
+/// Litecoin testnet (user 2026-12-11, test bed): ord-litecoin's first inscription and jubilee heights of Chain::Testnet
+pub const LTC_TESTNET: Config = Config { start: 2_669_127, jubilee: 3_096_576, network: "test", network_report: "Testnet" };
