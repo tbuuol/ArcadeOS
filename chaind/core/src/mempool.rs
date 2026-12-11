@@ -18,8 +18,10 @@ use std::collections::HashMap;
 /// The minimum fee per 1000 bytes: 0.001 coins, as chaind 0.1 had it. A chain's conf may set `min_fee_per_kb` (what the
 /// coin's own nodes relay is the coin's own rule; a fee below theirs only means the transaction waits).
 pub const DEFAULT_MIN_FEE_PER_KB: u64 = 100_000;
-/// The largest transaction taken (Core's standardness limit is 100 kvB).
-pub const MAX_TX_BYTES: usize = 100_000;
+/// The largest transaction taken: Core's MAX_STANDARD_TX_WEIGHT (400,000 weight units = 100 kvB). Weight = size without
+/// witness x 3 + full size, so witness data (inscriptions) counts a quarter (until 2026-12-11 the full size was held
+/// against 100,000 bytes: a reveal over 100 kB was refused with tx-size although Core relays it).
+pub const MAX_TX_WEIGHT: usize = 400_000;
 /// Why a transaction is refused whose coin is not there: unknown (yet) or spent.
 pub const MISSING: &str = "bad-txns-inputs-missingorspent";
 /// Transactions set aside at most, and for how long (Core: DEFAULT_MAX_ORPHAN_TRANSACTIONS, ORPHAN_TX_EXPIRE_TIME).
@@ -150,7 +152,7 @@ impl Mempool {
         if tx.inputs.is_empty() || tx.outputs.is_empty() {
             return Err("bad-txns-vin-empty / vout-empty".into());
         }
-        if raw.len() > MAX_TX_BYTES {
+        if tx.encode_legacy().len() * 3 + raw.len() > MAX_TX_WEIGHT {
             return Err("tx-size".into());
         }
         if self.txs.contains_key(&tx.txid) {
@@ -359,6 +361,40 @@ mod tests {
         let t = Tx::parse(&raw).unwrap();
         mp.block_connected(&[t]);
         assert!(!mp.txs.contains_key(&id));
+    }
+
+    /// Size is weight (Core MAX_STANDARD_TX_WEIGHT): a 150 kB witness (an inscription's reveal) is taken, the same
+    /// bytes without witness are not
+    #[test]
+    fn size_is_weight_witness_counts_a_quarter() {
+        let (mut mp, mut coins, p) = setup();
+        // P2WSH coin whose script drops 300 items and leaves OP_TRUE
+        let script: Vec<u8> = std::iter::repeat_n(0x6d, 150).chain([0x51]).collect();
+        let spk: Vec<u8> = [&[0x00, 0x20][..], &arcade_chain::hash::sha256(&script)].concat();
+        coins.0.insert(outkey(&Hash256([3; 32]), 0), Coin { value: 10_000_000, height: 10, coinbase: false, pegout: false, script: spk });
+        let base = tx(&[(Hash256([3; 32]), 0)], &[(5_000_000, vec![0x51])]);
+        let mut raw = base[..4].to_vec();
+        raw.extend([0x00, 0x01]);
+        raw.extend(&base[4..base.len() - 4]);
+        raw.extend([0xfd, 0x2d, 0x01]); // 301 items
+        for _ in 0..300 {
+            raw.extend([0xfd, 0xf4, 0x01]);
+            raw.extend([7u8; 500]);
+        }
+        raw.push(script.len() as u8);
+        raw.extend(&script);
+        raw.extend(0u32.to_le_bytes());
+        assert!(raw.len() > 150_000);
+        mp.accept(p, &raw, &coins).unwrap();
+        // 110 kB in the base part (an output script that big) weighs 440,000: refused
+        let mut big = tx(&[(Hash256([1; 32]), 0)], &[(9_000_000, vec![0x51])]);
+        let n = big.len();
+        big.truncate(n - 4 - 1 - 1); // drop output script (len + OP_TRUE) and locktime
+        big.extend([0xfe]);
+        big.extend(110_000u32.to_le_bytes());
+        big.extend(vec![0x51; 110_000]);
+        big.extend(0u32.to_le_bytes());
+        assert_eq!(mp.accept(p, &big, &coins).unwrap_err(), "tx-size");
     }
 
     #[test]
