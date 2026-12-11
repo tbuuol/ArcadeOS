@@ -78,7 +78,12 @@ fn b1_tag_prefixes_and_four_bytes() {
   for want in ["\"protocol_tag\":\"brc-20\"", "\"ticker_bytes\":[4,5,6]", "\"suffix\":\".bitmap\"", "\"all_domains\":true"] {
     assert!(all.contains(want), "{want} missing in {all}");
   }
-  for not in ["\"ltc-20\"", "\".ltc\"", "\".litemap\"", "unicode-16"] {
+  for want in ["\"id\":\"brc20\"", "\"id\":\"sns\"", "\"id\":\"bitmap\""] {
+    assert!(all.contains(want), "{want} missing in {all}");
+  }
+  let e = c.ok("brc20_events", json!({"address": "tb1qqyqszqgpqyqszqgpqyqszqgpqyqszqgpw0yxjz", "ticker": "ordi"})).to_string();
+  assert!(e.contains("\"protocol\":\"brc20\"") && e.contains("\"event_id\":\"brc20:"), "{e}");
+  for not in ["\"ltc-20\"", "\".ltc\"", "\".litemap\"", "unicode-16", "\"ltc20\"", "ltc_names", "litemaps"] {
     assert!(!all.contains(not), "{not} in {all}");
   }
 }

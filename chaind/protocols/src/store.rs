@@ -309,19 +309,28 @@ impl Plugin {
     }
   }
 
+  /// The plugin's name in entries, event ids and state output. Bitcoin (user 2026-12-11): brc20 / sns / bitmap, as its
+  /// RPC prefixes; Litecoin unchanged
   pub fn id(self) -> &'static str {
-    match self {
-      Plugin::Litemaps => "litemaps",
-      Plugin::Ltc20 => "ltc20",
-      Plugin::Names => "ltc_names",
+    match (crate::chain(), self) {
+      (crate::Chain::Bitcoin, Plugin::Litemaps) => "bitmap",
+      (crate::Chain::Bitcoin, Plugin::Ltc20) => "brc20",
+      (crate::Chain::Bitcoin, Plugin::Names) => "sns",
+      (_, Plugin::Litemaps) => "litemaps",
+      (_, Plugin::Ltc20) => "ltc20",
+      (_, Plugin::Names) => "ltc_names",
     }
   }
 
+  /// A plugin by name: this chain's names, and on Bitcoin also the Litecoin ones (asked before the rename)
   pub fn by_id(id: &str) -> Option<Plugin> {
-    match id {
-      "litemaps" => Some(Plugin::Litemaps),
-      "ltc20" => Some(Plugin::Ltc20),
-      "ltc_names" | "ltc-names" => Some(Plugin::Names),
+    match (crate::chain(), id) {
+      (crate::Chain::Bitcoin, "bitmap") => Some(Plugin::Litemaps),
+      (crate::Chain::Bitcoin, "brc20") => Some(Plugin::Ltc20),
+      (crate::Chain::Bitcoin, "sns") => Some(Plugin::Names),
+      (_, "litemaps") => Some(Plugin::Litemaps),
+      (_, "ltc20") => Some(Plugin::Ltc20),
+      (_, "ltc_names" | "ltc-names") => Some(Plugin::Names),
       _ => None,
     }
   }

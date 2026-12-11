@@ -1014,7 +1014,7 @@ fn search(rd: &Rd, q: &Q, p: Plugin) -> Res {
   }
   let next = if more { hits.last().and_then(|r| r.claimed_height).map(|h| h.to_string()) } else { None };
   Ok(json!({"prefix": prefix, "limit": limit, "has_more": more, "next_after": next,
-    "litemaps": hits.iter().map(map_view).collect::<Vec<_>>()}))
+    (Plugin::Litemaps.id()): hits.iter().map(map_view).collect::<Vec<_>>()}))
 }
 
 fn ticker_view(t: &Token, tip: u32, prog_holders: u64) -> Value {
@@ -1249,7 +1249,7 @@ fn status(sink: &ProtocolsSink, chain: &dyn ProtoChain, r: &RoTxn, db: &Db, done
       "database_rows": {"state": rows, "blocks": 0, "undo": 0, "metadata": 0, "owners": 0, "owner_ids": 0,
         "activity_events": 0, "activity_lookups": 0, "total": rows},
       "storage_format": "chaind-lmdb",
-      "activity": {"version": 1, "live_from_height": start, "token_backfill_complete": true, "completed_token_plugins": ["ltc20"]},
+      "activity": {"version": 1, "live_from_height": start, "token_backfill_complete": true, "completed_token_plugins": [Plugin::Ltc20.id()]},
       "initial_sync": null,
     },
     "runtime": {"phase": phase, "source_tip": source_tip, "source_online": true, "last_error": null, "last_reorg_depth": 0},
