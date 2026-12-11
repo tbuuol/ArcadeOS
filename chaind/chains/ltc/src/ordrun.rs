@@ -85,8 +85,14 @@ pub fn run(view: ChainView, ord: Arc<OrdSink>, proto: Option<Arc<ProtocolsSink>>
             again(format!("block {done} is not on the best chain any more; Ord has no undo: delete ord.rocks to rebuild Ord alone"));
             continue;
         }
-        // the protocols catch up from Ord's movement log (a fresh table, after a reset)
-        if let Some(p) = &proto {
+        let top = idx.indexed().min(tx.done().0);
+        let target = top.saturating_sub(ord.lag());
+        // with BRC2.0's EVM (user 2026-12-11): while Ord is more than PROG_CHUNK blocks behind its target it runs alone
+        // in big pieces (the EVM would hold it to PROG_CHUNK blocks per write); the protocols catch up from the
+        // movement log afterwards, in PROG_CHUNK steps
+        let ord_alone = proto.as_ref().is_some_and(|p| p.prog().is_some() && target > done + chaind_protocols::sink::PROG_CHUNK);
+        // the protocols catch up from Ord's movement log (a fresh table, after a reset, after Ord ran alone)
+        if let Some(p) = proto.as_ref().filter(|_| !ord_alone) {
             let step = || -> Result<bool, String> {
                 let mut w = env.write_txn().map_err(|e| e.to_string())?;
                 let more = p.pending_work(&mut w, &blocks, done)?;
@@ -108,8 +114,6 @@ pub fn run(view: ChainView, ord: Arc<OrdSink>, proto: Option<Arc<ProtocolsSink>>
                 }
             }
         }
-        let top = idx.indexed().min(tx.done().0);
-        let target = top.saturating_sub(ord.lag());
         if done >= target {
             // on disk at tip - LAG: the blocks above it into the RAM layer (user 2026-12-11: Ord up to the tip), built
             // again when the disk, the top or the chain under it changed
@@ -146,14 +150,16 @@ pub fn run(view: ChainView, ord: Arc<OrdSink>, proto: Option<Arc<ProtocolsSink>>
         let t0 = Instant::now();
         let bulk = target - done > PIECE;
         // with BRC2.0's EVM: pieces of at most PROG_CHUNK blocks (its commit comes first, see the sink)
-        let piece_max = proto.as_ref().map_or(PIECE, |p| p.chunk().min(PIECE));
+        // (Ord alone: the protocols are left out of the piece, they catch up afterwards)
+        let with_proto = proto.as_ref().filter(|_| !ord_alone);
+        let piece_max = with_proto.map_or(PIECE, |p| p.chunk().min(PIECE));
         let piece = || -> Result<(u32, usize), String> {
             let mut w = env.write_txn().map_err(|e| e.to_string())?;
             if bulk {
                 ord.buffer_begin();
             }
             let (mut h, mut n) = (done, 0usize);
-            if let Some(p) = &proto {
+            if let Some(p) = with_proto {
                 // a RAM layer may have run blocks above the disk in the EVM
                 p.prog_to_table(&w)?;
             }
@@ -162,7 +168,7 @@ pub fn run(view: ChainView, ord: Arc<OrdSink>, proto: Option<Arc<ProtocolsSink>>
                 let (Some(id), Some(raw)) = (view.id_at(next), view.block(next)) else { break };
                 let b = Block::parse_with(&raw, &view.params.format).map_err(|e| format!("block {next} does not parse: {e}"))?;
                 ord.connect_own(&mut w, &b, next, id.0, &lookup).map_err(|e| format!("block {next}: {e}"))?;
-                if let Some(p) = &proto {
+                if let Some(p) = with_proto {
                     p.connect(&mut w, &b, next, &[]).map_err(|e| format!("block {next}: {e}"))?;
                 }
                 n += b.txs.len();
@@ -175,7 +181,7 @@ pub fn run(view: ChainView, ord: Arc<OrdSink>, proto: Option<Arc<ProtocolsSink>>
                 if ord.layer_top().is_some_and(|t| h > t) {
                     ord.set_layer(None);
                 }
-                if let Some(p) = &proto {
+                if let Some(p) = with_proto {
                     p.prog_commit()?;
                 }
                 w.commit().map_err(|e| e.to_string())?;
