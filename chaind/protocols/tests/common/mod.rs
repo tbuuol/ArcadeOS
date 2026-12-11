@@ -185,7 +185,7 @@ impl Context {
     let tag = format!("proto{}", N.fetch_add(1, Ordering::SeqCst));
     let dir = std::env::temp_dir().join(format!("chaind-protocols-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let ord = Arc::new(OrdSink::new(Heights { first_inscription: 0, jubilee }));
+    let ord = Arc::new(OrdSink::new(Heights { first_inscription: 0, jubilee, coin: chaind_ord::sat::Coin::Litecoin }));
     let proto = Arc::new(ProtocolsSink::new(config(jubilee), ord.clone()));
     let mut sinks: Vec<Arc<dyn BlockSink>> = vec![ord.clone(), proto.clone()];
     let late = late.then(|| Arc::new(ProtocolsSink::new(config(jubilee), ord.clone()).with_table("protocols_late").dormant()));

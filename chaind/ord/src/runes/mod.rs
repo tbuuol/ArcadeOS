@@ -50,6 +50,17 @@ pub enum Network {
   Regtest,
 }
 
+impl Network {
+  /// Bloecke zwischen zwei Halbierungen dieses Netzes, fuer die Freischaltung der Runen-Namen: Testnet4 ist bei uns
+  /// Bitcoin testnet4 (ord: rust-bitcoin 210.000, Nutzer 2026-12-11), die anderen sind ord-litecoin's (840.000)
+  pub fn halving(self) -> u32 {
+    match self {
+      Network::Testnet4 => 210_000,
+      _ => SUBSIDY_HALVING_INTERVAL,
+    }
+  }
+}
+
 /// Opcodes wie rust-bitcoin `opcodes::all` (als Byte)
 pub mod opcodes {
   pub type Opcode = u8;

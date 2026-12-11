@@ -10,7 +10,8 @@ mod index;
 pub use index::{run, Index, BUFFER_MAX};
 mod owner;
 mod swapwatch;
-pub mod txindex;
+/// the transaction index lives in the core since 2026-12-11 (Kotia has one too); here under its old name
+pub use chaind_core::txindex;
 pub mod ordrun;
 pub use swapwatch::SwapWatch;
 
@@ -83,8 +84,8 @@ impl ChainModule for Ltc {
     }
 }
 
-/// The Ordinals index of ltcmain/ltctest (ord-litecoin heights, ord --index-runes --index-sats), LAG blocks behind the
-/// coin index and without undo (user 2026-12-06)
+/// The Ordinals index of ltcmain/ltctest (ord-litecoin heights) and btctest (ord's), ord --index-runes --index-sats, LAG
+/// blocks behind the coin index and without undo (user 2026-12-06)
 fn ord_sink(heights: chaind_ord::index::Heights, network: chaind_ord::runes::Network) -> OrdSink {
     OrdSink::with_runes(heights, network).with_sats().with_lag(chaind_ord::index::LAG)
 }
@@ -111,11 +112,25 @@ impl ChainModule for Btc {
     }
 
     fn start(&self, chain: &str, view: ChainView, _conf: &ChainConf) -> Result<ModuleRun, String> {
-        // Omni runs in the index pass, for now only on regtest (testnet4 and Litecoin follow in later steps of the plan)
+        // Omni: on the local regtest and on testnet4 (our own open Omni from block 164,000, user 2026-12-02; switched on
+        // 2026-12-11 with the parameters as they are, OMNI_BTCTEST4)
         let mut sinks: Vec<Arc<dyn chaind_core::sink::BlockSink>> = Vec::new();
-        let sink = (chain == "btcregtest").then(|| omni_for(&chaind_omni::params::OMNI_BTCREGTEST, &mut sinks));
+        let omni = match chain {
+            "btcregtest" => Some(&chaind_omni::params::OMNI_BTCREGTEST),
+            "btctest" => Some(&chaind_omni::params::OMNI_BTCTEST4),
+            _ => None,
+        };
+        let sink = omni.map(|net| omni_for(net, &mut sinks));
+        // Ordinals on testnet4 (user 2026-12-11), as ord does it for Bitcoin: inscriptions from block 0 (jubilee 0),
+        // runes (Network::Testnet4: from block 0, Bitcoin's halving for the name unlocks) and the sat index with
+        // Bitcoin's sats (Heights::coin). No LTC-20/.ltc/.litemap: those are Litecoin's.
+        let ord = (chain == "btctest").then(|| {
+            let s = Arc::new(ord_sink(chaind_ord::index::BTC_TESTNET4, chaind_ord::runes::Network::Testnet4));
+            s.set_blocks(Box::new(OwnBlocks(view.clone())));
+            s
+        });
         let swap = swapwatch_for(chain, &view, &mut sinks)?;
-        start_index_with(view, sinks, sink, None, None, swap)
+        start_index_with(view, sinks, sink, ord, None, swap)
     }
 }
 
@@ -169,7 +184,7 @@ fn start_index_with(
     let rpc = Arc::new(LtcRpc { view: view.clone(), idx: idx.clone(), omni, ord, proto, swap, tx: Some(tx.clone()), started: SystemTime::now() });
     let idx_for_coins = idx.clone();
     let (tx_view, tx_idx) = (view.clone(), idx.clone());
-    let t = std::thread::Builder::new().name(format!("{}-tx", view.chain)).spawn(move || txindex::run(tx_view, tx, move || tx_idx.indexed())).map_err(|e| e.to_string())?;
+    let t = std::thread::Builder::new().name(format!("{}-tx", view.chain)).spawn(move || txindex::run(tx_view, tx, index::UNDO_KEEP, move || tx_idx.indexed())).map_err(|e| e.to_string())?;
     let h = std::thread::Builder::new().name(name).spawn(move || index::run(view, idx)).map_err(|e| e.to_string())?;
     handles.extend([h, t]);
     Ok(ModuleRun { handles, rpc: Some(rpc), coins: Some(Arc::new(index::Coins(idx_for_coins))) })
@@ -226,7 +241,7 @@ impl ChainRpc for LtcRpc {
     fn call(&self, method: &str, p: &[Value]) -> Option<Result<Value, RpcError>> {
         match method {
             "getaddresscoins" => Some(self.address_coins(p)),
-            "getrawtransaction" => Some(self.raw_transaction(p)),
+            "getrawtransaction" => Some(chaind_core::txindex::getrawtransaction(&self.view, self.tx.as_deref(), p)),
             "watchaddress" | "unwatchaddress" | "getspender" => {
                 let swap = self.swap.as_ref()?;
                 Some(match method {
@@ -351,6 +366,8 @@ impl chaind_ord::rpc::OrdChain for OrdView<'_> {
             "ltcmain" => "mainnet",
             // ord-litecoin Chain::Testnet (rune rules Network::Testnet)
             "ltctest" => "testnet",
+            // ord Chain::Testnet4 (rune rules Network::Testnet4, user 2026-12-11)
+            "btctest" => "testnet4",
             _ => "regtest",
         }
     }
@@ -492,32 +509,6 @@ impl LtcRpc {
         })
     }
 
-    /// getrawtransaction <txid> [height]: from the mempool, else from the block at `height` of the active chain, else
-    /// (no height) where the txindex says, checked in that block: {"hex", "height": h | null}
-    fn raw_transaction(&self, p: &[Value]) -> Result<Value, RpcError> {
-        let txid = p.first().and_then(Value::as_str).and_then(|s| arcade_chain::Hash256::from_hex(s).ok()).ok_or((-8, "txid (hex) [height]".to_string()))?;
-        let height = match p.get(1) {
-            None | Some(Value::Null) => None,
-            Some(v) => Some(v.as_u64().and_then(|h| u32::try_from(h).ok()).ok_or((-8, "height: a block height".to_string()))?),
-        };
-        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
-        if let Some(t) = self.view.mempool.lock().unwrap().txs.get(&txid) {
-            return Ok(json!({"hex": hex(&t.tx.raw), "height": null}));
-        }
-        let v = &self.view;
-        let Some(h) = height else {
-            let tx = self.tx.as_ref().ok_or_else(|| (-5, format!("No such mempool transaction {} (a confirmed one needs its block height)", txid.to_hex())))?;
-            let block = |h: u32| v.block(h).and_then(|raw| arcade_chain::Block::parse_with(&raw, &v.params.format).ok());
-            return match tx.find(&txid, &block).map_err(|e| (-1, e))? {
-                Some((h, _, t)) => Ok(json!({"hex": hex(&t.raw), "height": h})),
-                None => Err((-5, format!("No such mempool or blockchain transaction {} (the txindex is at block {})", txid.to_hex(), tx.done().0))),
-            };
-        };
-        let not_found = || (-5, format!("No such mempool transaction {} nor in that block", txid.to_hex()));
-        let b = v.block(h).and_then(|raw| arcade_chain::Block::parse_with(&raw, &v.params.format).ok()).ok_or_else(|| (-5, format!("Block {h} is not on disk")))?;
-        let t = b.txs.iter().find(|t| t.txid == txid).ok_or_else(not_found)?;
-        Ok(json!({"hex": hex(&t.raw), "height": h}))
-    }
 }
 
 #[cfg(test)]

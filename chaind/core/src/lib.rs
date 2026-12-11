@@ -34,5 +34,6 @@ pub mod sink;
 pub mod slot;
 pub mod store;
 pub mod sync;
+pub mod txindex;
 
 pub use module::{ChainModule, ChainView, Stage};

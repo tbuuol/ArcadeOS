@@ -4,6 +4,7 @@ use super::*;
 pub struct Epoch(pub u32);
 
 impl Epoch {
+  /// Litecoin (ord-litecoin); der Code nimmt `starting_sats()` des laufenden Netzes, diese Tabelle prueft die Tests
   pub const STARTING_SATS: [Sat; 34] = [
     Sat(0),
     Sat(4200000000000000),
@@ -51,13 +52,13 @@ impl Epoch {
   }
 
   pub fn starting_sat(self) -> Sat {
-    *Self::STARTING_SATS
+    *starting_sats()
       .get(usize::try_from(self.0).unwrap())
-      .unwrap_or_else(|| Self::STARTING_SATS.last().unwrap())
+      .unwrap_or_else(|| starting_sats().last().unwrap())
   }
 
   pub fn starting_height(self) -> Height {
-    Height(self.0 * SUBSIDY_HALVING_INTERVAL)
+    Height(self.0 * halving())
   }
 }
 
@@ -68,82 +69,16 @@ impl PartialEq<u32> for Epoch {
 }
 
 impl From<Sat> for Epoch {
+  /// ord: die Kette `if sat < STARTING_SATS[1] .. [33]`, hier als Schleife ueber die Tabelle des Netzes
   fn from(sat: Sat) -> Self {
-    if sat < Self::STARTING_SATS[1] {
-      Epoch(0)
-    } else if sat < Self::STARTING_SATS[2] {
-      Epoch(1)
-    } else if sat < Self::STARTING_SATS[3] {
-      Epoch(2)
-    } else if sat < Self::STARTING_SATS[4] {
-      Epoch(3)
-    } else if sat < Self::STARTING_SATS[5] {
-      Epoch(4)
-    } else if sat < Self::STARTING_SATS[6] {
-      Epoch(5)
-    } else if sat < Self::STARTING_SATS[7] {
-      Epoch(6)
-    } else if sat < Self::STARTING_SATS[8] {
-      Epoch(7)
-    } else if sat < Self::STARTING_SATS[9] {
-      Epoch(8)
-    } else if sat < Self::STARTING_SATS[10] {
-      Epoch(9)
-    } else if sat < Self::STARTING_SATS[11] {
-      Epoch(10)
-    } else if sat < Self::STARTING_SATS[12] {
-      Epoch(11)
-    } else if sat < Self::STARTING_SATS[13] {
-      Epoch(12)
-    } else if sat < Self::STARTING_SATS[14] {
-      Epoch(13)
-    } else if sat < Self::STARTING_SATS[15] {
-      Epoch(14)
-    } else if sat < Self::STARTING_SATS[16] {
-      Epoch(15)
-    } else if sat < Self::STARTING_SATS[17] {
-      Epoch(16)
-    } else if sat < Self::STARTING_SATS[18] {
-      Epoch(17)
-    } else if sat < Self::STARTING_SATS[19] {
-      Epoch(18)
-    } else if sat < Self::STARTING_SATS[20] {
-      Epoch(19)
-    } else if sat < Self::STARTING_SATS[21] {
-      Epoch(20)
-    } else if sat < Self::STARTING_SATS[22] {
-      Epoch(21)
-    } else if sat < Self::STARTING_SATS[23] {
-      Epoch(22)
-    } else if sat < Self::STARTING_SATS[24] {
-      Epoch(23)
-    } else if sat < Self::STARTING_SATS[25] {
-      Epoch(24)
-    } else if sat < Self::STARTING_SATS[26] {
-      Epoch(25)
-    } else if sat < Self::STARTING_SATS[27] {
-      Epoch(26)
-    } else if sat < Self::STARTING_SATS[28] {
-      Epoch(27)
-    } else if sat < Self::STARTING_SATS[29] {
-      Epoch(28)
-    } else if sat < Self::STARTING_SATS[30] {
-      Epoch(29)
-    } else if sat < Self::STARTING_SATS[31] {
-      Epoch(30)
-    } else if sat < Self::STARTING_SATS[32] {
-      Epoch(31)
-    } else if sat < Self::STARTING_SATS[33] {
-      Epoch(32)
-    } else {
-      Epoch(33)
-    }
+    let t = starting_sats();
+    (1..34).find(|&i| sat < t[i]).map(|i| Epoch(i as u32 - 1)).unwrap_or(Epoch(33))
   }
 }
 
 impl From<Height> for Epoch {
   fn from(height: Height) -> Self {
-    Self(height.0 / SUBSIDY_HALVING_INTERVAL)
+    Self(height.0 / halving())
   }
 }
 

@@ -23,6 +23,7 @@ use arcade_chain::{Block, Tx};
 use super::rune_updater::RuneUpdater;
 use crate::runes::{Network, Rune, Transaction};
 use chaind_core::mempool::Coin;
+use crate::sat::{coin, with_coin, Coin as SatCoin};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 type R<T> = Result<T, String>;
@@ -606,19 +607,23 @@ impl InscriptionUpdater<'_, '_, '_> {
   }
 }
 
-/// Die Hoehen der Kette (ord Chain::first_inscription_height / jubilee_height)
+/// Die Hoehen der Kette (ord Chain::first_inscription_height / jubilee_height) und ihr Netz (Sats, Genesis-Block:
+/// sat::Coin; seit 2026-12-11, Ord auch auf tBTC)
 #[derive(Debug, Clone, Copy)]
 pub struct Heights {
   pub first_inscription: u32,
   pub jubilee: u32,
+  pub coin: SatCoin,
 }
 
 /// LTC mainnet (ord-litecoin chain.rs)
-pub const LTC_MAINNET: Heights = Heights { first_inscription: 2_424_429, jubilee: 2_608_704 };
+pub const LTC_MAINNET: Heights = Heights { first_inscription: 2_424_429, jubilee: 2_608_704, coin: SatCoin::Litecoin };
 /// LTC testnet (ord-litecoin chain.rs, Chain::Testnet; user 2026-12-11: Ord on tLTC as test bed)
-pub const LTC_TESTNET: Heights = Heights { first_inscription: 2_669_127, jubilee: 3_096_576 };
+pub const LTC_TESTNET: Heights = Heights { first_inscription: 2_669_127, jubilee: 3_096_576, coin: SatCoin::Litecoin };
+/// Bitcoin testnet4 (ord chain.rs Chain::Testnet4: first_inscription_height 0, jubilee_height 0; user 2026-12-11)
+pub const BTC_TESTNET4: Heights = Heights { first_inscription: 0, jubilee: 0, coin: SatCoin::Bitcoin };
 /// Regtest (ord's Tests: integration_test -> erste Inscription 0, Jubilee 110)
-pub const REGTEST: Heights = Heights { first_inscription: 0, jubilee: 110 };
+pub const REGTEST: Heights = Heights { first_inscription: 0, jubilee: 110, coin: SatCoin::Litecoin };
 
 /// Ausgang mit seiner Inscriptions-Liste schreiben (ord: utxo_cache.insert + commit: OUTPOINT_TO_UTXO_ENTRY und
 /// SEQUENCE_NUMBER_TO_SATPOINT); leere Listen werden nicht gespeichert
@@ -685,8 +690,23 @@ pub fn index_block_own(
   index_block_with(store, w, heights, sats, runes, block, height, &Inputs::Own(lookup))
 }
 
+/// Ein Block mit den Sats des Netzes der Kette (Heights::coin): alles darunter rechnet in diesem Thread mit ihnen
 #[allow(clippy::too_many_arguments)]
 fn index_block_with(
+  store: &Store,
+  w: &mut chaind_core::kv::RwTxn,
+  heights: Heights,
+  sats: bool,
+  runes: Option<Network>,
+  block: &Block,
+  height: u32,
+  inputs: &Inputs,
+) -> R<()> {
+  with_coin(heights.coin, || index_block_body(store, w, heights, sats, runes, block, height, inputs))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn index_block_body(
   store: &Store,
   w: &mut chaind_core::kv::RwTxn,
   heights: Heights,
@@ -725,13 +745,20 @@ fn put_value(b: &mut Batch, outpoint: &OutPoint, value: u64, pegout: bool) -> R<
   b.put(&key::value(outpoint), &v)
 }
 
-/// Der echte Litecoin-Genesis-Block (mainnet; testnet und regtest haben dieselbe Coinbase), wie ord ihn aus
+/// Der echte Litecoin-Genesis-Block (mainnet; testnet und regtest haben dieselbe Coinbase) und der von Bitcoin testnet4
+/// (rust-bitcoin genesis_block(Testnet4), Hash 00000000da84f2ba..f043), wie ord ihn aus
 /// chain.genesis_block() nimmt
 const GENESIS_BLOCK: &str = include_str!("genesis.hex");
+const GENESIS_BLOCK_TESTNET4: &str = include_str!("genesis-testnet4.hex");
 
-/// Der Litecoin-Genesis-Block (ord: Chain::genesis_block), Kopf von mainnet
+/// Der Genesis-Block des Netzes dieses Threads (ord: Chain::genesis_block): Litecoin (Kopf von mainnet) oder, mit Sats
+/// von Bitcoin, testnet4 (die einzige Bitcoin-Kette mit Ord)
 pub fn genesis_block() -> Block {
-  let raw = hex_decode(GENESIS_BLOCK.trim()).expect("genesis.hex");
+  let hex = match coin() {
+    SatCoin::Litecoin => GENESIS_BLOCK,
+    SatCoin::Bitcoin => GENESIS_BLOCK_TESTNET4,
+  };
+  let raw = hex_decode(hex.trim()).expect("genesis.hex");
   let header = arcade_chain::Header::parse(raw[..80].try_into().unwrap());
   // ein Tx-Zaehler-Byte (1), dann die Coinbase
   let coinbase = Tx::parse(&raw[81..]).expect("Genesis-Coinbase");
@@ -748,7 +775,7 @@ fn hex_decode(s: &str) -> Option<Vec<u8>> {
 /// ord liest Block 0 mit; chaind traegt ab Block 1 ein. Mit Sat-Index traegt der Sink Block 0 beim Anlegen selbst ein
 /// (Coinbase [0, 50 LTC) an den Genesis-Coinbase-Ausgang; die Inscriptions-Seite ab Hoehe 0 auf Regtest).
 pub fn index_genesis(store: &Store, w: &mut chaind_core::kv::RwTxn, heights: Heights) -> R<()> {
-  index_block(store, w, heights, true, None, &genesis_block(), 0, &[Vec::new()])?;
+  with_coin(heights.coin, || index_block(store, w, heights, true, None, &genesis_block(), 0, &[Vec::new()]))?;
   Ok(())
 }
 
@@ -1147,4 +1174,23 @@ fn index_transaction_sats(
   leftover_sat_ranges.extend(input_sat_ranges_iter.flatten());
 
   Ok(())
+}
+
+/// Der Genesis-Block von Bitcoin testnet4 (tBTC mit Sat-Index, 2026-12-11)
+#[cfg(test)]
+mod genesis_testnet4 {
+  use super::*;
+
+  #[test]
+  fn is_the_one_of_the_chain() {
+    let b = with_coin(SatCoin::Bitcoin, genesis_block);
+    let raw = hex_decode(GENESIS_BLOCK_TESTNET4.trim()).unwrap();
+    let id = arcade_chain::pow::pow_hash(arcade_chain::pow::PowAlgo::Sha256d, raw[..80].try_into().unwrap());
+    assert_eq!(id.to_hex(), "00000000da84f2bafbbc53dee25a72ae507ff4914b867c565be350b0da8bf043");
+    assert_eq!(b.header.time, 1_714_777_860);
+    assert_eq!(b.txs.len(), 1);
+    assert_eq!(b.txs[0].outputs[0].value, 50 * crate::sat::COIN_VALUE);
+    // without with_coin still Litecoin's
+    assert_ne!(genesis_block().header.time, 1_714_777_860);
+  }
 }

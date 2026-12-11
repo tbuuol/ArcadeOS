@@ -121,7 +121,8 @@ pub fn call(sink: &OrdSink, chain: &dyn OrdChain, method: &str, p: &[Value]) -> 
   if !METHODS.contains(&method) {
     return None;
   }
-  Some(chain.ready().and_then(|_| dispatch(sink, chain, method, p)))
+  // die Sats des Netzes der Kette (Litecoin oder, auf tBTC, Bitcoin) fuer alles in diesem Aufruf
+  Some(crate::sat::with_coin(sink.coin(), || chain.ready().and_then(|_| dispatch(sink, chain, method, p))))
 }
 
 fn dispatch(sink: &OrdSink, chain: &dyn OrdChain, method: &str, p: &[Value]) -> Res {

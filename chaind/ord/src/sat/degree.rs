@@ -22,8 +22,8 @@ impl From<Sat> for Degree {
   fn from(sat: Sat) -> Self {
     let height = sat.height().n();
     Degree {
-      hour: height / (CYCLE_EPOCHS * SUBSIDY_HALVING_INTERVAL),
-      minute: height % SUBSIDY_HALVING_INTERVAL,
+      hour: height / (cycle_epochs() * halving()),
+      minute: height % halving(),
       second: height % DIFFCHANGE_INTERVAL,
       third: sat.third(),
     }

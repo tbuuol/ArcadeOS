@@ -3,10 +3,15 @@ use super::*;
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Ord, PartialOrd)]
 pub struct Sat(pub u64);
 
-/// Litecoin: Scrypt-Hash des 80-Byte-Kopfs (ord-litecoin `proof_of_work_hash`), interne Byte-Reihenfolge
+/// Der PoW-Hash des 80-Byte-Kopfs (ord `proof_of_work_hash`), interne Byte-Reihenfolge: Litecoin Scrypt (ord-litecoin),
+/// Bitcoin doppeltes SHA-256 (ord)
 /// (wie `BlockHash::to_byte_array`)
 fn proof_of_work_hash(header80: &[u8; 80]) -> [u8; 32] {
-  arcade_chain::pow::pow_hash(arcade_chain::pow::PowAlgo::Scrypt, header80).0
+  let algo = match coin() {
+    Coin::Litecoin => arcade_chain::pow::PowAlgo::Scrypt,
+    Coin::Bitcoin => arcade_chain::pow::PowAlgo::Sha256d,
+  };
+  arcade_chain::pow::pow_hash(algo, header80).0
 }
 
 /// Ziel aus dem `bits`-Feld des Kopfs, little-endian (wie rust-bitcoin `Header::target().to_le_bytes()`)
@@ -19,6 +24,7 @@ fn target_le(header80: &[u8; 80]) -> [u8; 32] {
 }
 
 impl Sat {
+  /// Litecoin (ord-litecoin); der Code nimmt `last()` und `supply()` des laufenden Netzes, diese pruefen die Tests
   pub const LAST: Self = Self(Self::SUPPLY - 1);
   pub const SUPPLY: u64 = 8399999990760000;
 
@@ -62,7 +68,7 @@ impl Sat {
   }
 
   pub fn cycle(self) -> u32 {
-    Epoch::from(self).0 / CYCLE_EPOCHS
+    Epoch::from(self).0 / cycle_epochs()
   }
 
   pub fn nineball(self) -> bool {
@@ -82,14 +88,14 @@ impl Sat {
   }
 
   pub fn percentile(self) -> String {
-    let approximate = format!("{}%", (self.0 as f64 / Self::LAST.0 as f64) * 100.0);
+    let approximate = format!("{}%", (self.0 as f64 / last().0 as f64) * 100.0);
     if Self::from_percentile(&approximate).is_ok_and(|sat| sat == self) {
       return approximate;
     }
 
     // Sixteen fractional percentage digits distinguish every Litecoin sat.
     let scale = 10u128.pow(16);
-    let last = u128::from(Self::LAST.0);
+    let last = u128::from(last().0);
     let percentage = (u128::from(self.0) * 100 * scale + last / 2) / last;
     let fraction = format!("{:016}", percentage % scale);
     let fraction = fraction.trim_end_matches('0');
@@ -143,7 +149,7 @@ impl Sat {
   }
 
   pub fn name(self) -> String {
-    let mut x = Self::SUPPLY - self.0;
+    let mut x = supply() - self.0;
     let mut name = String::new();
     while x > 0 {
       name.push(
@@ -190,14 +196,14 @@ impl Sat {
       match c {
         'a'..='z' => {
           x = x * 26 + c as u64 - 'a' as u64 + 1;
-          if x > Self::SUPPLY {
+          if x > supply() {
             return Err(ErrorKind::NameRange.error(s));
           }
         }
         _ => return Err(ErrorKind::NameCharacter.error(s)),
       }
     }
-    Ok(Sat(Self::SUPPLY - x))
+    Ok(Sat(supply() - x))
   }
 
   fn from_degree(degree: &str) -> Result<Self, Error> {
@@ -217,7 +223,7 @@ impl Sat {
       .parse::<u32>()
       .map_err(|source| ErrorKind::ParseInt { source }.error(degree))?;
 
-    if epoch_offset >= SUBSIDY_HALVING_INTERVAL {
+    if epoch_offset >= halving() {
       return Err(ErrorKind::EpochOffset.error(degree));
     }
 
@@ -233,33 +239,34 @@ impl Sat {
       return Err(ErrorKind::PeriodOffset.error(degree));
     }
 
-    let cycle_start_epoch = cycle_number * CYCLE_EPOCHS;
+    let cycle_start_epoch = cycle_number * cycle_epochs();
 
-    const HALVING_INCREMENT: u64 = (SUBSIDY_HALVING_INTERVAL % DIFFCHANGE_INTERVAL / 2) as u64;
+    let halving_increment: u64 = (halving() % DIFFCHANGE_INTERVAL / 2) as u64;
 
     // For valid degrees the relationship between epoch_offset and period_offset
     // will decrement by 672 every halving.
-    let relationship = period_offset + SUBSIDY_HALVING_INTERVAL * CYCLE_EPOCHS - epoch_offset;
+    let relationship = period_offset + halving() * cycle_epochs() - epoch_offset;
 
     #[allow(clippy::cast_possible_truncation)]
-    if !relationship.is_multiple_of(HALVING_INCREMENT as u32) {
+    if !relationship.is_multiple_of(halving_increment as u32) {
       return Err(ErrorKind::EpochPeriodMismatch.error(degree));
     }
 
     #[allow(clippy::cast_possible_truncation)]
     let mut epochs_since_cycle_start =
-      relationship % DIFFCHANGE_INTERVAL / HALVING_INCREMENT as u32;
+      relationship % DIFFCHANGE_INTERVAL / halving_increment as u32;
 
-    // Remap epoch since cycle start due to negative relationship on Litcoin
-    if epochs_since_cycle_start == 2 {
+    // Remap epoch since cycle start due to negative relationship on Litcoin (ord-litecoin only; Bitcoin's ord has no
+    // remap)
+    if coin() == Coin::Litecoin && epochs_since_cycle_start == 2 {
       epochs_since_cycle_start = 1;
-    } else if epochs_since_cycle_start == 1 {
+    } else if coin() == Coin::Litecoin && epochs_since_cycle_start == 1 {
       epochs_since_cycle_start = 2;
     }
 
     let epoch = cycle_start_epoch + epochs_since_cycle_start;
 
-    let height = Height(epoch * SUBSIDY_HALVING_INTERVAL + epoch_offset);
+    let height = Height(epoch * halving() + epoch_offset);
 
     let (block_offset, rest) = match rest.split_once('‴') {
       Some((block_offset, rest)) => (
@@ -351,7 +358,7 @@ impl Sat {
       return Err(ErrorKind::Percentile.error(percentile_string));
     }
 
-    let n = (numerator * u128::from(Self::LAST.0) + denominator / 2) / denominator;
+    let n = (numerator * u128::from(last().0) + denominator / 2) / denominator;
     Ok(Sat(n.try_into().unwrap()))
   }
 }
@@ -466,7 +473,7 @@ impl FromStr for Sat {
         s.parse()
           .map_err(|source| ErrorKind::ParseInt { source }.error(s))?,
       );
-      if sat > Self::LAST {
+      if sat > last() {
         Err(ErrorKind::IntegerRange.error(s))
       } else {
         Ok(sat)

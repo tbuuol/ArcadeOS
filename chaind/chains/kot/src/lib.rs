@@ -3,7 +3,8 @@
 //! What is Kotia's own and not the core's: its parameters (`arcade-chain`'s `KOTIA_MAIN`), its index run (the UTXO set
 //! grouped by address, the stake modifier of every block, and Kotia's rules: proof of work and proof of stake mixed
 //! from the start, only stake after block 1,000,000; `index.rs`, `kotia.rs`, taken over from chaind-old) and the RPC
-//! methods that read that index (`getaddresscoins`). The module never touches the network: it reads the raw blocks the
+//! methods that read that index (`getaddresscoins`), and the transaction index of the core (`getrawtransaction`, user
+//! 2026-12-11). The module never touches the network: it reads the raw blocks the
 //! core has put on disk, and it indexes only from stage Live on.
 //!
 //! The wallet (`wallet.rs`, stage C) answers Kotia Core's wallet calls when the chain's conf names a key file
@@ -67,7 +68,12 @@ impl ChainModule for Kot {
             };
             handles.push(std::thread::Builder::new().name(format!("{}-stake", view.chain)).spawn(move || s.run()).map_err(|e| e.to_string())?);
         }
-        let rpc = Arc::new(KotRpc { view: view.clone(), idx: idx.clone(), wallet, stake: stake_state });
+        // the transaction index (as Core's txindex=1, user 2026-12-11): its own database and thread behind the coin
+        // index, as on Litecoin; staking and wallet never wait for it
+        let tx = Arc::new(chaind_core::txindex::TxIndex::open(&view.dir)?);
+        let (tx_view, tx_idx, tx_t) = (view.clone(), idx.clone(), tx.clone());
+        handles.push(std::thread::Builder::new().name(format!("{}-tx", view.chain)).spawn(move || chaind_core::txindex::run(tx_view, tx_t, index::UNDO_KEEP, move || tx_idx.indexed())).map_err(|e| e.to_string())?);
+        let rpc = Arc::new(KotRpc { view: view.clone(), idx: idx.clone(), wallet, stake: stake_state, tx });
         let idx_for_coins = idx.clone();
         handles.push(std::thread::Builder::new().name(name).spawn(move || index::run(view, idx)).map_err(|e| e.to_string())?);
         Ok(ModuleRun { handles, rpc: Some(rpc), coins: Some(Arc::new(index::Coins(idx_for_coins))) })
@@ -80,6 +86,7 @@ struct KotRpc {
     idx: Arc<index::Index>,
     wallet: Option<Arc<wallet::Wallet>>,
     stake: Arc<std::sync::Mutex<stake::StakeState>>,
+    tx: Arc<chaind_core::txindex::TxIndex>,
 }
 
 impl ChainRpc for KotRpc {
@@ -87,14 +94,16 @@ impl ChainRpc for KotRpc {
         match method {
             "getaddresscoins" => Some(self.address_coins(p)),
             "getstakinginfo" => Some(Ok(stake::stakinginfo(&self.view, &self.idx, Some(&self.stake)))),
+            "getrawtransaction" => Some(chaind_core::txindex::getrawtransaction(&self.view, Some(&self.tx), p)),
             _ => self.wallet.as_ref().and_then(|w| wallet::call(&self.view, &self.idx, w, method, p)),
         }
     }
 
-    /// For the box's other services on the share port (no cookie, reads only): the coins of an address, nothing else.
+    /// For the box's other services on the share port (no cookie, reads only): the coins of an address and a
+    /// transaction (as on Litecoin; user 2026-12-11).
     /// The arcade page shows the balance on this chain with it (2026-12-01).
     fn shared(&self) -> &'static [&'static str] {
-        &["getaddresscoins"]
+        &["getaddresscoins", "getrawtransaction"]
     }
 }
 

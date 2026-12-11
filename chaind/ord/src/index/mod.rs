@@ -22,7 +22,7 @@ use chaind_core::sink::BlockSource;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use store::Store;
-pub use updater::{Heights, LTC_MAINNET, LTC_TESTNET, REGTEST};
+pub use updater::{Heights, BTC_TESTNET4, LTC_MAINNET, LTC_TESTNET, REGTEST};
 
 /// Bestaetigungen, die ein Block auf ltcmain hat, bevor der Ord-Index ihn eintraegt (ohne Rueckweg, Nutzer 2026-12-06)
 pub const LAG: u32 = 6;
@@ -86,7 +86,7 @@ impl OrdSink {
       None => {
         let block = if height == 0 {
           // ord liest Block 0 mit, chaind beginnt bei 1
-          updater::genesis_block()
+          crate::sat::with_coin(self.heights.coin, updater::genesis_block)
         } else {
           self.blocks.get().ok_or("ord: keine Rohbloecke")?.block(height).ok_or_else(|| format!("ord: Block {height} fehlt"))?
         };
@@ -100,6 +100,11 @@ impl OrdSink {
       }
     };
     txids.get(pos as usize).copied().ok_or_else(|| format!("ord: Block {height} hat keine Tx {pos}"))
+  }
+
+  /// Das Netz der Sats dieser Kette (Heights::coin): die RPC rechnet damit (rpc::call)
+  pub fn coin(&self) -> crate::sat::Coin {
+    self.heights.coin
   }
 
   pub fn has_sat_index(&self) -> bool {
@@ -204,5 +209,30 @@ impl BlockSink for OrdSink {
   fn done(&self, r: &chaind_core::kv::RoTxn) -> Result<u32, String> {
     let (_, store) = self.db()?;
     Ok(store.get(r, &entry::key::done())?.map(|v| u32::from_be_bytes(v.as_slice().try_into().unwrap_or_default())).unwrap_or(0))
+  }
+}
+
+/// tBTC (2026-12-11): ein frischer Sat-Index von Bitcoin testnet4 legt Block 0 mit Bitcoin's Sats an
+#[cfg(test)]
+mod testnet4 {
+  use super::*;
+
+  #[test]
+  fn a_fresh_sat_index_gives_the_genesis_coinbase_the_first_50_btc() {
+    let dir = std::env::temp_dir().join(format!("chaind-ord-testnet4-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ord = OrdSink::with_runes(BTC_TESTNET4, Network::Testnet4).with_sats().with_lag(LAG);
+    assert_eq!(ord.coin(), crate::sat::Coin::Bitcoin);
+    let env = Env::open(&dir).unwrap();
+    let mut w = env.write_txn().unwrap();
+    ord.open(&env, &mut w).unwrap();
+    w.commit().unwrap();
+    let coinbase = crate::sat::with_coin(ord.coin(), updater::genesis_block).txs[0].txid.0;
+    let list = ord.list(entry::OutPoint { txid: coinbase, vout: 0 }, true).unwrap();
+    assert_eq!(list, Some(vec![(0, 50 * crate::sat::COIN_VALUE)]));
+    // Block 0 is Bitcoin's: its coinbase is testnet4's, not Litecoin's
+    assert_ne!(coinbase, updater::genesis_block().txs[0].txid.0);
+    let _ = std::fs::remove_dir_all(&dir);
   }
 }

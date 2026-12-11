@@ -12,8 +12,9 @@
 //! block a reorg took away is the same: the block now at that height does not hold the transaction.
 
 use arcade_chain::{Block, Hash256, Tx};
-use chaind_core::kv::{Env, Table};
-use chaind_core::ChainView;
+use crate::kv::{Env, Table};
+use crate::ChainView;
+use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -22,8 +23,6 @@ use std::time::{Duration, Instant};
 const PIECE: usize = 4_000_000;
 /// the longest a commit waits for more keys
 const PIECE_TIME: Duration = Duration::from_secs(30);
-/// blocks made again after a reorg (as many as the coin index keeps for one)
-const BACK: u32 = crate::index::UNDO_KEEP;
 
 pub struct TxIndex {
     env: Env,
@@ -61,8 +60,8 @@ impl TxIndex {
 
     /// The blocks `from..` as one commit: their transactions' keys, sorted, and the new height. `blocks` are in height
     /// order and follow on the height it holds.
-    pub(crate) fn add(&self, from: u32, blocks: &[Block]) -> Result<(), String> {
-        let e = |x: chaind_core::kv::Error| x.to_string();
+    pub fn add(&self, from: u32, blocks: &[Block]) -> Result<(), String> {
+        let e = |x: crate::kv::Error| x.to_string();
         let mut keys: Vec<([u8; 16], Option<Box<[u8]>>)> = Vec::new();
         for (i, b) in blocks.iter().enumerate() {
             let h = from + i as u32;
@@ -79,7 +78,7 @@ impl TxIndex {
 
     /// Back to a height (a reorg): the blocks above it come again. Their keys stay; a lookup checks the block.
     fn back_to(&self, h: u32, id: Option<Hash256>) -> Result<(), String> {
-        let e = |x: chaind_core::kv::Error| x.to_string();
+        let e = |x: crate::kv::Error| x.to_string();
         let mut w = self.env.write_txn().map_err(e)?;
         self.meta.put(&mut w, b"done", &h.to_be_bytes()).map_err(e)?;
         match id {
@@ -114,9 +113,37 @@ impl TxIndex {
     }
 }
 
-/// The thread: follows the coin index (`indexed`), never ahead of it
-pub fn run(view: ChainView, tx: Arc<TxIndex>, indexed: impl Fn() -> u32) {
-    let say = |s: &str| chaind_core::log::log(&view.chain, &format!("txindex: {s}"));
+/// getrawtransaction <txid> [height]: from the mempool, else from the block at `height` of the active chain, else
+/// (no height) where the txindex says, checked in that block: {"hex", "height": h | null}
+pub fn getrawtransaction(view: &ChainView, tx: Option<&TxIndex>, p: &[Value]) -> Result<Value, crate::module::RpcError> {
+    let txid = p.first().and_then(Value::as_str).and_then(|s| arcade_chain::Hash256::from_hex(s).ok()).ok_or((-8, "txid (hex) [height]".to_string()))?;
+    let height = match p.get(1) {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_u64().and_then(|h| u32::try_from(h).ok()).ok_or((-8, "height: a block height".to_string()))?),
+    };
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    if let Some(t) = view.mempool.lock().unwrap().txs.get(&txid) {
+        return Ok(json!({"hex": hex(&t.tx.raw), "height": null}));
+    }
+    let v = view;
+    let Some(h) = height else {
+        let tx = tx.ok_or_else(|| (-5, format!("No such mempool transaction {} (a confirmed one needs its block height)", txid.to_hex())))?;
+        let block = |h: u32| v.block(h).and_then(|raw| arcade_chain::Block::parse_with(&raw, &v.params.format).ok());
+        return match tx.find(&txid, &block).map_err(|e| (-1, e))? {
+            Some((h, _, t)) => Ok(json!({"hex": hex(&t.raw), "height": h})),
+            None => Err((-5, format!("No such mempool or blockchain transaction {} (the txindex is at block {})", txid.to_hex(), tx.done().0))),
+        };
+    };
+    let not_found = || (-5, format!("No such mempool transaction {} nor in that block", txid.to_hex()));
+    let b = v.block(h).and_then(|raw| arcade_chain::Block::parse_with(&raw, &v.params.format).ok()).ok_or_else(|| (-5, format!("Block {h} is not on disk")))?;
+    let t = b.txs.iter().find(|t| t.txid == txid).ok_or_else(not_found)?;
+    Ok(json!({"hex": hex(&t.raw), "height": h}))
+}
+
+/// The thread: follows the coin index (`indexed`), never ahead of it. `back`: the blocks it makes again after a
+/// reorg (as many as the chain module's coin index keeps for one).
+pub fn run(view: ChainView, tx: Arc<TxIndex>, back: u32, indexed: impl Fn() -> u32) {
+    let say = |s: &str| crate::log::log(&view.chain, &format!("txindex: {s}"));
     let parse = |h: u32| -> Result<Block, String> {
         let raw = view.block(h).ok_or_else(|| format!("block {h} is not on disk"))?;
         Block::parse_with(&raw, &view.params.format).map_err(|e| format!("block {h} does not parse: {e}"))
@@ -130,7 +157,7 @@ pub fn run(view: ChainView, tx: Arc<TxIndex>, indexed: impl Fn() -> u32) {
         view.index_at("txindex", done, 0);
         // a reorg: the block it holds last is not the best chain's any more
         if done > 0 && id.is_some() && view.id_at(done).map(|x| x.0) != id {
-            let to = done.saturating_sub(BACK);
+            let to = done.saturating_sub(back);
             say(&format!("block {done} is not on the best chain: back to {to}"));
             if let Err(e) = tx.back_to(to, view.id_at(to)) {
                 view.index_error("txindex", Some(format!("cannot go back: {e}")));

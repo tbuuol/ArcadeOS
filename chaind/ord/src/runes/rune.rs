@@ -10,7 +10,14 @@ impl Rune {
 
   const UNLOCKED: usize = 12;
 
+  /// Litecoin (ord-litecoin), fuer die Tests; der Code nimmt `unlock_interval(network)`
+  #[cfg(test)]
   const UNLOCK_INTERVAL: u32 = SUBSIDY_HALVING_INTERVAL / 12;
+
+  /// Bloecke je freigeschaltetem Buchstaben: ein Zwoelftel der Halbierung des Netzes (ord: SUBSIDY_HALVING_INTERVAL / 12)
+  fn unlock_interval(network: Network) -> u32 {
+    network.halving() / 12
+  }
 
   const STEPS: &'static [u128] = &[
     0,
@@ -62,7 +69,7 @@ impl Rune {
 
     let start = Self::first_rune_height(network);
 
-    let end = start + SUBSIDY_HALVING_INTERVAL;
+    let end = start + network.halving();
 
     if offset < start {
       return Rune(Self::STEPS[Self::UNLOCKED]);
@@ -76,15 +83,15 @@ impl Rune {
 
     let length = u32::try_from(Self::UNLOCKED)
       .unwrap()
-      .saturating_sub(progress / Self::UNLOCK_INTERVAL);
+      .saturating_sub(progress / Self::unlock_interval(network));
 
     let end = Self::STEPS[usize::try_from(length - 1).unwrap()];
 
     let start = Self::STEPS[usize::try_from(length).unwrap()];
 
-    let remainder = u128::from(progress % Self::UNLOCK_INTERVAL);
+    let remainder = u128::from(progress % Self::unlock_interval(network));
 
-    Rune(start - ((start - end) * remainder / u128::from(Self::UNLOCK_INTERVAL)))
+    Rune(start - ((start - end) * remainder / u128::from(Self::unlock_interval(network))))
   }
 
   pub fn unlock_height(self, network: Network) -> Option<Height> {
@@ -105,8 +112,8 @@ impl Rune {
     let progress = start - self.0;
 
     let height = Self::first_rune_height(network)
-      + u32::try_from(Self::UNLOCKED - i).unwrap() * Self::UNLOCK_INTERVAL
-      + u32::try_from((progress * u128::from(Self::UNLOCK_INTERVAL) - 1) / interval).unwrap();
+      + u32::try_from(Self::UNLOCKED - i).unwrap() * Self::unlock_interval(network)
+      + u32::try_from((progress * u128::from(Self::unlock_interval(network)) - 1) / interval).unwrap();
 
     Some(Height(height))
   }
@@ -553,5 +560,37 @@ mod tests {
         assert!(rune < Rune::minimum_at_height(Network::Bitcoin, Height(unlock_height.0 - 1)));
       }
     }
+  }
+}
+
+/// Bitcoin testnet4 (tBTC, 2026-12-11): ord's rules, Runen ab Block 0, Freischaltung nach Bitcoin's Halbierung
+#[cfg(test)]
+mod testnet4 {
+  use super::*;
+
+  #[test]
+  fn minimum_at_height_like_ord_on_testnet4() {
+    #[track_caller]
+    fn case(height: u32, minimum: &str) {
+      assert_eq!(Rune::minimum_at_height(Network::Testnet4, Height(height)), minimum.parse::<Rune>().unwrap());
+    }
+    assert_eq!(Rune::first_rune_height(Network::Testnet4), 0);
+    // ord's mainnet test with START = 0 and UNLOCK_INTERVAL = 210,000 / 12 = 17,500
+    case(17_500 - 1, "AAAAAAAAAAAA");
+    case(17_500 * 2 - 1, "AAAAAAAAAAA");
+    case(17_500 * 11 - 1, "A".repeat(2).as_str());
+    case(17_500 * 12 - 2, "B");
+    case(210_000 - 1, "A");
+    case(210_000, "A");
+    assert_eq!(Rune::minimum_at_height(Network::Testnet4, Height(210_000)), Rune(0));
+    // and back: a name of 12 letters is free from where ord says
+    assert_eq!("AAAAAAAAAAAA".parse::<Rune>().unwrap().unlock_height(Network::Testnet4), Some(Height(17_500 - 1)));
+  }
+
+  #[test]
+  fn litecoin_networks_keep_their_halving() {
+    assert_eq!(Network::Bitcoin.halving(), 840_000);
+    assert_eq!(Network::Testnet.halving(), 840_000);
+    assert_eq!(Network::Testnet4.halving(), 210_000);
   }
 }
