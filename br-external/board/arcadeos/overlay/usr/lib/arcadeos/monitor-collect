@@ -260,7 +260,8 @@ local function chain_state(name, up, now)
 				ipct = round(blocks > 0 and 100 * idx / blocks or 0, 1), slot = x.init_slot ~= json.null and x.init_slot or nil,
 				mem_mb = tonumber(x.memory_mb) }
 			-- the indexes of their own beside the coin index (txindex, Omni, Ord; chaind since 2026-12-11): height, the
-			-- blocks each stays behind on purpose (Ord: its confirmations), and why it stopped. Done = at blocks - lag.
+			-- blocks each stays behind on purpose (Ord: its confirmations), and why it stopped. Done = at blocks - lag, give or
+			-- take 2 blocks (asked right after a new block, the indexes follow a moment later: no flicker on every block).
 			if type(x.indexes) == "table" then
 				local list = {}
 				for name, s in pairs(x.indexes) do
@@ -269,7 +270,7 @@ local function chain_state(name, up, now)
 						local target = math.max(blocks - lag, 0)
 						list[#list + 1] = { name = tostring(name), height = h, target = target,
 							pct = round(target > 0 and math.min(100, 100 * h / target) or 100, 1),
-							done = h >= target, error = s.error ~= json.null and s.error or nil }
+							done = h + 2 >= target, error = s.error ~= json.null and s.error or nil }
 					end
 				end
 				table.sort(list, function(a, b) return a.name < b.name end)
