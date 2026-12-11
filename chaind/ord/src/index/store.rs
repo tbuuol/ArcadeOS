@@ -9,19 +9,63 @@ use std::sync::Mutex;
 
 /// Schluessel einer Sat-Liste: `R` + Outpoint
 type SatKey = [u8; 37];
+/// Schluessel eines Sat-Orts (SAT_TO_SATPOINT): `a` + Sat
+type RareKey = [u8; 9];
+
+/// Der Puffer beim Aufholen: Sat-Listen und Sat-Orte (2026-12-11: die Orte gingen vorher einzeln in die
+/// Schreib-Transaktion und kosteten auf tLTC den groessten Teil der Ord-Zeit)
+#[derive(Default)]
+struct Bufs {
+    sats: Cache<SatKey>,
+    rare: Cache<RareKey>,
+}
+
+enum BufKey {
+    Sat(SatKey),
+    Rare(RareKey),
+}
+
+impl Bufs {
+    fn get(&self, k: &BufKey) -> Found<&[u8]> {
+        match k {
+            BufKey::Sat(k) => self.sats.get(k),
+            BufKey::Rare(k) => self.rare.get(k),
+        }
+    }
+    fn take(&mut self, k: BufKey) -> Found<Box<[u8]>> {
+        match k {
+            BufKey::Sat(k) => self.sats.take(k),
+            BufKey::Rare(k) => self.rare.take(k),
+        }
+    }
+    fn put(&mut self, k: BufKey, v: &[u8]) {
+        match k {
+            BufKey::Sat(k) => self.sats.put(k, v),
+            BufKey::Rare(k) => self.rare.put(k, v),
+        }
+    }
+    /// Nur Sat-Listen sind sicher neu; ein Sat-Ort kann schon auf der Platte stehen
+    fn put_new(&mut self, k: BufKey, v: &[u8]) {
+        match k {
+            BufKey::Sat(k) => self.sats.put_new(k, v),
+            BufKey::Rare(k) => self.rare.put(k, v),
+        }
+    }
+}
 
 pub struct Store {
     kv: Table,
     /// Beim Aufholen: die Sat-Listen (`R`) im Speicher (chaind_core::cache). Nur `Batch` (der Index-Faden) sieht sie;
     /// Abfragen lesen, was auf der Platte steht.
-    sats: Mutex<Option<Cache<SatKey>>>,
+    sats: Mutex<Option<Bufs>>,
 }
 
-fn sat_key(key: &[u8]) -> Option<SatKey> {
-    if key.first() != Some(&b'R') {
-        return None;
+fn sat_key(key: &[u8]) -> Option<BufKey> {
+    match key.first() {
+        Some(b'R') => key.try_into().ok().map(BufKey::Sat),
+        Some(b'a') => key.try_into().ok().map(BufKey::Rare),
+        _ => None,
     }
-    key.try_into().ok()
 }
 
 fn e(x: kv::Error) -> String {
@@ -50,17 +94,18 @@ impl Store {
     }
 
     pub fn buffer_begin(&self) {
-        *self.sats.lock().unwrap() = Some(Cache::default());
+        *self.sats.lock().unwrap() = Some(Bufs::default());
     }
 
     pub fn buffered(&self) -> u64 {
-        self.sats.lock().unwrap().as_ref().map_or(0, |c| c.bytes())
+        self.sats.lock().unwrap().as_ref().map_or(0, |c| c.sats.bytes() + c.rare.bytes())
     }
 
     /// Den Puffer in Schluessel-Reihenfolge schreiben; danach wird wieder direkt geschrieben
     pub fn buffer_flush(&self, w: &mut RwTxn) -> Result<(), String> {
         let Some(mut c) = self.sats.lock().unwrap().take() else { return Ok(()) };
-        w.append(self.kv, c.drain_sorted()).map_err(e)
+        w.append(self.kv, c.sats.drain_sorted()).map_err(e)?;
+        w.append(self.kv, c.rare.drain_sorted()).map_err(e)
     }
 
     pub fn buffer_drop(&self) {
