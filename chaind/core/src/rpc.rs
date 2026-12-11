@@ -422,7 +422,16 @@ fn entry_json(t: &crate::mempool::MemTx) -> Value {
 fn stage_json(ctx: &RpcCtx) -> Value {
     let c = &ctx.chain;
     let p = c.book().stats();
+    let indexes: serde_json::Map<String, Value> = c
+        .progress
+        .indexes
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(n, s)| (n.clone(), json!({"height": s.height, "lag": s.lag, "error": s.error})))
+        .collect();
     json!({
+        "indexes": indexes,
         "stage": c.stage().name(), "init_phase": c.init_phase_name(), "headers": c.htip(), "blocks_on_disk": c.stored(),
         "indexed": c.progress.indexed.load(std::sync::atomic::Ordering::SeqCst), "network_height": c.network_height(),
         "init_slot": ctx.slot.holder(), "memory_mb": ctx.pool.used_by(&c.name) >> 20, "pool_mb": ctx.pool.total() >> 20,

@@ -59,6 +59,7 @@ pub fn run(view: ChainView, ord: Arc<OrdSink>, proto: Option<Arc<ProtocolsSink>>
     say(&format!("starts at block {}", done_now().map(|d| d.0).unwrap_or(0)));
     let (mut last_say, t_all) = (Instant::now(), Instant::now());
     let again = |e: String| {
+        view.index_error("ord", Some(e.clone()));
         say(&format!("{e}; again in a minute"));
         view.wait_for_blocks(Duration::from_secs(60));
     };
@@ -70,6 +71,7 @@ pub fn run(view: ChainView, ord: Arc<OrdSink>, proto: Option<Arc<ProtocolsSink>>
                 continue;
             }
         };
+        view.index_at("ord", done, ord.lag());
         // no undo: a block it holds that is not the best chain's any more stops it
         if done > 0 && id.is_some() && view.id_at(done).map(|x| x.0) != id {
             again(format!("block {done} is not on the best chain any more; Ord has no undo: delete ord.rocks to rebuild Ord alone"));
@@ -94,6 +96,7 @@ pub fn run(view: ChainView, ord: Arc<OrdSink>, proto: Option<Arc<ProtocolsSink>>
         }
         let target = idx.indexed().min(tx.done().0).saturating_sub(ord.lag());
         if done >= target {
+            view.index_error("ord", None);
             view.wait_for_blocks(Duration::from_secs(2));
             continue;
         }
@@ -129,6 +132,8 @@ pub fn run(view: ChainView, ord: Arc<OrdSink>, proto: Option<Arc<ProtocolsSink>>
         match result {
             Ok((top, _)) if top == done => view.wait_for_blocks(Duration::from_secs(2)),
             Ok((top, n)) => {
+                view.index_at("ord", top, ord.lag());
+                view.index_error("ord", None);
                 if last_say.elapsed() > Duration::from_secs(60) || top == target && top - done > 1000 {
                     say(&format!("block {top} of {target}: {n} transactions in {:.1} s, {:.0} s since start, {} MB on disk", t0.elapsed().as_secs_f32(), t_all.elapsed().as_secs_f32(), env.size_on_disk() >> 20));
                     last_say = Instant::now();

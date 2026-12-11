@@ -67,12 +67,14 @@ pub fn run(view: ChainView, omni: Arc<OmniSink>, list: Arc<OmniList>, idx: Arc<d
     let mut last_say = Instant::now();
     let t_all = Instant::now();
     let again = |e: String| {
+        view.index_error("omni", Some(e.clone()));
         say(&format!("{e}; again in a minute"));
         view.wait_for_blocks(Duration::from_secs(60));
     };
     while !view.stopping() {
         let Ok(env) = omni.env() else { return };
         let (done, id) = omni.done();
+        view.index_at("omni", done, 0);
         // a reorg: the block it holds last is not the best chain's any more; one block back with its own undo
         if done > 0 && id.is_some() && view.id_at(done).map(|x| x.0) != id {
             let step = || -> Result<(), String> {
@@ -104,6 +106,7 @@ pub fn run(view: ChainView, omni: Arc<OmniSink>, list: Arc<OmniList>, idx: Arc<d
         }
         let target = idx.indexed();
         if done >= target {
+            view.index_error("omni", None);
             view.wait_for_blocks(Duration::from_secs(2));
             continue;
         }
@@ -133,6 +136,8 @@ pub fn run(view: ChainView, omni: Arc<OmniSink>, list: Arc<OmniList>, idx: Arc<d
         match piece() {
             Ok((top, _)) if top == done => view.wait_for_blocks(Duration::from_secs(2)),
             Ok((top, n)) => {
+                view.index_at("omni", top, 0);
+                view.index_error("omni", None);
                 if last_say.elapsed() > Duration::from_secs(60) || top == target && top - done > 1000 {
                     say(&format!("block {top} of {target}: {n} candidates in {:.1} s, {:.0} s since start, {} MB on disk", t0.elapsed().as_secs_f32(), t_all.elapsed().as_secs_f32(), env.size_on_disk() >> 20));
                     last_say = Instant::now();

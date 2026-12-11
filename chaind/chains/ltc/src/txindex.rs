@@ -127,11 +127,13 @@ pub fn run(view: ChainView, tx: Arc<TxIndex>, indexed: impl Fn() -> u32) {
     let t_all = Instant::now();
     while !view.stopping() {
         let (done, id) = tx.done();
+        view.index_at("txindex", done, 0);
         // a reorg: the block it holds last is not the best chain's any more
         if done > 0 && id.is_some() && view.id_at(done).map(|x| x.0) != id {
             let to = done.saturating_sub(BACK);
             say(&format!("block {done} is not on the best chain: back to {to}"));
             if let Err(e) = tx.back_to(to, view.id_at(to)) {
+                view.index_error("txindex", Some(format!("cannot go back: {e}")));
                 say(&format!("cannot go back: {e}; again in a minute"));
                 view.wait_for_blocks(Duration::from_secs(60));
             }
@@ -152,6 +154,7 @@ pub fn run(view: ChainView, tx: Arc<TxIndex>, indexed: impl Fn() -> u32) {
                     blocks.push(b);
                 }
                 Err(e) => {
+                    view.index_error("txindex", Some(e.clone()));
                     say(&format!("{e}; again in a minute"));
                     break;
                 }
@@ -168,10 +171,13 @@ pub fn run(view: ChainView, tx: Arc<TxIndex>, indexed: impl Fn() -> u32) {
             continue;
         }
         if let Err(e) = tx.add(done + 1, &blocks) {
+            view.index_error("txindex", Some(format!("stopped at block {}: {e}", done + 1)));
             say(&format!("stopped at block {}: {e}; again in a minute", done + 1));
             view.wait_for_blocks(Duration::from_secs(60));
             continue;
         }
+        view.index_at("txindex", top, 0);
+        view.index_error("txindex", None);
         if last_say.elapsed() > Duration::from_secs(60) || top == target && top - done > 1000 {
             say(&format!("block {top} of {target}: {n} transactions in {:.1} s, {:.0} s since start, {} MB on disk", t0.elapsed().as_secs_f32(), t_all.elapsed().as_secs_f32(), tx.disk_bytes() >> 20));
             last_say = Instant::now();

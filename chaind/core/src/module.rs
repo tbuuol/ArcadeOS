@@ -75,6 +75,15 @@ impl Stage {
     }
 }
 
+/// Where an index of its own stands. `lag`: how far behind the blocks on disk it stays on purpose when it has caught
+/// up (Ord: its confirmations); `error`: why it stopped, until a piece goes through again.
+#[derive(Clone, Debug, Default)]
+pub struct IndexState {
+    pub height: u32,
+    pub lag: u32,
+    pub error: Option<String>,
+}
+
 /// Progress both sides report and the module waits on.
 #[derive(Default)]
 pub struct Progress {
@@ -95,6 +104,9 @@ pub struct Progress {
     /// The last time a peer answered our getheaders with nothing newer, and the tip it was asked about. A tip no peer
     /// has confirmed lately may be stale (we hear nobody): the staker sends nothing on it (Kotia, 2026-12-01).
     confirmed: Mutex<Option<(std::time::Instant, Hash256)>>,
+    /// The indexes of their own beside the module's (txindex, Omni, Ord ...): where each stands, for
+    /// getblockchaininfo and the monitor's chain tiles (2026-12-11)
+    pub indexes: Mutex<std::collections::BTreeMap<String, IndexState>>,
 }
 
 impl Progress {
@@ -214,6 +226,17 @@ impl ChainView {
             return None;
         }
         self.store.header(height).map(|x| x.1)
+    }
+    /// An index of its own reports its height (and the blocks it stays behind on purpose)
+    pub fn index_at(&self, name: &str, height: u32, lag: u32) {
+        let mut m = self.progress.indexes.lock().unwrap();
+        let s = m.entry(name.to_string()).or_default();
+        s.height = height;
+        s.lag = lag;
+    }
+    /// ... that it has stopped (Some: why) or goes on again (None)
+    pub fn index_error(&self, name: &str, error: Option<String>) {
+        self.progress.indexes.lock().unwrap().entry(name.to_string()).or_default().error = error;
     }
     pub fn set_indexed(&self, height: u32) {
         self.progress.indexed.store(height, Ordering::SeqCst);
