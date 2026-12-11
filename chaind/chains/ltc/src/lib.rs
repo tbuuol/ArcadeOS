@@ -123,14 +123,17 @@ impl ChainModule for Btc {
         let sink = omni.map(|net| omni_for(net, &mut sinks));
         // Ordinals on testnet4 (user 2026-12-11), as ord does it for Bitcoin: inscriptions from block 0 (jubilee 0),
         // runes (Network::Testnet4: from block 0, Bitcoin's halving for the name unlocks) and the sat index with
-        // Bitcoin's sats (Heights::coin). No LTC-20/.ltc/.litemap: those are Litecoin's.
+        // Bitcoin's sats (Heights::coin). Behind it (user 2026-12-11) BRC-20 with BRC2.0, .sats names and .bitmap as
+        // OPI indexes them (chaind-protocols with BTC_TESTNET4, the EVM in chaind-prog).
+        let mut proto = None;
         let ord = (chain == "btctest").then(|| {
             let s = Arc::new(ord_sink(chaind_ord::index::BTC_TESTNET4, chaind_ord::runes::Network::Testnet4));
             s.set_blocks(Box::new(OwnBlocks(view.clone())));
+            proto = Some(Arc::new(ProtocolsSink::new(chaind_protocols::BTC_TESTNET4, s.clone())));
             s
         });
         let swap = swapwatch_for(chain, &view, &mut sinks)?;
-        start_index_with(view, sinks, sink, ord, None, swap)
+        start_index_with(view, sinks, sink, ord, proto, swap)
     }
 }
 
@@ -175,6 +178,11 @@ fn start_index_with(
     let name = format!("{}-idx", view.chain);
     // the transaction index (as Core's txindex=1): its own database and thread, behind the coin index
     let tx = Arc::new(txindex::TxIndex::open(&view.dir)?);
+    // BRC2.0 (Bitcoin): the EVM in its own database next to the chain's, its Bitcoin data from blocks and txindex
+    if let Some(p) = proto.as_ref().filter(|p| p.config().chain == chaind_protocols::Chain::Bitcoin) {
+        let source = Arc::new(chaind_prog::ChainSource { view: view.clone(), tx: tx.clone(), network: bitcoin::Network::Testnet4 });
+        p.set_prog(Arc::new(chaind_prog::Evm::open(&view.dir.join("brc20prog"), p.config().network, source)?));
+    }
     // Ord on its own (step 4): its database first (the RPC reads it), then its thread behind coin index and txindex
     if let Some(o) = &ord {
         ordrun::open(&view, o, proto.as_deref())?;
@@ -210,8 +218,8 @@ struct LtcRpc {
 
 /// The share port's list: getaddresscoins and getrawtransaction (every chain has its txindex), on a chain with Omni every omni_* method (all read only; the createpayload
 /// ones only build bytes, omni_dryrun throws its write away), on a chain with Ordinals every ord_* method (read only)
-fn shared_list(omni: bool, ord: bool, proto: bool, swap: bool) -> &'static [&'static str] {
-    fn build(omni: bool, ord: bool, proto: bool, swap: bool) -> Vec<&'static str> {
+fn shared_list(omni: bool, ord: bool, proto: Option<chaind_protocols::Chain>, swap: bool) -> &'static [&'static str] {
+    fn build(omni: bool, ord: bool, proto: Option<chaind_protocols::Chain>, swap: bool) -> Vec<&'static str> {
         let mut l = vec!["getaddresscoins", "getrawtransaction"];
         if swap {
             // atomic swaps (the admin talks to the share port): the watch set, spenders
@@ -223,14 +231,19 @@ fn shared_list(omni: bool, ord: bool, proto: bool, swap: bool) -> &'static [&'st
         if ord {
             l.extend(chaind_ord::rpc::METHODS.iter().copied());
         }
-        if proto {
-            // LTC-20, .ltc, .litemap (chaind-protocols): the names are built once and kept for the process
-            l.extend(chaind_protocols::rpc::methods().into_iter().map(|m| &*Box::leak(m.into_boxed_str())));
+        if let Some(chain) = proto {
+            // LTC-20, .ltc, .litemap or BRC-20, .sats names, .bitmap (chaind-protocols): built once, kept for the process
+            l.extend(chaind_protocols::rpc::methods(chain).into_iter().map(|m| &*Box::leak(m.into_boxed_str())));
         }
         l
     }
-    static L: [OnceLock<Vec<&'static str>>; 16] = [const { OnceLock::new() }; 16];
-    L[usize::from(omni) + 2 * usize::from(ord) + 4 * usize::from(proto) + 8 * usize::from(swap)].get_or_init(|| build(omni, ord, proto, swap))
+    static L: [OnceLock<Vec<&'static str>>; 24] = [const { OnceLock::new() }; 24];
+    let p = match proto {
+        None => 0,
+        Some(chaind_protocols::Chain::Litecoin) => 1,
+        Some(chaind_protocols::Chain::Bitcoin) => 2,
+    };
+    L[usize::from(omni) + 2 * usize::from(ord) + 4 * p + 12 * usize::from(swap)].get_or_init(|| build(omni, ord, proto, swap))
 }
 
 /// The methods of the swapwatch sink (ltctest, btctest), also on the share port
@@ -270,7 +283,7 @@ impl ChainRpc for LtcRpc {
     /// Omni the omni_* methods (the arcade page's token tab, 2026-12-06), on ltcmain the ord_* methods (ordinals plan
     /// step 9). The arcade page shows the balance on this chain with getaddresscoins (2026-12-01).
     fn shared(&self) -> &'static [&'static str] {
-        shared_list(self.omni.is_some(), self.ord.is_some(), self.proto.is_some(), self.swap.is_some())
+        shared_list(self.omni.is_some(), self.ord.is_some(), self.proto.as_ref().map(|p| p.config().chain), self.swap.is_some())
     }
 }
 
@@ -850,7 +863,7 @@ mod tests {
         let shared = rpc.shared();
         assert_eq!(
             shared.len(),
-            2 + chaind_omni::rpc::METHODS.len() + chaind_ord::rpc::METHODS.len() + chaind_protocols::rpc::methods().len()
+            2 + chaind_omni::rpc::METHODS.len() + chaind_ord::rpc::METHODS.len() + chaind_protocols::rpc::methods(chaind_protocols::Chain::Litecoin).len()
         );
         assert!(shared.contains(&"ltc20_block_height") && shared.contains(&"ordmeta_status") && shared.contains(&"litemaps_state_hash") && shared.contains(&"litemaps_claim"));
         assert!(shared.contains(&"getaddresscoins") && shared.contains(&"omni_getinfo") && shared.contains(&"ord_status") && shared.contains(&"ord_outputs_address"));

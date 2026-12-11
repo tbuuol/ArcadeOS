@@ -136,6 +136,17 @@ impl OrdSink {
     txids.get(pos as usize).copied().ok_or_else(|| format!("ord: Block {height} hat keine Tx {pos}"))
   }
 
+  /// Die txid an (Hoehe, Position) aus dem Rohblock, wie die Kette jetzt ist: ohne Zwischenspeicher und ohne Blick auf
+  /// die RAM-Schicht (fuer den Ord-Thread selbst, wenn er Bloecke ueber der Platte verarbeitet: die Protokolle lesen
+  /// so ords Eltern aus den letzten Bloecken)
+  pub fn txid_fresh(&self, height: u32, pos: u32) -> Result<Txid, String> {
+    if height == 0 {
+      return self.txid_at(0, pos);
+    }
+    let block = self.blocks.get().ok_or("ord: keine Rohbloecke")?.block(height).ok_or_else(|| format!("ord: Block {height} fehlt"))?;
+    block.txs.get(pos as usize).map(|tx| tx.txid.0).ok_or_else(|| format!("ord: Block {height} hat keine Tx {pos}"))
+  }
+
   /// Die neue Schicht ueber der Platte (None: keine, Abfragen lesen nur die Platte)
   pub fn set_layer(&self, layer: Option<OrdLayer>) {
     *self.layer.lock().unwrap_or_else(|e| e.into_inner()) = layer.map(Arc::new);

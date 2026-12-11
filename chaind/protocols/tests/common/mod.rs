@@ -119,6 +119,7 @@ impl chaind_core::sink::BlockSource for OwnStoreBlocks {
 }
 
 pub struct Builder_ {
+  bitcoin: bool,
   jubilee: u32,
   late: bool,
 }
@@ -136,8 +137,14 @@ impl Builder_ {
     self
   }
 
+  /// BRC-20 / SNS / .bitmap on Bitcoin with a stand-in EVM (Fake)
+  pub fn bitcoin(mut self) -> Self {
+    self.bitcoin = true;
+    self
+  }
+
   pub fn build(self) -> Context {
-    Context::start(self.jubilee, self.late)
+    Context::start(self.jubilee, self.late, self.bitcoin)
   }
 }
 
@@ -146,6 +153,8 @@ pub struct Context {
   pub ord: Arc<OrdSink>,
   pub proto: Arc<ProtocolsSink>,
   pub late: Option<Arc<ProtocolsSink>>,
+  /// the stand-in EVM (bitcoin())
+  pub fake: Option<Arc<Fake>>,
   dir: std::path::PathBuf,
   pub store: Arc<ChainStore>,
   progress: Arc<Progress>,
@@ -168,25 +177,30 @@ impl Drop for Context {
 
 /// The protocol config of the test chain: replay floor 1 (chaind indexes from block 1)
 pub fn config(jubilee: u32) -> Config {
-  Config { start: 1, jubilee, network: "main", network_report: "Mainnet" }
+  Config { start: 1, jubilee, network: "main", network_report: "Mainnet", chain: chaind_protocols::Chain::Litecoin }
 }
 
 impl Context {
   pub fn builder() -> Builder_ {
-    Builder_ { jubilee: 1_000_000, late: false }
+    Builder_ { jubilee: 1_000_000, late: false, bitcoin: false }
   }
 
   pub fn new() -> Context {
     Context::builder().build()
   }
 
-  fn start(jubilee: u32, late: bool) -> Context {
+  fn start(jubilee: u32, late: bool, bitcoin: bool) -> Context {
     static N: AtomicU32 = AtomicU32::new(0);
     let tag = format!("proto{}", N.fetch_add(1, Ordering::SeqCst));
     let dir = std::env::temp_dir().join(format!("chaind-protocols-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let ord = Arc::new(OrdSink::new(Heights { first_inscription: 0, jubilee, coin: chaind_ord::sat::Coin::Litecoin }));
-    let proto = Arc::new(ProtocolsSink::new(config(jubilee), ord.clone()));
+    let cfg = if bitcoin { btc_config() } else { config(jubilee) };
+    let proto = Arc::new(ProtocolsSink::new(cfg, ord.clone()));
+    let fake = bitcoin.then(|| Arc::new(Fake::default()));
+    if let Some(f) = &fake {
+      proto.set_prog(f.clone());
+    }
     let mut sinks: Vec<Arc<dyn BlockSink>> = vec![ord.clone(), proto.clone()];
     let late = late.then(|| Arc::new(ProtocolsSink::new(config(jubilee), ord.clone()).with_table("protocols_late").dormant()));
     if let Some(l) = &late {
@@ -217,6 +231,7 @@ impl Context {
       ord,
       proto,
       late,
+      fake,
       dir,
       store,
       progress,
@@ -479,9 +494,22 @@ pub struct Own {
 
 impl Context {
   pub fn own(&self, name: &str) -> Own {
+    self.own_with(name, None)
+  }
+
+  /// As `own`, on Bitcoin with a stand-in EVM
+  pub fn own_btc(&self, name: &str, fake: Arc<Fake>) -> Own {
+    self.own_with(name, Some(fake))
+  }
+
+  fn own_with(&self, name: &str, fake: Option<Arc<Fake>>) -> Own {
     let ord = Arc::new(OrdSink::new(Heights { first_inscription: 0, jubilee: 1_000_000, coin: chaind_ord::sat::Coin::Litecoin }));
     ord.set_blocks(Box::new(OwnStoreBlocks(self.store.clone())));
-    let proto = Arc::new(ProtocolsSink::new(config(1_000_000), ord.clone()));
+    let cfg = if fake.is_some() { btc_config() } else { config(1_000_000) };
+    let proto = Arc::new(ProtocolsSink::new(cfg, ord.clone()));
+    if let Some(f) = fake {
+      proto.set_prog(f);
+    }
     let d = self.dir.join(name);
     std::fs::create_dir_all(&d).unwrap();
     let env = chaind_core::kv::Env::open(&d).unwrap();
@@ -494,6 +522,8 @@ impl Context {
 
   /// Blocks from..=to into `w`: Ord, then its protocols (as ordrun does)
   fn own_blocks(&self, o: &Own, w: &mut chaind_core::kv::RwTxn, from: u32, to: u32) -> Vec<[u8; 32]> {
+    // as ordrun: the EVM back to the table first
+    o.proto.prog_to_table(w).unwrap();
     let blocks = self.blocks.borrow();
     let lookup = |txid: &Txid, vout: u32| -> Result<Option<(Vec<u8>, u32)>, String> {
       Ok(blocks.iter().enumerate().find_map(|(h, txs)| {
@@ -515,6 +545,7 @@ impl Context {
   pub fn own_commit(&self, o: &Own, from: u32, to: u32) {
     let mut w = o.env.write_txn().unwrap();
     self.own_blocks(o, &mut w, from, to);
+    o.proto.prog_commit().unwrap();
     w.commit().unwrap();
   }
 
@@ -523,5 +554,132 @@ impl Context {
     let mut w = o.env.write_txn().unwrap();
     let ids = self.own_blocks(o, &mut w, from, to);
     o.ord.set_layer(Some(chaind_ord::index::OrdLayer { layer: w.into_layer().unwrap(), settled: from - 1, top: to, ids }));
+  }
+}
+
+/// The Bitcoin protocol config of the test chain (testnet4 addresses), replay floor 1 as `config`
+pub fn btc_config() -> Config {
+  Config { start: 1, jubilee: 0, network: "testnet4", network_report: "Testnet4", chain: chaind_protocols::Chain::Bitcoin }
+}
+
+impl Context {
+  /// `funded` on Bitcoin with the stand-in EVM
+  pub fn funded_btc(n: u32) -> Context {
+    let c = Context::builder().bitcoin().build();
+    c.mine_n(n);
+    FUND.with(|f| *f.borrow_mut() = 1);
+    c
+  }
+
+  pub fn fake(&self) -> &Fake {
+    self.fake.as_deref().expect("a Bitcoin context")
+  }
+}
+
+/// A stand-in for brc20-prog: one EVM account per (script, ticker), every call logged. Its EVM blocks: the genesis and
+/// Bitcoin block 0 are there from the start (the tests' chain indexes from block 1), so Bitcoin block h is EVM h+1.
+pub struct Fake {
+  pub calls: Mutex<Vec<String>>,
+  bal: Mutex<std::collections::HashMap<(String, String), u128>>,
+  /// events of the block being built, then per EVM block
+  pending: Mutex<Vec<chaind_protocols::prog::ProgEvent>>,
+  blocks: Mutex<Vec<Vec<chaind_protocols::prog::ProgEvent>>>,
+  /// a withdraw more than this fails (the EVM's own rules)
+  pub refuse_above: Mutex<u128>,
+}
+
+impl Default for Fake {
+  fn default() -> Fake {
+    Fake {
+      calls: Mutex::new(Vec::new()),
+      bal: Mutex::new(Default::default()),
+      pending: Mutex::new(Vec::new()),
+      blocks: Mutex::new(vec![Vec::new(), Vec::new()]),
+      refuse_above: Mutex::new(u128::MAX),
+    }
+  }
+}
+
+impl Fake {
+  pub fn calls(&self) -> Vec<String> {
+    self.calls.lock().unwrap().clone()
+  }
+
+  /// The EVM wallet of a script (any fixed 20 bytes)
+  pub fn wallet(pk: &str) -> String {
+    format!("0x{}", &chaind_protocols::addr::hex(&chaind_protocols::hash::sha256(pk.as_bytes()))[..40])
+  }
+
+  pub fn contract(ticker: &str) -> String {
+    format!("0x{}", &chaind_protocols::addr::hex(&chaind_protocols::hash::sha256(ticker.as_bytes()))[24..])
+  }
+
+  fn log(&self, s: String) {
+    self.calls.lock().unwrap().push(s);
+  }
+}
+
+impl chaind_protocols::prog::Prog for Fake {
+  fn deposit(&self, to: &str, ticker: &str, amount: u128, b: &chaind_protocols::prog::BlockInfo, tx_idx: u64, id: &str) -> Result<(), String> {
+    self.log(format!("deposit;{to};{ticker};{amount};{};{tx_idx};{id}", b.height));
+    let mut bal = self.bal.lock().unwrap();
+    let mut p = self.pending.lock().unwrap();
+    if !bal.keys().any(|k| k.1 == ticker) {
+      p.push(chaind_protocols::prog::ProgEvent::Created { ticker: ticker.into(), contract: Fake::contract(ticker) });
+    }
+    *bal.entry((to.into(), ticker.into())).or_default() += amount;
+    let t = (chaind_protocols::prog::ZERO_ADDRESS.to_string(), Fake::wallet(to), amount);
+    p.push(chaind_protocols::prog::ProgEvent::Transfer { contract: Fake::contract(ticker), transfer: Ok(t) });
+    Ok(())
+  }
+  fn withdraw(&self, from: &str, ticker: &str, amount: u128, b: &chaind_protocols::prog::BlockInfo, tx_idx: u64, id: &str) -> Result<bool, String> {
+    self.log(format!("withdraw;{from};{ticker};{amount};{};{tx_idx};{id}", b.height));
+    let mut bal = self.bal.lock().unwrap();
+    let have = bal.get(&(from.to_string(), ticker.to_string())).copied().unwrap_or(0);
+    if amount > have || amount > *self.refuse_above.lock().unwrap() {
+      return Ok(false);
+    }
+    bal.insert((from.into(), ticker.into()), have - amount);
+    let t = (Fake::wallet(from), chaind_protocols::prog::ZERO_ADDRESS.to_string(), amount);
+    self.pending.lock().unwrap().push(chaind_protocols::prog::ProgEvent::Transfer { contract: Fake::contract(ticker), transfer: Ok(t) });
+    Ok(true)
+  }
+  fn deploy(&self, from: &str, data: Option<&str>, base64: Option<&str>, b: &chaind_protocols::prog::BlockInfo, tx_idx: u64, id: &str, byte_len: u64, btc_txid: &str) -> Result<(), String> {
+    self.log(format!("deploy;{from};{data:?};{base64:?};{};{tx_idx};{id};{byte_len};{btc_txid}", b.height));
+    Ok(())
+  }
+  fn call(&self, from: &str, contract: Option<&str>, ci: Option<&str>, data: Option<&str>, base64: Option<&str>, b: &chaind_protocols::prog::BlockInfo, tx_idx: u64, id: &str, byte_len: u64, btc_txid: &str) -> Result<(), String> {
+    self.log(format!("call;{from};{contract:?};{ci:?};{data:?};{base64:?};{};{tx_idx};{id};{byte_len};{btc_txid}", b.height));
+    Ok(())
+  }
+  fn transact(&self, data: Option<&str>, base64: Option<&str>, b: &chaind_protocols::prog::BlockInfo, tx_idx: u64, id: &str, byte_len: u64, btc_txid: &str) -> Result<u64, String> {
+    self.log(format!("transact;{data:?};{base64:?};{};{tx_idx};{id};{byte_len};{btc_txid}", b.height));
+    Ok(2)
+  }
+  fn finalise(&self, b: &chaind_protocols::prog::BlockInfo, tx_count: u64) -> Result<(), String> {
+    if tx_count > 0 {
+      self.log(format!("finalise;{};{tx_count}", b.height));
+    }
+    let ev = std::mem::take(&mut *self.pending.lock().unwrap());
+    self.blocks.lock().unwrap().push(ev);
+    Ok(())
+  }
+  fn balance(&self, pkscript: &str, ticker: &str) -> Result<u128, String> {
+    Ok(self.bal.lock().unwrap().get(&(pkscript.to_string(), ticker.to_string())).copied().unwrap_or(0))
+  }
+  fn latest(&self) -> Result<u64, String> {
+    Ok(self.blocks.lock().unwrap().len() as u64 - 1)
+  }
+  fn reorg(&self, to: u64) -> Result<(), String> {
+    self.blocks.lock().unwrap().truncate(to as usize + 1);
+    Ok(())
+  }
+  fn block_extras(&self, evm_block: u64) -> Result<(String, Vec<chaind_protocols::prog::ProgEvent>), String> {
+    let b = self.blocks.lock().unwrap();
+    let ev = b.get(evm_block as usize).ok_or_else(|| format!("fake: no EVM block {evm_block}"))?.clone();
+    Ok((format!("{evm_block:064x}"), ev))
+  }
+  fn commit(&self) -> Result<(), String> {
+    Ok(())
   }
 }

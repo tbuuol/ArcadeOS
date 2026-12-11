@@ -1,4 +1,5 @@
-//! .litemap (spec 5): "<height>.litemap" claims a block height not above the inscription's own block.
+//! .litemap (spec 5): "<height>.litemap" claims a block height not above the inscription's own block. On Bitcoin
+//! the same as OPI's Bitmap: "<height>.bitmap", content type exactly text/plain or text/plain;... (brc20-spec M1, M2).
 
 use crate::engine::{Created, Ctx, Moved};
 use crate::names::{activity, record, Registration};
@@ -7,6 +8,15 @@ use serde_json::json;
 
 const P: Plugin = Plugin::Litemaps;
 pub const SUFFIX: &str = ".litemap";
+pub const BTC_SUFFIX: &str = ".bitmap";
+
+/// The suffix of this thread's chain
+pub fn suffix() -> &'static str {
+  match crate::chain() {
+    crate::Chain::Litecoin => SUFFIX,
+    crate::Chain::Bitcoin => BTC_SUFFIX,
+  }
+}
 
 pub fn key_claim(height: u32) -> Vec<u8> {
   k(&[b"mR", &be32(height)])
@@ -15,9 +25,9 @@ pub fn key_asset(seq: u32) -> Vec<u8> {
   k(&[b"mI", &be32(seq)])
 }
 
-/// "<digits>.litemap" exactly: no leading zero unless "0", fits in 32 bits
+/// "<digits>.litemap" (Bitcoin ".bitmap") exactly: no leading zero unless "0", fits in 32 bits
 pub fn claim_of(body: &str) -> Option<u32> {
-  let digits = body.strip_suffix(SUFFIX)?;
+  let digits = body.strip_suffix(suffix())?;
   if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) || (digits.len() > 1 && digits.starts_with('0')) {
     return None;
   }
@@ -28,7 +38,11 @@ pub fn created(ctx: &mut Ctx, ev: &Created) -> R<()> {
   if ev.cursed() || ev.unbound {
     return Ok(());
   }
-  let ct_ok = ev.content_type.as_deref().is_some_and(|c| std::str::from_utf8(c).is_ok() && c.starts_with(b"text/plain"));
+  // Bitcoin: OPI feeds only text/plain alone or with ";..." (M2)
+  let btc = crate::chain() == crate::Chain::Bitcoin;
+  let ct_ok = ev.content_type.as_deref().is_some_and(|c| {
+    std::str::from_utf8(c).is_ok() && c.starts_with(b"text/plain") && (!btc || c.len() == 10 || c[10] == b';')
+  });
   if !ct_ok {
     return Ok(());
   }

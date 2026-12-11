@@ -21,6 +21,16 @@ pub fn rows_hash(rows: &[String]) -> String {
   hex(&h.finalize())
 }
 
+/// BRC-20 on Bitcoin (OPI brc20_database.rs): every row followed by "|", then all trailing "|" trimmed
+pub fn rows_hash_trimmed(rows: &[String]) -> String {
+  let mut s = String::new();
+  for r in rows {
+    s.push_str(r);
+    s.push('|');
+  }
+  hex(&sha256(s.trim_end_matches('|').as_bytes()))
+}
+
 /// Cumulative event hash: SHA-256 of the text previous cumulative hex + this block's hex
 pub fn cumulative(prev: &str, block: &str) -> String {
   hex(&sha256(format!("{prev}{block}").as_bytes()))

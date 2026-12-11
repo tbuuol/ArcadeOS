@@ -1,0 +1,18 @@
+[package]
+name = "chaind-prog"
+version = "0.1.0"
+edition = "2021"
+description = "BRC2.0 for chaind: the embedded brc20-prog EVM (OPI's engine, Apache-2.0) behind chaind-protocols' Prog trait, its Bitcoin precompiles answered from chaind's blocks and txindex"
+license = "MIT"
+publish = false
+
+[dependencies]
+chaind-core = { path = "../core" }
+chaind-protocols = { path = "../protocols" }
+arcade-chain = { path = "../vendor/arcade-chain" }
+# exactly the engine OPI 4.4.1 embeds (BRC20_PROG_VERSION_REQUIREMENT ~0.17.0)
+brc20-prog = "=0.17.2"
+bitcoin = "0.32.7"
+# as OPI prog_balances.rs reads the token logs (the versions brc20-prog itself uses)
+alloy-primitives = "1.7.3"
+alloy-sol-types = "1.7.3"

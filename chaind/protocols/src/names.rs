@@ -1,4 +1,5 @@
-//! .ltc names and SNS namespaces (spec 4): first registration wins, ownership follows the inscription.
+//! .ltc names and SNS namespaces (spec 4): first registration wins, ownership follows the inscription. On Bitcoin
+//! SNS as OPI reads it (brc20-spec S1-S14, `opi_sns::parse`): every suffix, namespaces as one token, Unicode 17.
 
 use crate::addr::{hex, unhex, wallet};
 use crate::engine::{text_or_json, Created, Ctx, Moved};
@@ -139,7 +140,18 @@ pub fn created(ctx: &mut Ctx, ev: &Created) -> R<()> {
     return Ok(());
   }
   let Some(body) = ev.body.as_deref().and_then(|b| std::str::from_utf8(b).ok()) else { return Ok(()) };
-  if let Some(name) = name_of(body) {
+  let (name, ns) = match crate::chain() {
+    crate::Chain::Litecoin => match name_of(body) {
+      Some(n) => (Some(n), None),
+      None => (None, namespace_of(body)),
+    },
+    crate::Chain::Bitcoin => match crate::opi_sns::parse(body.as_bytes()) {
+      Some(crate::opi_sns::SnsOp::Name { name, .. }) => (Some(name), None),
+      Some(crate::opi_sns::SnsOp::Namespace(ns)) => (None, Some(ns)),
+      None => (None, None),
+    },
+  };
+  if let Some(name) = name {
     let key = key_name(&name);
     if ctx.db.has(ctx.w, &key)? {
       return Ok(());
@@ -153,7 +165,7 @@ pub fn created(ctx: &mut Ctx, ev: &Created) -> R<()> {
     ctx.emit(P, row, &event, ev.insc.seq)?;
     return activity(ctx, P, &ev.txid, &ev.insc.id, "register", &[(&ev.insc.owner, "receiver")], record(&reg, &ev.insc));
   }
-  if let Some(ns) = namespace_of(body) {
+  if let Some(ns) = ns {
     let key = key_namespace(&ns);
     if ctx.db.has(ctx.w, &key)? {
       return Ok(());

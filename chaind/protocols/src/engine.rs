@@ -2,7 +2,8 @@
 //! (spec 1.3), the event order (spec 2) and the per-block event hashes (spec 7.1).
 
 use crate::addr::{hex, is_boundary, is_unspendable};
-use crate::hash::{cumulative, rows_hash};
+use crate::hash::{cumulative, rows_hash, rows_hash_trimmed};
+use crate::prog::{BlockInfo, Prog};
 use crate::store::{be32, k, key_flag, key_ignored, key_tracked, BlockHash, Db, Insc, Loc, Plugin, R, PLUGINS};
 use crate::{ltc20, maps, names, Config};
 use arcade_chain::Block;
@@ -28,6 +29,10 @@ pub struct Ctx<'a, 't> {
   pub w: &'a mut RwTxn<'t>,
   pub cfg: &'a Config,
   pub h: u32,
+  /// Bitcoin with BRC2.0: the EVM, this block, the EVM transactions of the block so far
+  pub prog: Option<&'a dyn Prog>,
+  pub block: Option<BlockInfo>,
+  pub tx_idx: u64,
   out: [Out; 3],
 }
 
@@ -41,7 +46,7 @@ fn slot(p: Plugin) -> usize {
 
 impl<'a, 't> Ctx<'a, 't> {
   pub fn new(db: &'a Db, w: &'a mut RwTxn<'t>, cfg: &'a Config, h: u32) -> Self {
-    Ctx { db, w, cfg, h, out: Default::default() }
+    Ctx { db, w, cfg, h, prog: None, block: None, tx_idx: 0, out: Default::default() }
   }
 
   /// An accepted protocol event: its row (for the hash), its JSON (per block and per inscription); returns its index
@@ -86,7 +91,8 @@ impl<'a, 't> Ctx<'a, 't> {
     }
     for p in PLUGINS {
       let rows = &self.out[slot(p)].rows;
-      let block = rows_hash(rows);
+      // BRC-20 (Bitcoin): OPI trims every trailing '|' of the block string (brc20-spec X10, H1)
+      let block = if p == Plugin::Ltc20 && self.cfg.chain == crate::Chain::Bitcoin { rows_hash_trimmed(rows) } else { rows_hash(rows) };
       let cum = if self.h == self.cfg.start {
         block.clone()
       } else {
@@ -120,8 +126,10 @@ pub struct Created {
   pub txid: String,
   pub content_type: Option<Vec<u8>>,
   pub body: Option<Vec<u8>>,
-  /// the accepted protocol parent (spec 1.1.3, D6)
+  /// the accepted protocol parent (spec 1.1.3, D6); on Bitcoin ord's first parent (brc20-spec B10, E5)
   pub parent: Option<String>,
+  /// length of the raw body in bytes (BRC2.0 rows)
+  pub byte_len: u64,
 }
 
 impl Created {
@@ -218,12 +226,36 @@ fn log(msg: &str) {
   chaind_core::log::log("protocols", msg);
 }
 
+/// What a Bitcoin block needs besides its movement log
+pub struct Extra<'a> {
+  /// the EVM (BRC2.0); with it every block from the start height is finalised
+  pub prog: Option<&'a dyn Prog>,
+  /// time and hash of the block (needed with `prog`)
+  pub info: Option<BlockInfo>,
+  /// the txid (display hex) at (height, position) of the current chain, for ord's parents in earlier blocks
+  pub txid_at: Option<&'a dyn Fn(u32, u32) -> R<String>>,
+}
+
+impl Extra<'_> {
+  pub fn none() -> Extra<'static> {
+    Extra { prog: None, info: None, txid_at: None }
+  }
+}
+
 /// Process block `h` (the ord sink has already written its movement log in this transaction)
-pub fn process_block(db: &Db, ord: &OrdStore, w: &mut RwTxn, cfg: &Config, block: Option<&Block>, h: u32, moves: &[Move]) -> R<()> {
+#[allow(clippy::too_many_arguments)]
+pub fn process_block(db: &Db, ord: &OrdStore, w: &mut RwTxn, cfg: &Config, block: Option<&Block>, h: u32, moves: &[Move], extra: &Extra) -> R<()> {
   let mut ctx = Ctx::new(db, w, cfg, h);
+  ctx.prog = extra.prog;
+  ctx.block = extra.info.clone();
   if h >= cfg.start && !moves.is_empty() {
     let block = block.ok_or_else(|| format!("protocols: block {h} needed"))?;
-    Block_::new(block, ord, h, cfg)?.run(&mut ctx, moves)?;
+    Block_::new(block, ord, h, cfg, extra.txid_at)?.run(&mut ctx, moves)?;
+  }
+  if let (Some(p), true) = (extra.prog, h >= cfg.start) {
+    let info = extra.info.as_ref().ok_or_else(|| format!("protocols: block {h}: time and hash for the EVM missing"))?;
+    p.finalise(info, ctx.tx_idx)?;
+    crate::brc20::block_end(&mut ctx, p)?;
   }
   ctx.finish()
 }
@@ -234,11 +266,26 @@ struct Block_<'b> {
   h: u32,
   cfg: &'b Config,
   envelopes: HashMap<u32, (Vec<ParsedEnvelope>, Vec<RawEnvelope>)>,
+  txid_at: Option<&'b dyn Fn(u32, u32) -> R<String>>,
 }
 
 impl<'b> Block_<'b> {
-  fn new(block: &'b Block, ord: &'b OrdStore, h: u32, cfg: &'b Config) -> R<Self> {
-    Ok(Block_ { block, ord, h, cfg, envelopes: HashMap::new() })
+  fn new(block: &'b Block, ord: &'b OrdStore, h: u32, cfg: &'b Config, txid_at: Option<&'b dyn Fn(u32, u32) -> R<String>>) -> R<Self> {
+    Ok(Block_ { block, ord, h, cfg, envelopes: HashMap::new(), txid_at })
+  }
+
+  /// Bitcoin: ord's first (validated) parent of an inscription, as an inscription id
+  fn ord_parent(&self, w: &RwTxn, entry: &InscriptionEntry) -> R<Option<String>> {
+    let Some(&pseq) = entry.parents.first() else { return Ok(None) };
+    let v = self.ord.get(w, &ordkey::entry(pseq))?.ok_or_else(|| format!("protocols: parent {pseq} missing"))?;
+    let pe = InscriptionEntry::load(&v).ok_or_else(|| format!("protocols: parent {pseq} unreadable"))?;
+    let txid = if pe.height == self.h {
+      self.txid(pe.tx)?
+    } else {
+      let f = self.txid_at.ok_or("protocols: no txid lookup for parents")?;
+      f(pe.height, pe.tx)?
+    };
+    Ok(Some(format!("{txid}i{}", pe.index)))
   }
 
   fn txid(&self, pos: u32) -> R<String> {
@@ -292,7 +339,8 @@ impl<'b> Block_<'b> {
     let raw = raw.get(entry.index as usize).map(|r| r.payload.clone()).unwrap_or_default();
     let mut unbound = m.vout == VOUT_UNBOUND;
     let mut d1 = None;
-    if unbound && duplicate_pointer_only(&raw) {
+    // D1 is the Litecoin reference's; on Bitcoin OPI follows ord (unbound, brc20-spec E1)
+    if unbound && self.cfg.chain == crate::Chain::Litecoin && duplicate_pointer_only(&raw) {
       // D1: ord made it unbound for the extra pointer value; the reference keeps it bound
       let tx = &self.block.txs[entry.tx as usize];
       let total: u64 = tx.outputs.iter().map(|o| o.value).sum();
@@ -438,6 +486,7 @@ impl<'b> Block_<'b> {
             }
           }
           let parent = match info.parent_raw.as_deref().and_then(protocol_parent) {
+            _ if self.cfg.chain == crate::Chain::Bitcoin => self.ord_parent(ctx.w, &info.entry)?,
             Some(pid) => self.accept_parent(ctx, moves, &skip, pid, info.entry.tx)?,
             None => None,
           };
@@ -458,6 +507,7 @@ impl<'b> Block_<'b> {
             unbound: info.unbound,
             txid: txid_hex(&info.id.txid),
             content_type: info.content_type,
+            byte_len: info.body.as_ref().map_or(0, |b| b.len() as u64),
             body: info.body,
             parent,
           };

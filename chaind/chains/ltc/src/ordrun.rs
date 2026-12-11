@@ -92,6 +92,8 @@ pub fn run(view: ChainView, ord: Arc<OrdSink>, proto: Option<Arc<ProtocolsSink>>
                 let more = p.pending_work(&mut w, &blocks, done)?;
                 // rows of the protocols change on disk under the RAM layer: it is built again afterwards
                 if w.bytes() > 0 {
+                    // BRC2.0: the EVM's state before the table's (a crash in between: it is ahead, taken back at start)
+                    p.prog_commit()?;
                     ord.set_layer(None);
                 }
                 w.commit().map_err(|e| e.to_string())?;
@@ -143,13 +145,19 @@ pub fn run(view: ChainView, ord: Arc<OrdSink>, proto: Option<Arc<ProtocolsSink>>
         }
         let t0 = Instant::now();
         let bulk = target - done > PIECE;
+        // with BRC2.0's EVM: pieces of at most PROG_CHUNK blocks (its commit comes first, see the sink)
+        let piece_max = proto.as_ref().map_or(PIECE, |p| p.chunk().min(PIECE));
         let piece = || -> Result<(u32, usize), String> {
             let mut w = env.write_txn().map_err(|e| e.to_string())?;
             if bulk {
                 ord.buffer_begin();
             }
             let (mut h, mut n) = (done, 0usize);
-            while h < target && h - done < PIECE && t0.elapsed() < PIECE_TIME && ord.buffered() < BUFFER_MAX && !view.stopping() {
+            if let Some(p) = &proto {
+                // a RAM layer may have run blocks above the disk in the EVM
+                p.prog_to_table(&w)?;
+            }
+            while h < target && h - done < piece_max && t0.elapsed() < PIECE_TIME && ord.buffered() < BUFFER_MAX && !view.stopping() {
                 let next = h + 1;
                 let (Some(id), Some(raw)) = (view.id_at(next), view.block(next)) else { break };
                 let b = Block::parse_with(&raw, &view.params.format).map_err(|e| format!("block {next} does not parse: {e}"))?;
@@ -166,6 +174,9 @@ pub fn run(view: ChainView, ord: Arc<OrdSink>, proto: Option<Arc<ProtocolsSink>>
                 // beyond it (more than LAG new blocks at once) the layer goes first and is built again afterwards
                 if ord.layer_top().is_some_and(|t| h > t) {
                     ord.set_layer(None);
+                }
+                if let Some(p) = &proto {
+                    p.prog_commit()?;
                 }
                 w.commit().map_err(|e| e.to_string())?;
             }
@@ -202,6 +213,10 @@ fn build_layer(view: &ChainView, ord: &OrdSink, proto: Option<&ProtocolsSink>, d
     }
     let (env, _) = ord.db()?;
     let mut w = env.write_txn().map_err(|e| e.to_string())?;
+    if let Some(p) = proto {
+        // BRC2.0: the EVM back to the disk (the old layer's blocks out of it; never committed)
+        p.prog_to_table(&w)?;
+    }
     let (mut ids, mut n) = (Vec::new(), 0usize);
     for h in done + 1..=top {
         let (Some(id), Some(raw)) = (view.id_at(h), view.block(h)) else { return Ok(None) };
