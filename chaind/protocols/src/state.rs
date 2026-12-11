@@ -22,9 +22,31 @@ pub const APP_VERSION: &str = "0.1.1";
 pub const RULESET: &str = "litecoin-ord-cf15b1ca/sparse-v2";
 pub const ENGINE_SCHEMA: &str = "opi-inscription-engine-v1";
 
-/// Plugin identities (spec 9.1): (kind, version, parameters, state schema)
+/// Plugin identities (spec 9.1): (kind, version, parameters, state schema). Bitcoin (user 2026-12-11): its own tag,
+/// ticker bytes, suffixes and Unicode 17 lowercasing (Litecoin unchanged)
 pub fn identity(p: Plugin, cfg: &Config) -> (&'static str, &'static str, Value, &'static str) {
+  let btc = crate::chain() == crate::Chain::Bitcoin;
   match p {
+    Plugin::Litemaps if btc => (
+      "maps",
+      "opi-numbered-claims-v1",
+      json!({"constraint":"canonical_block_height_lte_inscription_height","mime":"opi_text_plain_exact_or_params",
+        "opi_revision":OPI_REVISION,"profile":"opi-classic-v2","suffix":".bitmap"}),
+      "map-ledger-v1",
+    ),
+    Plugin::Ltc20 if btc => (
+      "tokens",
+      "brc20-fixed-point-v1/unicode-17.0.0",
+      json!({"max_decimals":18,"network":cfg.network_report,"opi_revision":OPI_REVISION,"profile":"opi-classic-v2",
+        "protocol_tag":"brc-20","rules":"fixed-point-v1","ticker_bytes":[4,5,6]}),
+      "opi-classic-token-ledger-v1",
+    ),
+    Plugin::Names if btc => (
+      "names",
+      "opi-sns-v2/unicode-(17, 0, 0)",
+      json!({"all_domains":true,"constraint":"opi_sns","opi_revision":OPI_REVISION,"profile":"opi-classic-v2","suffix":null}),
+      "opi-sns-ledger-v1",
+    ),
     Plugin::Litemaps => (
       "maps",
       "opi-numbered-claims-v1",

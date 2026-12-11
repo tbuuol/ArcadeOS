@@ -72,6 +72,15 @@ fn b1_tag_prefixes_and_four_bytes() {
   assert!(v.to_string().contains("tb1q"), "{v}");
   // every block finalised in the EVM, also without its transactions: no EVM transaction so far
   assert!(c.fake().calls().is_empty(), "{:?}", c.fake().calls());
+  // the state identities name Bitcoin's rules (user 2026-12-11), not Litecoin's
+  let s = [c.ok("brc20_state_hash", Value::Null), c.ok("sns_state_hash", Value::Null), c.ok("bitmap_state_hash", Value::Null)];
+  let all = format!("{} {} {}", s[0], s[1], s[2]);
+  for want in ["\"protocol_tag\":\"brc-20\"", "\"ticker_bytes\":[4,5,6]", "\"suffix\":\".bitmap\"", "\"all_domains\":true"] {
+    assert!(all.contains(want), "{want} missing in {all}");
+  }
+  for not in ["\"ltc-20\"", "\".ltc\"", "\".litemap\"", "unicode-16"] {
+    assert!(!all.contains(not), "{not} in {all}");
+  }
 }
 
 #[test]
