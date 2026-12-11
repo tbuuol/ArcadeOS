@@ -88,6 +88,18 @@ impl ProtocolsSink {
     Ok(())
   }
 
+  /// At the start (before any block): a fresh EVM (deleted brc20prog) next to a filled table cannot match it; the
+  /// table is cleared and replays from the movement log with the EVM. True when it was cleared.
+  pub fn prog_fresh_check(&self, w: &mut RwTxn) -> R<bool> {
+    let Some(p) = self.prog.get() else { return Ok(false) };
+    if p.latest()? != 0 || self.stored_done(w)?.is_none() {
+      return Ok(false);
+    }
+    let (_, db) = self.db()?;
+    db.clear(w)?;
+    Ok(true)
+  }
+
   /// Blocks per write transaction (with the EVM: PROG_CHUNK)
   pub fn chunk(&self) -> u32 {
     if self.prog.get().is_some() {

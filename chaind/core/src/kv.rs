@@ -345,9 +345,9 @@ impl RwTxn<'_> {
         Ok(())
     }
 
-    /// What the transaction holds in memory
+    /// What the transaction holds in memory (0: nothing written; an empty write batch's 12-byte header is not counted)
     pub fn bytes(&self) -> u64 {
-        self.bytes + self.tail.size_in_bytes() as u64
+        self.bytes + if self.tail.is_empty() { 0 } else { self.tail.size_in_bytes() as u64 }
     }
 
     /// Final changes from a buffer (`crate::cache`): they go into the commit as they are. Reads of this transaction do
@@ -714,6 +714,21 @@ mod tests {
 
     fn all(it: Result<Iter>) -> Vec<Pair> {
         it.unwrap().map(|x| x.unwrap()).collect()
+    }
+
+    #[test]
+    fn nothing_written_is_zero_bytes() {
+        let d = tmp("bytes");
+        let env = Env::open(&d).unwrap();
+        let mut w = env.write_txn().unwrap();
+        let a = env.create_table(&mut w, "a").unwrap();
+        w.commit().unwrap();
+        let mut w = env.write_txn().unwrap();
+        assert_eq!(w.bytes(), 0);
+        a.put(&mut w, b"k", b"1").unwrap();
+        assert!(w.bytes() > 0);
+        drop(w);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

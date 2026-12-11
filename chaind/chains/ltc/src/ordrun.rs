@@ -30,6 +30,10 @@ pub fn open(view: &ChainView, ord: &OrdSink, proto: Option<&ProtocolsSink>) -> R
     ord.open(&env, &mut w)?;
     if let Some(p) = proto {
         p.open(&env, &mut w)?;
+        // BRC2.0: a fresh EVM (brc20prog deleted) next to a filled table: the table replays with it
+        if p.prog_fresh_check(&mut w)? {
+            chaind_core::log::log(&view.chain, "protocols: the EVM is new, the table is cleared and replays from Ord's movement log");
+        }
     }
     w.commit().map_err(|e| e.to_string())
 }
@@ -60,10 +64,11 @@ pub fn run(view: ChainView, ord: Arc<OrdSink>, proto: Option<Arc<ProtocolsSink>>
     let (mut last_say, t_all) = (Instant::now(), Instant::now());
     // the RAM layer: for which (disk, top, id of top) it was built last, and when its time was last logged
     let (mut layer_of, mut last_layer_say) = (None::<(u32, u32, Option<[u8; 32]>)>, Instant::now() - Duration::from_secs(3600));
-    // what the monitor sees: the layer's top (Ord answers up to it), else the disk with its LAG
+    // what the monitor sees: the layer's top (Ord answers up to it), else the disk as it is (no LAG excused: while
+    // Ord or the protocols catch up the monitor shows how far behind it really is, user 2026-12-11)
     let report = |done: u32| match ord.layer_top() {
         Some(t) => view.index_at("ord", t.max(done), 0),
-        None => view.index_at("ord", done, ord.lag()),
+        None => view.index_at("ord", done, 0),
     };
     let again = |e: String| {
         view.index_error("ord", Some(e.clone()));

@@ -303,7 +303,7 @@ impl BitcoinRpc for ChainSource {
 mod tests {
   use super::*;
 
-  struct Nothing;
+  pub(crate) struct Nothing;
   impl BitcoinRpc for Nothing {
     fn get_transaction(&self, _: &bitcoin::Txid) -> Result<Option<bitcoin::Transaction>, BitcoinRpcError> {
       Ok(None)
@@ -375,5 +375,63 @@ mod tests {
     let e = Evm::open(&dir, "testnet4", Arc::new(Nothing)).unwrap();
     assert_eq!((e.latest().unwrap(), e.balance(&pk, "ordi").unwrap()), (3, 300), "back at the last commit");
     let _ = std::fs::remove_dir_all(&dir);
+  }
+}
+
+#[cfg(test)]
+mod layer_tests {
+  use super::tests::Nothing;
+  use super::*;
+
+  /// As ordrun drives it: settled blocks committed, then a RAM layer of 21 blocks (with what OPI reads after each
+  /// block) dropped and built again, twice
+  #[test]
+  fn layer_twice() {
+    let dir = std::env::temp_dir().join(format!("chaind-prog-layer-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let pk = format!("0014{}", "22".repeat(20));
+    let e = Evm::open(&dir, "testnet4", Arc::new(Nothing)).unwrap();
+    let mut n = 0u32;
+    let mut block = |e: &Evm, h: u32| {
+      n += 1;
+      let b = BlockInfo { height: h, time: 1_700_000_000 + u64::from(h), hash: format!("{:064x}", u64::from(n) << 20 | u64::from(h)) };
+      e.deposit(&pk, "ordi", 1, &b, 0, &format!("{:064x}i0", n)).unwrap();
+      e.finalise(&b, 1).unwrap();
+      e.block_extras(u64::from(h)).unwrap();
+    };
+    for h in 0..30 {
+      block(&e, h);
+      if h % 10 == 9 {
+        e.commit().unwrap();
+      }
+    }
+    e.commit().unwrap();
+    let settled = e.latest().unwrap();
+    for round in 0..3 {
+      e.discard().unwrap();
+      assert_eq!(e.latest().unwrap(), settled, "round {round}");
+      for h in 30..51 {
+        block(&e, h);
+      }
+      assert_eq!(e.latest().unwrap(), settled + 21);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+}
+
+#[cfg(test)]
+mod probe {
+  use super::tests::Nothing;
+  use super::*;
+
+  /// Where a copied EVM database stands (CHAIND_EVM_COPY); not a test of its own
+  #[test]
+  #[ignore]
+  fn evm_copy_height() {
+    let dir = std::env::var("CHAIND_EVM_COPY").unwrap();
+    let e = Evm::open(Path::new(&dir), "testnet4", Arc::new(Nothing)).unwrap();
+    eprintln!("EVM latest {}", e.latest().unwrap());
+    e.discard().unwrap();
+    eprintln!("EVM latest after discard {}", e.latest().unwrap());
   }
 }
