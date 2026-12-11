@@ -61,7 +61,7 @@ impl TxIndex {
 
     /// The blocks `from..` as one commit: their transactions' keys, sorted, and the new height. `blocks` are in height
     /// order and follow on the height it holds.
-    fn add(&self, from: u32, blocks: &[Block]) -> Result<(), String> {
+    pub(crate) fn add(&self, from: u32, blocks: &[Block]) -> Result<(), String> {
         let e = |x: chaind_core::kv::Error| x.to_string();
         let mut keys: Vec<([u8; 16], Option<Box<[u8]>>)> = Vec::new();
         for (i, b) in blocks.iter().enumerate() {

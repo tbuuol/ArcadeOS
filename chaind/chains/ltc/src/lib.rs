@@ -146,10 +146,10 @@ fn start_index_with(
 ) -> Result<ModuleRun, String> {
     let idx = Arc::new(index::Index::open_with(&view.dir, sinks)?);
     let name = format!("{}-idx", view.chain);
-    let rpc = Arc::new(LtcRpc { view: view.clone(), idx: idx.clone(), omni, ord, proto, swap, started: SystemTime::now() });
-    let idx_for_coins = idx.clone();
     // the transaction index (as Core's txindex=1): its own database and thread, behind the coin index
     let tx = Arc::new(txindex::TxIndex::open(&view.dir)?);
+    let rpc = Arc::new(LtcRpc { view: view.clone(), idx: idx.clone(), omni, ord, proto, swap, tx: Some(tx.clone()), started: SystemTime::now() });
+    let idx_for_coins = idx.clone();
     let (tx_view, tx_idx) = (view.clone(), idx.clone());
     let t = std::thread::Builder::new().name(format!("{}-tx", view.chain)).spawn(move || txindex::run(tx_view, tx, move || tx_idx.indexed())).map_err(|e| e.to_string())?;
     let h = std::thread::Builder::new().name(name).spawn(move || index::run(view, idx)).map_err(|e| e.to_string())?;
@@ -168,17 +168,19 @@ struct LtcRpc {
     proto: Option<Arc<ProtocolsSink>>,
     /// on ltctest/btctest: the swapwatch sink (atomic swaps, plan step S3), see SWAP_METHODS
     swap: Option<Arc<SwapWatch>>,
+    /// the transaction index: getrawtransaction without a height (None in tests that build no txindex)
+    tx: Option<Arc<txindex::TxIndex>>,
     /// when the module started (ord_status: started)
     started: SystemTime,
 }
 
-/// The share port's list: getaddresscoins, on a chain with Omni every omni_* method (all read only; the createpayload
+/// The share port's list: getaddresscoins and getrawtransaction (every chain has its txindex), on a chain with Omni every omni_* method (all read only; the createpayload
 /// ones only build bytes, omni_dryrun throws its write away), on a chain with Ordinals every ord_* method (read only)
 fn shared_list(omni: bool, ord: bool, proto: bool, swap: bool) -> &'static [&'static str] {
     fn build(omni: bool, ord: bool, proto: bool, swap: bool) -> Vec<&'static str> {
-        let mut l = vec!["getaddresscoins"];
+        let mut l = vec!["getaddresscoins", "getrawtransaction"];
         if swap {
-            // atomic swaps (the admin talks to the share port): the watch set, spenders, raw transactions
+            // atomic swaps (the admin talks to the share port): the watch set, spenders
             l.extend(SWAP_METHODS.iter().copied());
         }
         if omni {
@@ -198,20 +200,20 @@ fn shared_list(omni: bool, ord: bool, proto: bool, swap: bool) -> &'static [&'st
 }
 
 /// The methods of the swapwatch sink (ltctest, btctest), also on the share port
-pub const SWAP_METHODS: &[&str] = &["watchaddress", "unwatchaddress", "getspender", "getrawtransaction"];
+pub const SWAP_METHODS: &[&str] = &["watchaddress", "unwatchaddress", "getspender"];
 
 
 impl ChainRpc for LtcRpc {
     fn call(&self, method: &str, p: &[Value]) -> Option<Result<Value, RpcError>> {
         match method {
             "getaddresscoins" => Some(self.address_coins(p)),
-            "watchaddress" | "unwatchaddress" | "getspender" | "getrawtransaction" => {
+            "getrawtransaction" => Some(self.raw_transaction(p)),
+            "watchaddress" | "unwatchaddress" | "getspender" => {
                 let swap = self.swap.as_ref()?;
                 Some(match method {
                     "watchaddress" => self.watch_address(swap, p, true),
                     "unwatchaddress" => self.watch_address(swap, p, false),
-                    "getspender" => self.spender(swap, p),
-                    _ => self.raw_transaction(p),
+                    _ => self.spender(swap, p),
                 })
             }
             m if m.starts_with("ord_") => {
@@ -454,8 +456,8 @@ impl LtcRpc {
         })
     }
 
-    /// getrawtransaction <txid> [height]: from the mempool, else from the block at `height` of the active chain (no
-    /// txindex: a confirmed transaction needs its height): {"hex", "height": h | null}
+    /// getrawtransaction <txid> [height]: from the mempool, else from the block at `height` of the active chain, else
+    /// (no height) where the txindex says, checked in that block: {"hex", "height": h | null}
     fn raw_transaction(&self, p: &[Value]) -> Result<Value, RpcError> {
         let txid = p.first().and_then(Value::as_str).and_then(|s| arcade_chain::Hash256::from_hex(s).ok()).ok_or((-8, "txid (hex) [height]".to_string()))?;
         let height = match p.get(1) {
@@ -466,9 +468,16 @@ impl LtcRpc {
         if let Some(t) = self.view.mempool.lock().unwrap().txs.get(&txid) {
             return Ok(json!({"hex": hex(&t.tx.raw), "height": null}));
         }
-        let not_found = || (-5, format!("No such mempool transaction {}{}", txid.to_hex(), if height.is_some() { " nor in that block" } else { " (a confirmed one needs its block height)" }));
-        let h = height.ok_or_else(not_found)?;
         let v = &self.view;
+        let Some(h) = height else {
+            let tx = self.tx.as_ref().ok_or_else(|| (-5, format!("No such mempool transaction {} (a confirmed one needs its block height)", txid.to_hex())))?;
+            let block = |h: u32| v.block(h).and_then(|raw| arcade_chain::Block::parse_with(&raw, &v.params.format).ok());
+            return match tx.find(&txid, &block).map_err(|e| (-1, e))? {
+                Some((h, _, t)) => Ok(json!({"hex": hex(&t.raw), "height": h})),
+                None => Err((-5, format!("No such mempool or blockchain transaction {} (the txindex is at block {})", txid.to_hex(), tx.done().0))),
+            };
+        };
+        let not_found = || (-5, format!("No such mempool transaction {} nor in that block", txid.to_hex()));
         let b = v.block(h).and_then(|raw| arcade_chain::Block::parse_with(&raw, &v.params.format).ok()).ok_or_else(|| (-5, format!("Block {h} is not on disk")))?;
         let t = b.txs.iter().find(|t| t.txid == txid).ok_or_else(not_found)?;
         Ok(json!({"hex": hex(&t.raw), "height": h}))
@@ -511,7 +520,7 @@ mod tests {
         let mempool = Arc::new(std::sync::Mutex::new(chaind_core::mempool::Mempool::new("ltctest", pool.clone(), 1000)));
         let view = ChainView { chain: "ltctest".into(), params: p, dir: d.clone(), store: Arc::new(ChainStore::open(&d).unwrap()), progress: progress.clone(), mem: pool, mempool, blocks_out: Default::default() };
         let idx = Arc::new(index::Index::open(&d).unwrap());
-        let rpc = LtcRpc { view: view.clone(), idx: idx.clone(), omni: None, ord: None, proto: None, swap: None, started: SystemTime::now() };
+        let rpc = LtcRpc { view: view.clone(), idx: idx.clone(), omni: None, ord: None, proto: None, swap: None, tx: None, started: SystemTime::now() };
         let mut script = vec![0x76, 0xa9, 20];
         script.extend([4u8; 20]);
         script.extend([0x88, 0xac]);
@@ -550,7 +559,7 @@ mod tests {
         let mempool = Arc::new(std::sync::Mutex::new(chaind_core::mempool::Mempool::new("ltctest", pool.clone(), 1000)));
         let view = ChainView { chain: "ltctest".into(), params: p, dir: d.clone(), store: Arc::new(ChainStore::open(&d).unwrap()), progress, mem: pool, mempool: mempool.clone(), blocks_out: Default::default() };
         let idx = Arc::new(index::Index::open(&d).unwrap());
-        let rpc = LtcRpc { view, idx: idx.clone(), omni: None, ord: None, proto: None, swap: None, started: SystemTime::now() };
+        let rpc = LtcRpc { view, idx: idx.clone(), omni: None, ord: None, proto: None, swap: None, tx: None, started: SystemTime::now() };
         // P2SH of the redeem script OP_TRUE: spendable without a key, and the script check still runs for real
         let mut p2sh = vec![0xa9, 20];
         p2sh.extend(arcade_chain::hash::hash160(&[0x51]));
@@ -603,10 +612,10 @@ mod tests {
         let view = ChainView { chain: "ltctest".into(), params: p, dir: d.clone(), store: Arc::new(ChainStore::open(&d).unwrap()), progress: progress.clone(), mem: pool, mempool, blocks_out: Default::default() };
         let sink = Arc::new(OmniSink::new(&chaind_omni::params::OMNILITE_LTCTEST));
         let idx = Arc::new(index::Index::open_with(&d, vec![sink.clone() as Arc<dyn chaind_core::sink::BlockSink>]).unwrap());
-        let rpc = LtcRpc { view, idx, omni: Some(sink), ord: None, proto: None, swap: None, started: SystemTime::now() };
+        let rpc = LtcRpc { view, idx, omni: Some(sink), ord: None, proto: None, swap: None, tx: None, started: SystemTime::now() };
         let shared = rpc.shared();
         assert!(shared.contains(&"getaddresscoins") && shared.contains(&"omni_getinfo") && shared.contains(&"omni_dryrun") && shared.contains(&"omni_createpayload_anydata"));
-        assert_eq!(shared.len(), 1 + chaind_omni::rpc::METHODS.len());
+        assert_eq!(shared.len(), 2 + chaind_omni::rpc::METHODS.len());
         // stage Init: an error, as getaddresscoins
         assert_eq!(rpc.call("omni_getinfo", &[]).unwrap().unwrap_err().0, -28);
         progress.live.store(true, Ordering::SeqCst);
@@ -615,9 +624,9 @@ mod tests {
         assert_eq!(rpc.call("omni_createpayload_simplesend", &[json!(1), json!("1")]).unwrap().unwrap(), json!("00000000000000010000000005f5e100"));
         assert_eq!(rpc.call("omni_listpendingtransactions", &[]).unwrap().unwrap(), json!([]));
         assert!(rpc.call("omni_nosuchmethod", &[]).is_none() && rpc.call("getblockcount", &[]).is_none());
-        // without Omni (Bitcoin): only getaddresscoins
+        // without Omni (Bitcoin): only getaddresscoins and getrawtransaction
         let rpc = LtcRpc { omni: None, ..rpc };
-        assert_eq!(rpc.shared(), &["getaddresscoins"]);
+        assert_eq!(rpc.shared(), &["getaddresscoins", "getrawtransaction"]);
         assert!(rpc.call("omni_getinfo", &[]).is_none());
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -810,11 +819,11 @@ mod tests {
         let proto = Arc::new(ProtocolsSink::new(chaind_protocols::LTC_MAINNET, ord.clone()));
         let sinks: Vec<Arc<dyn chaind_core::sink::BlockSink>> = vec![ord.clone(), proto.clone(), omni.clone()];
         let idx = Arc::new(index::Index::open_with(&d, sinks).unwrap());
-        let rpc = LtcRpc { view, idx, omni: Some(omni), ord: Some(ord), proto: Some(proto), swap: None, started: SystemTime::now() };
+        let rpc = LtcRpc { view, idx, omni: Some(omni), ord: Some(ord), proto: Some(proto), swap: None, tx: None, started: SystemTime::now() };
         let shared = rpc.shared();
         assert_eq!(
             shared.len(),
-            1 + chaind_omni::rpc::METHODS.len() + chaind_ord::rpc::METHODS.len() + chaind_protocols::rpc::methods().len()
+            2 + chaind_omni::rpc::METHODS.len() + chaind_ord::rpc::METHODS.len() + chaind_protocols::rpc::methods().len()
         );
         assert!(shared.contains(&"ltc20_block_height") && shared.contains(&"ordmeta_status") && shared.contains(&"litemaps_state_hash") && shared.contains(&"litemaps_claim"));
         assert!(shared.contains(&"getaddresscoins") && shared.contains(&"omni_getinfo") && shared.contains(&"ord_status") && shared.contains(&"ord_outputs_address"));
@@ -926,7 +935,7 @@ mod tests {
         let view = ChainView { chain: "ltctest".into(), params: p, dir: d.clone(), store: store.clone(), progress: progress.clone(), mem: pool, mempool: mempool.clone(), blocks_out: Default::default() };
         let swap = Arc::new(SwapWatch::new(&d).unwrap());
         let idx = Arc::new(index::Index::open_with(&d, vec![swap.clone() as Arc<dyn chaind_core::sink::BlockSink>]).unwrap());
-        let rpc = LtcRpc { view, idx: idx.clone(), omni: None, ord: None, proto: None, swap: Some(swap.clone()), started: SystemTime::now() };
+        let rpc = LtcRpc { view, idx: idx.clone(), omni: None, ord: None, proto: None, swap: Some(swap.clone()), tx: None, started: SystemTime::now() };
         assert!(SWAP_METHODS.iter().all(|m| rpc.shared().contains(m)));
 
         // a P2WSH (32-byte program) address is watched; a P2PKH one is not
@@ -975,13 +984,23 @@ mod tests {
         let mid = mempool.lock().unwrap().accept(p, &raw_m, &index::Coins(idx.clone())).unwrap();
         assert_eq!(rpc.call("getspender", &[json!(cb.txid.to_hex()), json!(2)]).unwrap().unwrap(), json!({"txid": mid.to_hex(), "height": null}));
 
-        // getrawtransaction: from the mempool, from a block by height, not without the height
+        // getrawtransaction: from the mempool, from a block by height, without the height only with a txindex
         let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
         assert_eq!(rpc.call("getrawtransaction", &[json!(mid.to_hex())]).unwrap().unwrap(), json!({"hex": hex(&raw_m), "height": null}));
         assert_eq!(rpc.call("getrawtransaction", &[json!(t_w.txid.to_hex()), json!(2)]).unwrap().unwrap(), json!({"hex": hex(&t_w.raw), "height": 2}));
         assert_eq!(rpc.call("getrawtransaction", &[json!(t_w.txid.to_hex())]).unwrap().unwrap_err().0, -5);
         assert_eq!(rpc.call("getrawtransaction", &[json!(t_w.txid.to_hex()), json!(1)]).unwrap().unwrap_err().0, -5);
         assert_eq!(rpc.call("getrawtransaction", &[json!(t_w.txid.to_hex()), json!(7)]).unwrap().unwrap_err().0, -5);
+        // with the txindex: found without the height, as Core's txindex=1; one it does not hold yet is not
+        let tx = Arc::new(txindex::TxIndex::open(&d).unwrap());
+        tx.add(1, &[b1.clone()]).unwrap();
+        let rpc = LtcRpc { tx: Some(tx.clone()), ..rpc };
+        assert_eq!(rpc.call("getrawtransaction", &[json!(cb.txid.to_hex())]).unwrap().unwrap(), json!({"hex": hex(&cb.raw), "height": 1}));
+        assert_eq!(rpc.call("getrawtransaction", &[json!(t_w.txid.to_hex())]).unwrap().unwrap_err().0, -5);
+        tx.add(2, &[b2.clone()]).unwrap();
+        assert_eq!(rpc.call("getrawtransaction", &[json!(t_w.txid.to_hex())]).unwrap().unwrap(), json!({"hex": hex(&t_w.raw), "height": 2}));
+        let rpc = LtcRpc { tx: None, ..rpc };
+        drop(tx);
 
         // a reorg takes block 2 back: its record goes with it
         let mut w = idx.env.write_txn().unwrap();
@@ -998,10 +1017,11 @@ mod tests {
         w.commit().unwrap();
         assert_eq!(swap.len(), 0);
 
-        // without the sink (ltcmain, btcmain): no such methods, not shared
+        // without the sink (ltcmain, btcmain): no such methods, not shared; getrawtransaction stays (every chain)
         let rpc = LtcRpc { swap: None, ..rpc };
         assert!(rpc.call("getspender", &[json!(cb.txid.to_hex()), json!(0)]).is_none());
-        assert!(!rpc.shared().contains(&"watchaddress"));
+        assert!(!rpc.shared().contains(&"watchaddress") && rpc.shared().contains(&"getrawtransaction"));
+        assert_eq!(rpc.call("getrawtransaction", &[json!(t_w.txid.to_hex()), json!(2)]).unwrap().unwrap(), json!({"hex": hex(&t_w.raw), "height": 2}));
         drop(rpc);
         drop(idx);
         let _ = std::fs::remove_dir_all(&d);
