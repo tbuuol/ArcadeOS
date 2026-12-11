@@ -175,8 +175,8 @@ fn r2_listtransactions_the_w_key_its_reorg_and_way_2() {
     let wb = c.w_keys();
     assert!(!wb.is_empty());
     {
-        let mut w = c.i.env.write_txn().unwrap();
-        let s = crate::store::Store::open(&c.i.env, &mut w).unwrap();
+        let mut w = c.omni.env().unwrap().write_txn().unwrap();
+        let s = crate::store::Store::open(&c.omni.env().unwrap(), &mut w).unwrap();
         s.put_raw(&mut w, b"!r", &[]).unwrap();
         w.commit().unwrap();
     }
@@ -184,13 +184,13 @@ fn r2_listtransactions_the_w_key_its_reorg_and_way_2() {
     assert_eq!(c.omni.dump().unwrap(), before);
     // ein Stand ohne Schema (vor `w`): beim Oeffnen ein einmaliges Neu-Einlesen, das `w` nachholt
     {
-        let mut w = c.i.env.write_txn().unwrap();
-        let s = crate::store::Store::open(&c.i.env, &mut w).unwrap();
+        let mut w = c.omni.env().unwrap().write_txn().unwrap();
+        let s = crate::store::Store::open(&c.omni.env().unwrap(), &mut w).unwrap();
         for k in &wb {
             s.delete_raw(&mut w, k).unwrap();
         }
         s.delete_raw(&mut w, b"!v").unwrap();
-        OmniSink::new(REG).open(&c.i.env, &mut w).unwrap();
+        OmniSink::new(REG).open(&c.omni.env().unwrap(), &mut w).unwrap();
         assert!(s.get(&w, b"!r").unwrap().is_some());
         assert_eq!(s.get(&w, b"!v").unwrap().as_deref(), Some(&crate::state::SCHEMA.to_be_bytes()[..]));
         w.commit().unwrap();

@@ -21,6 +21,12 @@ impl Store {
         Ok(Store { kv, undo })
     }
 
+    /// Beim Aufholen (der eigene Omni-Index, crate::run): beide Tabellen fuer diese Schreib-Transaktion in den Speicher,
+    /// wenn sie zusammen hoechstens `max` Bytes halten; dann fragt kein Lesen mehr die Platte. false = zu gross.
+    pub fn hold(&self, w: &mut RwTxn, max: u64) -> Result<bool, String> {
+        Ok(self.kv.hold(w, max).map_err(e)? && self.undo.hold(w, max).map_err(e)?)
+    }
+
     /// Nur lesend an bestehende Tabellen haengen (Vergleichswerkzeug): legt nichts an
     pub fn open_ro(env: &Env) -> Result<Store, String> {
         let kv = env.open_table("omni").ok_or("omni: Tabelle fehlt")?;

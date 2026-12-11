@@ -144,14 +144,15 @@ impl BlockSource for StoreBlocks<'_> {
 }
 
 /// Eine Kette fuer die Szenarien: die Bloecke gehen in einen ChainStore, und der echte Index-Durchlauf des Ketten-Moduls
-/// (chaind_ltc::run, mit UTXO, Omni, Reorg-Erkennung und Weg 2) traegt sie ein, wie live
+/// (chaind_ltc::run, mit UTXO und der Omni-Liste) traegt sie ein, dahinter der eigene Omni-Index (crate::run,
+/// eigene Datenbank, Reorg mit eigenem Rueckweg, Weg 2 aus der Liste), wie live
 struct Chain {
     i: Arc<Index>,
     omni: Arc<OmniSink>,
     dir: std::path::PathBuf,
     store: Arc<ChainStore>,
     progress: Arc<Progress>,
-    run: Option<std::thread::JoinHandle<()>>,
+    run: Vec<std::thread::JoinHandle<()>>,
     params: &'static ChainParams,
     height: u32,
     time: u32,
@@ -174,7 +175,8 @@ impl Chain {
         let dir = std::env::temp_dir().join(format!("chaind-omni-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let omni = Arc::new(sink);
-        let i = Arc::new(Index::open_with(&dir, vec![omni.clone() as Arc<dyn BlockSink>]).unwrap());
+        let list = Arc::new(crate::list::OmniList::new(omni.net));
+        let i = Arc::new(Index::open_with(&dir, vec![list.clone() as Arc<dyn BlockSink>]).unwrap());
         let store = Arc::new(ChainStore::open(&dir.join("blocks")).unwrap());
         let progress = Arc::new(Progress::default());
         progress.live.store(true, Ordering::SeqCst);
@@ -183,8 +185,11 @@ impl Chain {
         let pool = Arc::new(Pool::new(1 << 30));
         let mempool = Arc::new(Mutex::new(Mempool::new(tag, pool.clone(), 1000)));
         let view = ChainView { chain: tag.into(), params, dir: dir.clone(), store: store.clone(), progress: progress.clone(), mem: pool, mempool, blocks_out: Default::default() };
+        crate::run::open(&view, &omni).unwrap();
+        let (v, o, idx) = (view.clone(), omni.clone(), i.clone() as Arc<dyn chaind_core::sink::IndexReader>);
+        let mut run = vec![std::thread::spawn(move || crate::run::run(v, o, list, idx))];
         let idx = i.clone();
-        let run = Some(std::thread::spawn(move || chaind_ltc::run(view, idx)));
+        run.push(std::thread::spawn(move || chaind_ltc::run(view, idx)));
         Chain { i, omni, dir, store, progress, run, params, height: 0, time: T0, utxo: HashMap::new() }
     }
 
@@ -240,14 +245,15 @@ impl Chain {
         }
         let b = Block::parse_with(&raw, &self.params.format).unwrap();
         // omni_dryrun: derselbe Block auf Wegwerf-Stand, bevor der Index ihn hat; nachher muss er genau das Verbuchte sein
-        let dry = self.dry_recs(&b, h);
+        let spent = self.spent_of(&b, h);
+        let dry = spent.as_ref().and_then(|s| self.omni.dry_run(&b, h, s).ok());
         self.store.put_header(h, &b.id, &b.header).unwrap();
         self.store.put_block(h, &raw).unwrap();
         self.progress.htip.store(h, Ordering::SeqCst);
         self.progress.stored.store(h, Ordering::SeqCst);
         if !self.wait_index(h) {
-            // der Index steht: den Fehler im Trockenlauf holen (ohne Commit)
-            return Err(self.dry_run(h, &b));
+            // der Index oder Omni steht: den Fehler im Trockenlauf holen (ohne Commit)
+            return Err(self.dry_run(h, &b, spent.as_deref()));
         }
         if let Some(dry) = dry {
             let real: Vec<(String, serde_json::Value)> = self.omni.block_txs(h).unwrap().into_iter().map(|t| (t.clone(), self.omni.transaction(&t).unwrap().unwrap())).collect();
@@ -259,10 +265,10 @@ impl Chain {
     }
 
 
-    /// Der Trockenlauf des Blocks `h` (OmniSink::dry_run) mit den Muenzen aus dem Index bzw. aus frueheren Transaktionen
-    /// desselben Blocks; None, wenn ein Neu-Einlesen aussteht oder der Index den Block nicht nimmt
-    fn dry_recs(&self, b: &Block, h: u32) -> Option<Vec<(String, serde_json::Value)>> {
-        if self.i.indexed() != h - 1 {
+    /// Die Muenzen, die der Block `h` ausgibt, aus dem Index bzw. aus frueheren Transaktionen desselben Blocks (vor dem
+    /// Eintragen); None, wenn Index oder Omni nicht an `h - 1` stehen oder eine Muenze fehlt
+    fn spent_of(&self, b: &Block, h: u32) -> Option<Vec<Vec<Coin>>> {
+        if self.i.indexed() != h - 1 || self.omni.done().0 != h - 1 {
             return None;
         }
         let mut spent = Vec::new();
@@ -282,14 +288,14 @@ impl Chain {
             }
             spent.push(coins);
         }
-        self.omni.dry_run(b, h, &spent).ok()
+        Some(spent)
     }
 
     /// Bis der Index an `h` steht und kein Neu-Einlesen mehr laeuft; false nach 5 s ohne das
     fn wait_index(&self, h: u32) -> bool {
         let t0 = std::time::Instant::now();
         while t0.elapsed() < std::time::Duration::from_secs(5) {
-            if self.progress.indexed.load(Ordering::SeqCst) == h && self.i.indexed() == h && !self.omni.reparse_pending().unwrap() {
+            if self.progress.indexed.load(Ordering::SeqCst) == h && self.i.indexed() == h && self.omni.done().0 == h && !self.omni.reparse_pending().unwrap() {
                 return true;
             }
             self.progress.wake();
@@ -298,11 +304,14 @@ impl Chain {
         false
     }
 
-    fn dry_run(&self, h: u32, b: &Block) -> String {
-        match self.i.sink_work(&StoreBlocks(&self.store, h - 1, self.params), h - 1) {
-            Err(e) => return e,
-            Ok(true) => return "Neu-Einlesen nicht fertig".into(),
-            Ok(false) => {}
+    /// Warum Block `h` nicht durchgeht: Omni im Trockenlauf (seit Schritt 3 haelt ein Omni-Fehler nur Omni an), sonst
+    /// der Index selbst
+    fn dry_run(&self, h: u32, b: &Block, spent: Option<&[Vec<Coin>]>) -> String {
+        if let Some(Err(e)) = spent.map(|s| self.omni.dry_run(b, h, s)) {
+            return e;
+        }
+        if self.i.indexed() == h {
+            return format!("Omni kam nicht ueber Block {h} (steht bei {})", self.omni.done().0);
         }
         let mut w = self.i.env.write_txn().unwrap();
         match self.i.apply_block(&mut w, b, h) {
@@ -366,7 +375,7 @@ impl Drop for Chain {
     fn drop(&mut self) {
         self.progress.stop.store(true, Ordering::SeqCst);
         self.progress.wake();
-        if let Some(t) = self.run.take() {
+        for t in self.run.drain(..) {
             let _ = t.join();
         }
         let _ = std::fs::remove_dir_all(&self.dir);

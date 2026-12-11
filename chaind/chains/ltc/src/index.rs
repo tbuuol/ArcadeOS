@@ -654,9 +654,27 @@ impl Index {
         self.meta.put(w, b"indexed", &h.to_be_bytes()).map_err(|e| e.to_string())
     }
 
+    /// The id of the block at `h` as this index keeps it (the last UNDO_KEEP blocks), in a reader's transaction
+    pub fn id_in(&self, r: &RoTxn, h: u32) -> Option<[u8; 32]> {
+        self.ids.get(r, &h.to_be_bytes()[..]).ok().flatten().and_then(|v| v.try_into().ok())
+    }
+
     fn id_at(&self, h: u32) -> Option<[u8; 32]> {
         let r = self.env.read_txn().ok()?;
         self.ids.get(&r, &h.to_be_bytes()[..]).ok().flatten().and_then(|v| v.try_into().ok())
+    }
+}
+
+/// What Omni's own index (chaind_omni::run) reads from the coin index
+impl chaind_core::sink::IndexReader for Index {
+    fn env(&self) -> &Env {
+        &self.env
+    }
+    fn indexed(&self) -> u32 {
+        Index::indexed(self)
+    }
+    fn id_in(&self, r: &RoTxn, h: u32) -> Option<[u8; 32]> {
+        Index::id_in(self, r, h)
     }
 }
 

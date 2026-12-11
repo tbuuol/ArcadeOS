@@ -18,6 +18,7 @@ use chaind_core::config::ChainConf;
 use chaind_core::module::{ChainRpc, ModuleRun, RpcError};
 use chaind_core::{ChainModule, ChainView};
 use serde_json::{json, Value};
+use chaind_omni::list::OmniList;
 use chaind_omni::state::OmniSink;
 use chaind_ord::index::OrdSink;
 use chaind_protocols::sink::ProtocolsSink;
@@ -72,12 +73,7 @@ impl ChainModule for Ltc {
             proto = Some(p);
             ord = Some(s);
         }
-        let mut sink = None;
-        if let Some(net) = omni {
-            let s = Arc::new(chaind_omni::state::OmniSink::new(net));
-            sinks.push(s.clone());
-            sink = Some(s);
-        }
+        let sink = omni.map(|net| omni_for(net, &mut sinks));
         let swap = swapwatch_for(chain, &view, &mut sinks)?;
         start_index_with(view, sinks, sink, ord, proto, swap)
     }
@@ -115,12 +111,18 @@ impl ChainModule for Btc {
     fn start(&self, chain: &str, view: ChainView, _conf: &ChainConf) -> Result<ModuleRun, String> {
         // Omni runs in the index pass, for now only on regtest (testnet4 and Litecoin follow in later steps of the plan)
         let mut sinks: Vec<Arc<dyn chaind_core::sink::BlockSink>> = Vec::new();
-        if chain == "btcregtest" {
-            sinks.push(Arc::new(chaind_omni::state::OmniSink::new(&chaind_omni::params::OMNI_BTCREGTEST)));
-        }
+        let sink = (chain == "btcregtest").then(|| omni_for(&chaind_omni::params::OMNI_BTCREGTEST, &mut sinks));
         let swap = swapwatch_for(chain, &view, &mut sinks)?;
-        start_index_with(view, sinks, None, None, None, swap)
+        start_index_with(view, sinks, sink, None, None, swap)
     }
+}
+
+/// Omni (step 3 of the index rebuild): the coin index writes the Omni list (a sink in its pass), Omni itself runs
+/// behind it with its own database and thread (chaind_omni::run)
+fn omni_for(net: &'static chaind_omni::params::OmniNet, sinks: &mut Vec<Arc<dyn chaind_core::sink::BlockSink>>) -> (Arc<OmniSink>, Arc<OmniList>) {
+    let list = Arc::new(OmniList::new(net));
+    sinks.push(list.clone());
+    (Arc::new(OmniSink::new(net)), list)
 }
 
 /// Atomic swaps (plan step S3): the swapwatch sink, on the testnets only (ltctest, btctest). It needs no history, so
@@ -139,12 +141,20 @@ fn swapwatch_for(chain: &str, view: &ChainView, sinks: &mut Vec<Arc<dyn chaind_c
 fn start_index_with(
     view: ChainView,
     sinks: Vec<Arc<dyn chaind_core::sink::BlockSink>>,
-    omni: Option<Arc<OmniSink>>,
+    omni: Option<(Arc<OmniSink>, Arc<OmniList>)>,
     ord: Option<Arc<OrdSink>>,
     proto: Option<Arc<ProtocolsSink>>,
     swap: Option<Arc<SwapWatch>>,
 ) -> Result<ModuleRun, String> {
     let idx = Arc::new(index::Index::open_with(&view.dir, sinks)?);
+    let mut handles = Vec::new();
+    // Omni on its own: its database first (the RPC reads it), then its thread behind the coin index
+    if let Some((o, list)) = &omni {
+        chaind_omni::run::open(&view, o)?;
+        let (v, o, list, i) = (view.clone(), o.clone(), list.clone(), idx.clone() as Arc<dyn chaind_core::sink::IndexReader>);
+        handles.push(std::thread::Builder::new().name(format!("{}-omni", view.chain)).spawn(move || chaind_omni::run::run(v, o, list, i)).map_err(|e| e.to_string())?);
+    }
+    let omni = omni.map(|(o, _)| o);
     let name = format!("{}-idx", view.chain);
     // the transaction index (as Core's txindex=1): its own database and thread, behind the coin index
     let tx = Arc::new(txindex::TxIndex::open(&view.dir)?);
@@ -153,7 +163,8 @@ fn start_index_with(
     let (tx_view, tx_idx) = (view.clone(), idx.clone());
     let t = std::thread::Builder::new().name(format!("{}-tx", view.chain)).spawn(move || txindex::run(tx_view, tx, move || tx_idx.indexed())).map_err(|e| e.to_string())?;
     let h = std::thread::Builder::new().name(name).spawn(move || index::run(view, idx)).map_err(|e| e.to_string())?;
-    Ok(ModuleRun { handles: vec![h, t], rpc: Some(rpc), coins: Some(Arc::new(index::Coins(idx_for_coins))) })
+    handles.extend([h, t]);
+    Ok(ModuleRun { handles, rpc: Some(rpc), coins: Some(Arc::new(index::Coins(idx_for_coins))) })
 }
 
 /// The module's RPC: what its index can answer.
@@ -263,17 +274,27 @@ impl chaind_protocols::rpc::ProtoChain for ProtoView<'_> {
     }
 }
 
+/// How far Omni may be behind the coin index and still answer (it follows a new block within moments)
+const OMNI_SLACK: u32 = 1;
+
 /// What the omni_* methods read from the chain: the index's height, the core's headers and raw blocks, the mempool and
 /// the coins (index, then mempool)
 struct OmniView<'a>(&'a LtcRpc);
 
 impl chaind_omni::rpc::OmniChain for OmniView<'_> {
     fn ready(&self) -> Result<(), RpcError> {
-        // as getaddresscoins: only Live and caught up (plan step 10.4: no partial states during a rebuild)
-        self.0.ready()
+        // as getaddresscoins: only Live and caught up (plan step 10.4: no partial states during a rebuild); and Omni, in
+        // its own thread, at most a block behind the coin index and not reading its list again
+        self.0.ready()?;
+        let Some(o) = self.0.omni.as_ref() else { return Ok(()) };
+        let (done, behind) = (o.done().0, self.0.idx.indexed());
+        if done + OMNI_SLACK < behind || o.reparse_pending().unwrap_or(true) {
+            return Err((-28, format!("Omni is catching up (block {done} of {behind})")));
+        }
+        Ok(())
     }
     fn tip(&self) -> u32 {
-        self.0.idx.indexed()
+        self.0.omni.as_ref().map_or(0, |o| o.done().0)
     }
     fn block_id(&self, height: u32) -> Option<(String, u32)> {
         let v = &self.0.view;

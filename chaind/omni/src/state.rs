@@ -981,10 +981,22 @@ const REPARSE_TIME: Duration = Duration::from_secs(5);
 enum Inputs<'a> {
     Live(&'a [Vec<Coin>]),
     Stored,
+    /// aus der Omni-Liste (crate::list): je Transaktion in `txs` ihre Eingaenge, in derselben Reihenfolge
+    Listed(&'a [Vec<(Vec<u8>, u64)>]),
+    /// dasselbe beim Neu-Einlesen aus der Liste (Weg 2: darf laufen, waehrend `!r`/`!p` stehen)
+    Relisted(&'a [Vec<(Vec<u8>, u64)>]),
+}
+
+/// Ein Block, wie der Omni-Index ihn aus der Omni-Liste und dem Block-Kopf bekommt: Zeit, Kennung und die Kandidaten
+/// (Position im Block, Transaktion, Eingaenge)
+pub struct Listed {
+    pub time: u32,
+    pub id: arcade_chain::Hash256,
+    pub txs: Vec<(usize, Tx, Vec<(Vec<u8>, u64)>)>,
 }
 
 /// I-Eintrag: Anzahl u32 BE, je Eingang Betrag u64 BE, Skriptlaenge u32 BE, Skript
-fn encode_inputs(coins: &[(Vec<u8>, u64)]) -> Vec<u8> {
+pub(crate) fn encode_inputs(coins: &[(Vec<u8>, u64)]) -> Vec<u8> {
     let mut v = (coins.len() as u32).to_be_bytes().to_vec();
     for (script, value) in coins {
         v.extend(value.to_be_bytes());
@@ -1090,17 +1102,31 @@ impl OmniSink {
 
     /// Ein Block (mastercore_handler_block_begin, _tx, _block_end); die Eingaenge aus dem Indexlauf oder dem Gemerkten
     fn apply(&self, w: &mut RwTxn, block: &Block, height: u32, inputs: Inputs) -> R<()> {
+        let txs: Vec<(usize, &Tx)> = block.txs.iter().enumerate().collect();
+        self.apply_txs(w, block.header.time, block.id.to_hex(), height, &txs, inputs)
+    }
+
+    /// Ein Block aus der Omni-Liste (der eigene Omni-Index, chains/ltc omnirun)
+    pub fn connect_listed(&self, w: &mut RwTxn, height: u32, l: &Listed) -> R<()> {
+        let txs: Vec<(usize, &Tx)> = l.txs.iter().map(|(i, t, _)| (*i, t)).collect();
+        let inputs: Vec<Vec<(Vec<u8>, u64)>> = l.txs.iter().map(|(_, _, c)| c.clone()).collect();
+        self.apply_txs(w, l.time, l.id.to_hex(), height, &txs, Inputs::Listed(&inputs))
+    }
+
+    /// `txs`: die Transaktionen des Blocks, die Omni ansehen soll, mit ihrer Position im Block (alle oder eine
+    /// Obermenge der Omni-Kandidaten)
+    fn apply_txs(&self, w: &mut RwTxn, time: u32, block_hash: String, height: u32, txs: &[(usize, &Tx)], inputs: Inputs) -> R<()> {
         let (_, store) = self.db()?;
         if height > UNDO_KEEP {
             store.forget_block(w, height - UNDO_KEEP)?;
         }
         // ein Neu-Einlesen muss fertig sein, bevor der Indexlauf einen neuen Block bringt (pending_work)
-        if matches!(inputs, Inputs::Live(_)) && (store.get(w, b"!r")?.is_some() || store.get(w, b"!p")?.is_some()) {
+        if matches!(inputs, Inputs::Live(_) | Inputs::Listed(_)) && (store.get(w, b"!r")?.is_some() || store.get(w, b"!p")?.is_some()) {
             return Err("omni: ein Neu-Einlesen steht aus, der Index haette warten muessen".into());
         }
         let mut b = store.batch(w, height);
         let g = globals_from(b.get(b"g")?);
-        let mut c = Ctx { b: &mut b, net: self.net, g, height, time: block.header.time, block_hash: block.id.to_hex() };
+        let mut c = Ctx { b: &mut b, net: self.net, g, height, time, block_hash };
         // Blockbeginn: Aktivierungen, die jetzt gelten; abgelaufene Crowdsales (im Rueckweg dieses Blocks)
         c.check_live_activations()?;
         c.expire_crowds()?;
@@ -1109,7 +1135,7 @@ impl OmniSink {
             // NULLDATA_BLOCK, wie er vor der jeweiligen Transaktion gilt (Feature 1): nur eine Omni-Transaktion kann ihn
             // aendern, also wird er nur nach einer solchen neu gelesen
             let (mut nulldata, mut reread) = (c.param(Rule::ClassC)?, false);
-            for (idx, tx) in block.txs.iter().enumerate() {
+            for (j, &(idx, tx)) in txs.iter().enumerate() {
                 if std::mem::take(&mut reread) {
                     nulldata = c.param(Rule::ClassC)?;
                 }
@@ -1128,6 +1154,12 @@ impl OmniSink {
                     Inputs::Stored => {
                         let v = c.b.get(&ik)?.ok_or_else(|| format!("omni: Neu-Einlesen: die Eingaenge von {} (Block {height}) fehlen", tx.txid.to_hex()))?;
                         decode_inputs(&v).ok_or_else(|| format!("omni: gemerkte Eingaenge von {} unlesbar", tx.txid.to_hex()))?
+                    }
+                    // aus der Liste; `I` wie bisher (die RPC liest daraus die Eingaenge bestaetigter Transaktionen)
+                    Inputs::Listed(l) | Inputs::Relisted(l) => {
+                        let coins = l.get(j).cloned().unwrap_or_default();
+                        c.b.put_raw(&ik, &encode_inputs(&coins))?;
+                        coins
                     }
                 };
                 let Some(p) = decode::parse_at(self.net, tx, &coins, height, nulldata) else { continue };
@@ -1381,6 +1413,59 @@ impl OmniSink {
 
     fn db(&self) -> R<&(Env, Store)> {
         self.db.get().ok_or_else(|| "omni: nicht geoeffnet".to_string())
+    }
+
+    /// Die eigene Datenbank des Omni-Index (chains/ltc omnirun): Schreib-Transaktionen dort
+    pub fn env(&self) -> R<&Env> {
+        Ok(&self.db()?.0)
+    }
+
+    /// Beim Aufholen: Omnis Tabellen fuer diese Schreib-Transaktion im Speicher (Store::hold)
+    pub fn hold(&self, w: &mut RwTxn, max: u64) -> R<bool> {
+        self.db()?.1.hold(w, max)
+    }
+
+    /// Der letzte Block, den der Omni-Index eingetragen hat, mit seiner Kennung (`!d`; 0 = keiner)
+    pub fn done(&self) -> (u32, Option<[u8; 32]>) {
+        let Ok(Some(v)) = self.read(|s, r| s.get(r, b"!d")) else { return (0, None) };
+        let h = v.get(..4).and_then(|x| x.try_into().ok()).map(u32::from_be_bytes).unwrap_or(0);
+        (h, v.get(4..36).and_then(|x| x.try_into().ok()))
+    }
+
+    pub fn set_done(&self, w: &mut RwTxn, height: u32, id: Option<[u8; 32]>) -> R<()> {
+        let mut v = height.to_be_bytes().to_vec();
+        if let Some(id) = id {
+            v.extend(id);
+        }
+        self.db()?.1.put_raw(w, b"!d", &v)
+    }
+
+    /// Weg 2 im eigenen Omni-Index: wie `pending_work`, nur aus der Omni-Liste statt aus Bloecken und `I`, bis
+    /// `done` (der Block, den der Omni-Index haelt; `!d` bleibt stehen). Ein Stueck je Aufruf; true = es bleibt Arbeit.
+    pub fn reparse_listed(&self, w: &mut RwTxn, done: u32, listed: &dyn Fn(u32) -> R<Listed>) -> R<bool> {
+        let (_, store) = self.db()?;
+        if store.get(w, b"!r")?.is_some() {
+            store.clear_except(w, &[&b"T"[..], b"!v", b"!d"])?;
+            store.put_raw(w, b"!p", &self.net.start.max(1).to_be_bytes())?;
+        }
+        let Some(next) = store.get(w, b"!p")? else { return Ok(false) };
+        let mut h = u32::from_be_bytes(next.as_slice().try_into().map_err(|_| "omni: !p unlesbar".to_string())?);
+        let t0 = Instant::now();
+        let mut n = 0;
+        while h <= done && n < REPARSE_BLOCKS && t0.elapsed() < REPARSE_TIME {
+            let l = listed(h)?;
+            let txs: Vec<(usize, &Tx)> = l.txs.iter().map(|(i, t, _)| (*i, t)).collect();
+            let inputs: Vec<Vec<(Vec<u8>, u64)>> = l.txs.iter().map(|(_, _, c)| c.clone()).collect();
+            self.apply_txs(w, l.time, l.id.to_hex(), h, &txs, Inputs::Relisted(&inputs))?;
+            h += 1;
+            n += 1;
+        }
+        if h > done {
+            store.delete_raw(w, b"!p")?;
+            return Ok(false);
+        }
+        store.put_raw(w, b"!p", &h.to_be_bytes())?;
+        Ok(true)
     }
 
     /// Lesen im aktuellen Stand

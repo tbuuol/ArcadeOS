@@ -1,5 +1,5 @@
 //! Etappe 8: den Omni-Stand von chaind (tLTC) gegen omnilited vergleichen. Nur lesend auf beiden Seiten.
-//!   cargo run --release --example omnicompare -- <index.rocks> <omnilited datadir> <rpc port> [--wait] [--chaind <host:port> [--chaind-cookie <datei>]]
+//!   cargo run --release --example omnicompare -- <omni.rocks> <omnilited datadir> <rpc port> [--wait] [--chaind <host:port> [--chaind-cookie <datei>]]
 //! chaind: die LMDB-Umgebung des Index wird READ_ONLY geoeffnet (chaind schreibt weiter, LMDB erlaubt Leser daneben).
 //! omnilited: JSON-RPC ueber 127.0.0.1 mit dem Cookie aus <datadir>/testnet4/.cookie.
 //! Verglichen wird bei gleicher Blockhoehe: Konsens-Hash, jede Omni-Transaktion (gueltig, Grund, Block, Typ,
@@ -69,7 +69,7 @@ impl Report {
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a.len() < 4 {
-        eprintln!("omnicompare <index.rocks> <omnilited datadir> <rpc port> [--wait] [--chaind <host:port> [--chaind-cookie <datei>]]");
+        eprintln!("omnicompare <omni.rocks> <omnilited datadir> <rpc port> [--wait] [--chaind <host:port> [--chaind-cookie <datei>]]");
         std::process::exit(2);
     }
     let opt = |name: &str| a.iter().position(|x| x == name).and_then(|i| a.get(i + 1)).cloned();
@@ -93,14 +93,15 @@ fn main() {
 fn run(index: &str, datadir: &str, port: u16, wait: bool, chaind: Option<&Rpc>) -> R<()> {
     let cookie = std::fs::read(format!("{datadir}/testnet4/.cookie")).map_err(|e| format!("cookie: {e}"))?;
     let rpc = Rpc { addr: format!("127.0.0.1:{port}"), auth: Some(b64(cookie.trim_ascii())) };
-    // wie chains/ltc/src/index.rs, aber READ_ONLY
+    // Omnis eigene Datenbank (seit Schritt 3 des Index-Neubaus: omni.rocks neben index.rocks), READ_ONLY
     let open = || Env::open_read_only(std::path::Path::new(index)).map_err(|e| e.to_string());
     // nur lesend geoeffnet sieht man den Stand beim Oeffnen: fuer die Hoehe jedes Mal neu
     let indexed = || -> R<u32> {
         let env = open()?;
-        let meta: Table = env.open_table("meta").ok_or("meta fehlt")?;
+        // die Hoehe des Omni-Index: `!d` in seiner Tabelle `omni` (Hoehe BE + Kennung)
+        let t: Table = env.open_table("omni").ok_or("omni fehlt")?;
         let r = env.read_txn().map_err(|e| e.to_string())?;
-        Ok(meta.get(&r, b"indexed").map_err(|e| e.to_string())?.and_then(|v| v.try_into().ok()).map(u32::from_be_bytes).unwrap_or(0))
+        Ok(t.get(&r, b"!d").map_err(|e| e.to_string())?.and_then(|v| v.get(..4).and_then(|x| x.try_into().ok())).map(u32::from_be_bytes).unwrap_or(0))
     };
     let omni = OmniSink::new(&chaind_omni::params::OMNILITE_LTCTEST);
 

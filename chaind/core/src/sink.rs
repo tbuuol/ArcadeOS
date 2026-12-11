@@ -61,3 +61,12 @@ pub trait BlockSink: Send + Sync {
         false
     }
 }
+
+/// What an index of its own behind the coin index (Omni, step 3 of the index rebuild) reads from the coin index: its
+/// database (for tables written in its pass, such as the Omni list), how far it is, and the id it keeps of a recent block
+pub trait IndexReader: Send + Sync {
+    fn env(&self) -> &crate::kv::Env;
+    fn indexed(&self) -> u32;
+    /// The id of the block at `h` as the coin index keeps it (its last blocks), in a reader's transaction
+    fn id_in(&self, r: &crate::kv::RoTxn, h: u32) -> Option<[u8; 32]>;
+}
