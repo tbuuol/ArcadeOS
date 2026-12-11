@@ -122,7 +122,8 @@ pub fn call(sink: &OrdSink, chain: &dyn OrdChain, method: &str, p: &[Value]) -> 
     return None;
   }
   // die Sats des Netzes der Kette (Litecoin oder, auf tBTC, Bitcoin) fuer alles in diesem Aufruf
-  Some(crate::sat::with_coin(sink.coin(), || chain.ready().and_then(|_| dispatch(sink, chain, method, p))))
+  // and one picture of Ord: its RAM layer as it is now, for every read and reference of the call
+  Some(crate::sat::with_coin(sink.coin(), || sink.pinned(|| chain.ready().and_then(|_| dispatch(sink, chain, method, p)))))
 }
 
 fn dispatch(sink: &OrdSink, chain: &dyn OrdChain, method: &str, p: &[Value]) -> Res {

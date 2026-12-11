@@ -60,8 +60,9 @@ impl ProtocolsSink {
 
   /// Read with the table and a read transaction
   pub fn read<T>(&self, f: impl FnOnce(&RoTxn, &Db) -> R<T>) -> R<T> {
-    let (env, db) = self.db()?;
-    let r = env.read_txn().map_err(|e| e.to_string())?;
+    let (_, db) = self.db()?;
+    // the same picture as Ord's queries: disk + Ord's RAM layer (the protocols' rows of those blocks are in it too)
+    let r = self.ord.read_txn()?;
     f(&r, db)
   }
 

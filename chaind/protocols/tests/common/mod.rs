@@ -468,3 +468,60 @@ impl Context {
     self.send(&[(h, i, vout, Vec::new())], outputs)
   }
 }
+
+/// Ord up to the tip (2026-12-11): an Ord index of its own with its protocols, as on the box (ordrun: own values, own
+/// database), for the RAM layer
+pub struct Own {
+  pub ord: Arc<OrdSink>,
+  pub proto: Arc<ProtocolsSink>,
+  pub env: chaind_core::kv::Env,
+}
+
+impl Context {
+  pub fn own(&self, name: &str) -> Own {
+    let ord = Arc::new(OrdSink::new(Heights { first_inscription: 0, jubilee: 1_000_000, coin: chaind_ord::sat::Coin::Litecoin }));
+    ord.set_blocks(Box::new(OwnStoreBlocks(self.store.clone())));
+    let proto = Arc::new(ProtocolsSink::new(config(1_000_000), ord.clone()));
+    let d = self.dir.join(name);
+    std::fs::create_dir_all(&d).unwrap();
+    let env = chaind_core::kv::Env::open(&d).unwrap();
+    let mut w = env.write_txn().unwrap();
+    ord.open(&env, &mut w).unwrap();
+    proto.open(&env, &mut w).unwrap();
+    w.commit().unwrap();
+    Own { ord, proto, env }
+  }
+
+  /// Blocks from..=to into `w`: Ord, then its protocols (as ordrun does)
+  fn own_blocks(&self, o: &Own, w: &mut chaind_core::kv::RwTxn, from: u32, to: u32) -> Vec<[u8; 32]> {
+    let blocks = self.blocks.borrow();
+    let lookup = |txid: &Txid, vout: u32| -> Result<Option<(Vec<u8>, u32)>, String> {
+      Ok(blocks.iter().enumerate().find_map(|(h, txs)| {
+        txs.iter().find(|t| &t.txid.0 == txid).and_then(|t| t.outputs.get(vout as usize)).map(|o| (o.script_pubkey.clone(), h as u32))
+      }))
+    };
+    (from..=to)
+      .map(|h| {
+        let id = self.store.id_at(h).unwrap().0;
+        let b = Block::parse_with(&self.store.block(h).unwrap(), &test_params().format).unwrap();
+        o.ord.connect_own(w, &b, h, id, &lookup).unwrap();
+        o.proto.connect(w, &b, h, &[]).unwrap();
+        id
+      })
+      .collect()
+  }
+
+  /// On disk
+  pub fn own_commit(&self, o: &Own, from: u32, to: u32) {
+    let mut w = o.env.write_txn().unwrap();
+    self.own_blocks(o, &mut w, from, to);
+    w.commit().unwrap();
+  }
+
+  /// In RAM above the disk (from - 1)
+  pub fn own_layer(&self, o: &Own, from: u32, to: u32) {
+    let mut w = o.env.write_txn().unwrap();
+    let ids = self.own_blocks(o, &mut w, from, to);
+    o.ord.set_layer(Some(chaind_ord::index::OrdLayer { layer: w.into_layer().unwrap(), settled: from - 1, top: to, ids }));
+  }
+}

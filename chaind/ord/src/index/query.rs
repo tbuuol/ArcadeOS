@@ -16,10 +16,6 @@ use chaind_core::kv::RoTxn;
 
 type R<T> = Result<T, String>;
 
-fn e(x: chaind_core::kv::Error) -> String {
-  x.to_string()
-}
-
 fn be_u32(v: &[u8]) -> R<u32> {
   v.try_into().map(u32::from_be_bytes).map_err(|_| "ord: Zahl unlesbar".to_string())
 }
@@ -27,8 +23,9 @@ fn be_u32(v: &[u8]) -> R<u32> {
 impl OrdSink {
   /// Lesend auf den Tabellen arbeiten
   pub fn read<T>(&self, f: impl FnOnce(&RoTxn, &super::store::Store) -> R<T>) -> R<T> {
-    let (env, store) = self.db()?;
-    let r = env.read_txn().map_err(e)?;
+    let (_, store) = self.db()?;
+    // Platte + RAM-Schicht (die festgehaltene des Aufrufs, sonst die aktuelle)
+    let r = self.read_txn()?;
     f(&r, store)
   }
 

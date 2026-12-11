@@ -193,14 +193,21 @@ impl Env {
         let snap = self.0.db.snapshot();
         let mut opts = ReadOptions::default();
         opts.set_snapshot(&snap);
-        Ok(RoTxn { env: &self.0, opts, snap: Some(snap), changes: Vec::new(), held: Vec::new() })
+        Ok(RoTxn { env: &self.0, opts, snap: Some(snap), changes: Arc::default(), held: Vec::new() })
+    }
+
+    /// A picture of the disk now with `layer` over it: what is in the layer counts, the rest is the disk's
+    pub fn read_txn_with(&self, layer: &Layer) -> Result<RoTxn<'_>> {
+        let mut r = self.read_txn()?;
+        r.changes = layer.0.clone();
+        Ok(r)
     }
 
     /// The only writer: waits for another one to end
     pub fn write_txn(&self) -> Result<RwTxn<'_>> {
         // a writer that panicked has written nothing: the lock guards no data
         let lock = self.0.writer.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(RwTxn { r: RoTxn { env: &self.0, opts: ReadOptions::default(), snap: None, changes: Vec::new(), held: Vec::new() }, tail: WriteBatch::default(), bytes: 0, _lock: lock })
+        Ok(RwTxn { r: RoTxn { env: &self.0, opts: ReadOptions::default(), snap: None, changes: Arc::default(), held: Vec::new() }, tail: WriteBatch::default(), bytes: 0, _lock: lock })
     }
 
     /// Merge each table into one sorted run (after a build: least space, fastest reads)
@@ -228,12 +235,29 @@ impl Env {
 }
 
 /// What a transaction changed in one table
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Changes {
     /// everything on disk is gone; only `map` counts
     cleared: bool,
     /// None = removed
     map: BTreeMap<Box<[u8]>, Option<Box<[u8]>>>,
+}
+
+/// What a write transaction changed, kept in memory without ever being written (`RwTxn::into_layer`): read over the
+/// disk with `Env::read_txn_with`, as the transaction itself read it. For Ord's last blocks (user 2026-12-11: Ord up to
+/// the tip, the blocks a reorg can take kept in RAM). Shared, never copied: a reader holds it as long as it reads.
+#[derive(Clone, Default)]
+pub struct Layer(Arc<Vec<Changes>>);
+
+impl Layer {
+    /// Entries it holds (all tables), for status
+    pub fn len(&self) -> usize {
+        self.0.iter().map(|c| c.map.len()).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 /// One consistent picture of the database; inside a `RwTxn` with its own changes
@@ -244,7 +268,7 @@ pub struct RoTxn<'t> {
     /// None inside a write transaction: nobody else writes
     snap: Option<SnapshotWithThreadMode<'t, Db>>,
     /// by `Table`
-    changes: Vec<Changes>,
+    changes: Arc<Vec<Changes>>,
     /// by `Table`: what is on disk, if the write transaction holds it whole (`Table::hold`)
     held: Vec<Option<Held>>,
 }
@@ -291,10 +315,12 @@ impl<'t> Deref for RwTxn<'t> {
 
 impl RwTxn<'_> {
     fn changes(&mut self, t: Table) -> &mut Changes {
-        if self.r.changes.len() <= t.0 {
-            self.r.changes.resize_with(t.0 + 1, Changes::default);
+        // the writer's own: never shared while it writes (a `Layer` is made only at its end), so no copy is made here
+        let changes = Arc::make_mut(&mut self.r.changes);
+        if changes.len() <= t.0 {
+            changes.resize_with(t.0 + 1, Changes::default);
         }
-        &mut self.r.changes[t.0]
+        &mut changes[t.0]
     }
 
     fn set(&mut self, t: Table, k: &[u8], v: Option<&[u8]>) -> Result<()> {
@@ -337,11 +363,21 @@ impl RwTxn<'_> {
         Ok(())
     }
 
+    /// Its changes as a `Layer` instead of a commit: nothing is written, the writer's lock is free again. Only changes
+    /// its own reads see go into it: a transaction with `append`ed entries (a buffer's) cannot become one.
+    pub fn into_layer(mut self) -> Result<Layer> {
+        if !self.tail.is_empty() {
+            return Err(Error("a layer cannot hold appended entries (a buffer was flushed into it)".into()));
+        }
+        Ok(Layer(std::mem::take(&mut self.r.changes)))
+    }
+
     /// Everything on disk, in all tables, or nothing
     pub fn commit(mut self) -> Result<()> {
         let mut batch = std::mem::take(&mut self.tail);
         let env = self.r.env;
-        for (i, c) in std::mem::take(&mut self.r.changes).into_iter().enumerate() {
+        let changes = Arc::try_unwrap(std::mem::take(&mut self.r.changes)).unwrap_or_else(|a| (*a).clone());
+        for (i, c) in changes.into_iter().enumerate() {
             if !c.cleared && c.map.is_empty() {
                 continue;
             }
@@ -825,6 +861,64 @@ mod tests {
             assert_eq!(t.get_many(&r, &ks).unwrap(), ks.iter().map(|k| model.get(k).cloned()).collect::<Vec<_>>());
         }
         drop(env);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Ord's RAM layer (2026-12-11): a transaction's changes kept unwritten, read over the disk by other readers
+    #[test]
+    fn a_layer_is_read_over_the_disk_and_the_disk_catching_up_changes_nothing() {
+        let d = tmp("layer");
+        let env = Env::open(&d).unwrap();
+        let mut w = env.write_txn().unwrap();
+        let t = env.create_table(&mut w, "t").unwrap();
+        for k in [b"a", b"b", b"c", b"d"] {
+            t.put(&mut w, k, b"disk").unwrap();
+        }
+        w.commit().unwrap();
+        // the layer: two blocks' changes (one changed, one removed, one new), never committed
+        let mut w = env.write_txn().unwrap();
+        t.put(&mut w, b"b", b"layer").unwrap();
+        t.delete(&mut w, b"c").unwrap();
+        t.put(&mut w, b"e", b"layer").unwrap();
+        let layer = w.into_layer().unwrap();
+        assert_eq!(layer.len(), 3);
+        let want: Vec<Pair> = [(b"a", &b"disk"[..]), (b"b", b"layer"), (b"d", b"disk"), (b"e", b"layer")].iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect();
+        let r = env.read_txn_with(&layer).unwrap();
+        assert_eq!(all(t.iter(&r)), want);
+        assert_eq!(all(t.rev_range(&r, (Bound::Unbounded, Bound::Unbounded))).into_iter().rev().collect::<Vec<_>>(), want);
+        assert_eq!(t.get(&r, b"c").unwrap(), None);
+        assert_eq!(t.get(&r, b"e").unwrap().unwrap(), b"layer");
+        drop(r);
+        // nothing was written, and the writer is free
+        let plain = env.read_txn().unwrap();
+        assert_eq!(t.get(&plain, b"b").unwrap().unwrap(), b"disk");
+        assert_eq!(t.get(&plain, b"e").unwrap(), None);
+        drop(plain);
+        // the disk catches up with the first of the layer's blocks (same keys, same end values): the same picture
+        let mut w = env.write_txn().unwrap();
+        t.put(&mut w, b"b", b"layer").unwrap();
+        t.delete(&mut w, b"c").unwrap();
+        w.commit().unwrap();
+        assert_eq!(all(t.iter(&env.read_txn_with(&layer).unwrap())), want);
+        // a reader of the old layer keeps its picture while a new layer is made
+        let old = env.read_txn_with(&layer).unwrap();
+        let mut w = env.write_txn().unwrap();
+        t.put(&mut w, b"f", b"next").unwrap();
+        let next = w.into_layer().unwrap();
+        assert_eq!(all(t.iter(&old)), want);
+        assert_eq!(all(t.iter(&env.read_txn_with(&next).unwrap())).len(), 4);
+        drop(old);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_transaction_with_appended_entries_cannot_become_a_layer() {
+        let d = tmp("layer-tail");
+        let env = Env::open(&d).unwrap();
+        let mut w = env.write_txn().unwrap();
+        let t = env.create_table(&mut w, "t").unwrap();
+        w.append(t, [(b"k".to_vec(), Some(Box::from(&b"v"[..])))].into_iter()).unwrap();
+        assert!(w.into_layer().is_err());
         let _ = std::fs::remove_dir_all(&d);
     }
 }

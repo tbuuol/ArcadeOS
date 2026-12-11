@@ -341,7 +341,8 @@ pub fn call(sink: &ProtocolsSink, chain: &dyn ProtoChain, method: &str, p: &[Val
   if fam.is_none() && !method.starts_with("ordmeta_") {
     return None;
   }
-  Some(dispatch(sink, chain, fam, method, p))
+  // one picture for the whole call: Ord's RAM layer as it is now (user 2026-12-11: Ord up to the tip)
+  Some(sink.ord().pinned(|| dispatch(sink, chain, fam, method, p)))
 }
 
 fn dispatch(sink: &ProtocolsSink, chain: &dyn ProtoChain, fam: Option<Plugin>, method: &str, p: &[Value]) -> Res {
@@ -370,9 +371,10 @@ fn dispatch(sink: &ProtocolsSink, chain: &dyn ProtoChain, fam: Option<Plugin>, m
       .collect();
     return Ok(json!({"plugins": list}));
   }
-  let (env, db) = sink.db().map_err(internal)?;
+  let (_, db) = sink.db().map_err(internal)?;
   let (_, ord) = sink.ord().db().map_err(internal)?;
-  let r = env.read_txn().map_err(|e| internal(e.to_string()))?;
+  // disk + Ord's RAM layer, pinned for the whole call (pinned in `call`)
+  let r = sink.ord().read_txn().map_err(internal)?;
   let done = sink.stored_done(&r).map_err(internal)?;
   if method == "ordmeta_status" {
     return status(sink, chain, &r, db, done);

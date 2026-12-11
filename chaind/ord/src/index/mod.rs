@@ -16,7 +16,7 @@ use crate::runes::Network;
 use arcade_chain::Block;
 use chaind_core::mempool::Coin;
 use chaind_core::sink::BlockSink;
-use chaind_core::kv::{Env, RwTxn};
+use chaind_core::kv::{Env, Layer, RoTxn, RwTxn};
 use crate::inscriptions::inscription_id::Txid;
 use chaind_core::sink::BlockSource;
 use std::collections::HashMap;
@@ -27,8 +27,31 @@ pub use updater::{Heights, BTC_TESTNET4, LTC_MAINNET, LTC_TESTNET, REGTEST};
 /// Bestaetigungen, die ein Block auf ltcmain hat, bevor der Ord-Index ihn eintraegt (ohne Rueckweg, Nutzer 2026-12-06)
 pub const LAG: u32 = 6;
 
+/// Die Antwort, wenn eine Abfrage in einen Block der RAM-Schicht zeigt, den ein Reorg gerade ersetzt hat
+pub const REORG: &str = "Ord folgt gerade einem Reorg, bitte nochmal fragen";
+
 /// So viele Bloecke behaelt der txid-Zwischenspeicher (eine Seite Inscriptions liest bis zu 100)
 const TXID_BLOCKS: usize = 256;
+
+/// Ord bis zur Spitze (Nutzer 2026-12-11): auf der Platte steht Ord bei Spitze - LAG, ohne Rueckweg; die Bloecke
+/// darueber traegt der Ord-Thread mit demselben Code in eine Schreib-Transaktion ein, die nie geschrieben wird
+/// (kv::Layer). Abfragen lesen Platte + Schicht. Bei jedem neuen Block und jedem Reorg innerhalb der Schicht baut der
+/// Thread sie neu; die Platte bleibt dabei unberuehrt.
+pub struct OrdLayer {
+  pub layer: Layer,
+  /// die Hoehe auf der Platte, auf der die Schicht gebaut wurde
+  pub settled: u32,
+  /// ihr oberster Block
+  pub top: u32,
+  /// die Kennungen ihrer Bloecke settled+1 ..= top: Verweise in die Schicht gelten nur fuer genau diese Bloecke
+  pub ids: Vec<[u8; 32]>,
+}
+
+thread_local! {
+  /// Die Schicht, die ein Aufruf festhaelt (`OrdSink::pinned`): alle seine Lesezugriffe und Verweise sehen dieselbe;
+  /// mit der Adresse des OrdSink, dem sie gehoert
+  static PINNED: std::cell::RefCell<Option<(usize, Option<Arc<OrdLayer>>)>> = const { std::cell::RefCell::new(None) };
+}
 
 pub struct OrdSink {
   heights: Heights,
@@ -43,17 +66,19 @@ pub struct OrdSink {
   /// 2026-12-07 "pointers only"); `txids`: die txids der zuletzt gelesenen Bloecke
   blocks: OnceLock<Box<dyn BlockSource + Send + Sync>>,
   txids: Mutex<HashMap<u32, Arc<Vec<Txid>>>>,
+  /// Die letzten Bloecke ueber der Platte, nur im RAM (Nutzer 2026-12-11: Ord bis zur Spitze); None beim Aufholen
+  layer: Mutex<Option<Arc<OrdLayer>>>,
 }
 
 impl OrdSink {
   /// Nur Inscriptions (ord ohne --index-runes)
   pub fn new(heights: Heights) -> OrdSink {
-    OrdSink { heights, runes: None, sats: false, db: OnceLock::new(), lag: 0, blocks: OnceLock::new(), txids: Mutex::default() }
+    OrdSink { heights, runes: None, sats: false, db: OnceLock::new(), lag: 0, blocks: OnceLock::new(), txids: Mutex::default(), layer: Mutex::default() }
   }
 
   /// Inscriptions und Runen (ord --index-runes)
   pub fn with_runes(heights: Heights, network: Network) -> OrdSink {
-    OrdSink { heights, runes: Some(network), sats: false, db: OnceLock::new(), lag: 0, blocks: OnceLock::new(), txids: Mutex::default() }
+    OrdSink { heights, runes: Some(network), sats: false, db: OnceLock::new(), lag: 0, blocks: OnceLock::new(), txids: Mutex::default(), layer: Mutex::default() }
   }
 
   pub fn has_rune_index(&self) -> bool {
@@ -77,9 +102,18 @@ impl OrdSink {
     let _ = self.blocks.set(blocks);
   }
 
-  /// Die txid der Tx an (Hoehe, Position) aus dem Rohblock. Der Ord-Index haelt nur Bloecke mit `lag` Bestaetigungen,
-  /// die tauscht kein Reorg aus (ein tieferer haelt ihn an), darum darf der Zwischenspeicher nach Hoehe gehen.
+  /// Die txid der Tx an (Hoehe, Position) aus dem Rohblock. Auf der Platte haelt der Ord-Index nur Bloecke mit `lag`
+  /// Bestaetigungen, die tauscht kein Reorg aus (ein tieferer haelt ihn an), darum darf der Zwischenspeicher dort nach
+  /// Hoehe gehen. Ein Verweis in die RAM-Schicht gilt nur fuer deren Block: ist an der Hoehe inzwischen ein anderer
+  /// (ein Reorg im selben Augenblick), lieber "nochmal" als eine falsche txid; diese Bloecke kommen in keinen Speicher.
   pub fn txid_at(&self, height: u32, pos: u32) -> Result<Txid, String> {
+    if let Some(l) = self.layer().filter(|l| height > l.settled && height <= l.top) {
+      let block = self.blocks.get().ok_or("ord: keine Rohbloecke")?.block(height).ok_or_else(|| format!("ord: Block {height} fehlt"))?;
+      if block.id.0 != l.ids[(height - l.settled - 1) as usize] {
+        return Err(format!("{REORG}: Block {height}"));
+      }
+      return block.txs.get(pos as usize).map(|tx| tx.txid.0).ok_or_else(|| format!("ord: Block {height} hat keine Tx {pos}"));
+    }
     let cached = self.txids.lock().map_err(|_| "ord: txid-Speicher vergiftet")?.get(&height).cloned();
     let txids = match cached {
       Some(t) => t,
@@ -100,6 +134,52 @@ impl OrdSink {
       }
     };
     txids.get(pos as usize).copied().ok_or_else(|| format!("ord: Block {height} hat keine Tx {pos}"))
+  }
+
+  /// Die neue Schicht ueber der Platte (None: keine, Abfragen lesen nur die Platte)
+  pub fn set_layer(&self, layer: Option<OrdLayer>) {
+    *self.layer.lock().unwrap_or_else(|e| e.into_inner()) = layer.map(Arc::new);
+  }
+
+  /// Die Schicht, mit der gelesen wird: die festgehaltene des laufenden Aufrufs, sonst die aktuelle
+  pub fn layer(&self) -> Option<Arc<OrdLayer>> {
+    let me = self as *const OrdSink as usize;
+    if let Some(l) = PINNED.with(|p| p.borrow().as_ref().filter(|(at, _)| *at == me).map(|(_, l)| l.clone())) {
+      return l;
+    }
+    self.layer.lock().unwrap_or_else(|e| e.into_inner()).clone()
+  }
+
+  /// Der oberste Block der aktuellen Schicht (None: keine)
+  pub fn layer_top(&self) -> Option<u32> {
+    self.layer.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|l| l.top)
+  }
+
+  /// `f` mit einer festen Schicht: was der Aufruf liest und an Verweisen aufloest, gehoert zu denselben Bloecken
+  pub fn pinned<T>(&self, f: impl FnOnce() -> T) -> T {
+    let me = self as *const OrdSink as usize;
+    if PINNED.with(|p| p.borrow().as_ref().is_some_and(|(at, _)| *at == me)) {
+      return f();
+    }
+    let l = self.layer.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    struct Back(Option<(usize, Option<Arc<OrdLayer>>)>);
+    impl Drop for Back {
+      fn drop(&mut self) {
+        PINNED.with(|p| *p.borrow_mut() = self.0.take());
+      }
+    }
+    let _back = Back(PINNED.with(|p| p.replace(Some((me, l)))));
+    f()
+  }
+
+  /// Eine Lese-Transaktion: Platte + Schicht (fuer die Abfragen; der Ord-Thread selbst liest die Platte allein)
+  pub fn read_txn(&self) -> Result<RoTxn<'_>, String> {
+    let (env, _) = self.db()?;
+    match self.layer() {
+      Some(l) => env.read_txn_with(&l.layer),
+      None => env.read_txn(),
+    }
+    .map_err(|e| e.to_string())
   }
 
   /// Das Netz der Sats dieser Kette (Heights::coin): die RPC rechnet damit (rpc::call)

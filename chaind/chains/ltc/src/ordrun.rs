@@ -58,6 +58,13 @@ pub fn run(view: ChainView, ord: Arc<OrdSink>, proto: Option<Arc<ProtocolsSink>>
     };
     say(&format!("starts at block {}", done_now().map(|d| d.0).unwrap_or(0)));
     let (mut last_say, t_all) = (Instant::now(), Instant::now());
+    // the RAM layer: for which (disk, top, id of top) it was built last, and when its time was last logged
+    let (mut layer_of, mut last_layer_say) = (None::<(u32, u32, Option<[u8; 32]>)>, Instant::now() - Duration::from_secs(3600));
+    // what the monitor sees: the layer's top (Ord answers up to it), else the disk with its LAG
+    let report = |done: u32| match ord.layer_top() {
+        Some(t) => view.index_at("ord", t.max(done), 0),
+        None => view.index_at("ord", done, ord.lag()),
+    };
     let again = |e: String| {
         view.index_error("ord", Some(e.clone()));
         say(&format!("{e}; again in a minute"));
@@ -71,9 +78,10 @@ pub fn run(view: ChainView, ord: Arc<OrdSink>, proto: Option<Arc<ProtocolsSink>>
                 continue;
             }
         };
-        view.index_at("ord", done, ord.lag());
+        report(done);
         // no undo: a block it holds that is not the best chain's any more stops it
         if done > 0 && id.is_some() && view.id_at(done).map(|x| x.0) != id {
+            ord.set_layer(None);
             again(format!("block {done} is not on the best chain any more; Ord has no undo: delete ord.rocks to rebuild Ord alone"));
             continue;
         }
@@ -82,6 +90,10 @@ pub fn run(view: ChainView, ord: Arc<OrdSink>, proto: Option<Arc<ProtocolsSink>>
             let step = || -> Result<bool, String> {
                 let mut w = env.write_txn().map_err(|e| e.to_string())?;
                 let more = p.pending_work(&mut w, &blocks, done)?;
+                // rows of the protocols change on disk under the RAM layer: it is built again afterwards
+                if w.bytes() > 0 {
+                    ord.set_layer(None);
+                }
                 w.commit().map_err(|e| e.to_string())?;
                 Ok(more)
             };
@@ -94,8 +106,37 @@ pub fn run(view: ChainView, ord: Arc<OrdSink>, proto: Option<Arc<ProtocolsSink>>
                 }
             }
         }
-        let target = idx.indexed().min(tx.done().0).saturating_sub(ord.lag());
+        let top = idx.indexed().min(tx.done().0);
+        let target = top.saturating_sub(ord.lag());
         if done >= target {
+            // on disk at tip - LAG: the blocks above it into the RAM layer (user 2026-12-11: Ord up to the tip), built
+            // again when the disk, the top or the chain under it changed
+            let want = (done, top, view.id_at(top).map(|x| x.0));
+            if layer_of != Some(want) || (top > done && ord.layer_top().is_none()) {
+                let t0 = Instant::now();
+                match build_layer(&view, &ord, proto.as_deref(), done, top, &lookup) {
+                    // the chain moved while it was built: again in a moment (the old layer stays until then)
+                    Ok(None) => {
+                        view.wait_for_blocks(Duration::from_millis(500));
+                        continue;
+                    }
+                    Ok(Some(n)) => {
+                        layer_of = Some(want);
+                        if n > 0 && (last_layer_say.elapsed() > Duration::from_secs(600) || t0.elapsed() > Duration::from_secs(2)) {
+                            say(&format!("RAM layer: blocks {}..={top} ({n} transactions) in {:.2} s", done + 1, t0.elapsed().as_secs_f32()));
+                            last_layer_say = Instant::now();
+                        }
+                    }
+                    Err(e) => {
+                        // without a layer the queries answer from the disk (tip - LAG), as before
+                        ord.set_layer(None);
+                        layer_of = None;
+                        again(format!("RAM layer above block {done}: {e}"));
+                        continue;
+                    }
+                }
+            }
+            report(done);
             view.index_error("ord", None);
             view.wait_for_blocks(Duration::from_secs(2));
             continue;
@@ -121,6 +162,11 @@ pub fn run(view: ChainView, ord: Arc<OrdSink>, proto: Option<Arc<ProtocolsSink>>
             }
             ord.buffer_flush(&mut w)?;
             if h > done {
+                // the disk may go only as far as the RAM layer reaches (each of its keys holds the value of its top);
+                // beyond it (more than LAG new blocks at once) the layer goes first and is built again afterwards
+                if ord.layer_top().is_some_and(|t| h > t) {
+                    ord.set_layer(None);
+                }
                 w.commit().map_err(|e| e.to_string())?;
             }
             Ok((h, n))
@@ -132,7 +178,7 @@ pub fn run(view: ChainView, ord: Arc<OrdSink>, proto: Option<Arc<ProtocolsSink>>
         match result {
             Ok((top, _)) if top == done => view.wait_for_blocks(Duration::from_secs(2)),
             Ok((top, n)) => {
-                view.index_at("ord", top, ord.lag());
+                report(top);
                 view.index_error("ord", None);
                 if last_say.elapsed() > Duration::from_secs(60) || top == target && top - done > 1000 {
                     say(&format!("block {top} of {target}: {n} transactions in {:.1} s, {:.0} s since start, {} MB on disk", t0.elapsed().as_secs_f32(), t_all.elapsed().as_secs_f32(), env.size_on_disk() >> 20));
@@ -143,4 +189,35 @@ pub fn run(view: ChainView, ord: Arc<OrdSink>, proto: Option<Arc<ProtocolsSink>>
         }
     }
     say("stopped");
+}
+
+/// The RAM layer (user 2026-12-11: Ord up to the tip): blocks done+1 ..= top, entered with the same code as on disk
+/// (Ord, then the protocols) into a write transaction that is never committed; it becomes Ord's layer. Nothing is
+/// written, the disk stays at `done`. Returns the transactions it took in (0: no blocks above the disk, no layer), or
+/// None when the chain moved while it was built (nothing changed, build it again).
+fn build_layer(view: &ChainView, ord: &OrdSink, proto: Option<&ProtocolsSink>, done: u32, top: u32, lookup: chaind_ord::index::updater::Lookup) -> Result<Option<usize>, String> {
+    if top <= done {
+        ord.set_layer(None);
+        return Ok(Some(0));
+    }
+    let (env, _) = ord.db()?;
+    let mut w = env.write_txn().map_err(|e| e.to_string())?;
+    let (mut ids, mut n) = (Vec::new(), 0usize);
+    for h in done + 1..=top {
+        let (Some(id), Some(raw)) = (view.id_at(h), view.block(h)) else { return Ok(None) };
+        let b = Block::parse_with(&raw, &view.params.format).map_err(|e| format!("block {h} does not parse: {e}"))?;
+        ord.connect_own(&mut w, &b, h, id.0, lookup).map_err(|e| format!("block {h}: {e}"))?;
+        if let Some(p) = proto {
+            p.connect(&mut w, &b, h, &[]).map_err(|e| format!("block {h}: {e}"))?;
+        }
+        ids.push(id.0);
+        n += b.txs.len();
+    }
+    // the chain may have moved while it was built: a layer only of blocks that are still the best chain's
+    if view.id_at(top).map(|x| x.0) != ids.last().copied() {
+        return Ok(None);
+    }
+    let layer = w.into_layer().map_err(|e| e.to_string())?;
+    ord.set_layer(Some(chaind_ord::index::OrdLayer { layer, settled: done, top, ids }));
+    Ok(Some(n))
 }

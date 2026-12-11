@@ -3843,3 +3843,120 @@ impl Context {
     )
   }
 }
+
+// ------------------------------------------------------------ Ord bis zur Spitze: die RAM-Schicht (2026-12-11)
+
+impl Context {
+  /// Ein eigener Ord-Index wie im Betrieb (ordrun: eigene Betraege, eigene Datenbank), mit den Einstellungen dieses
+  /// Kontexts, ohne Bloecke
+  fn own_ord(&self, name: &str) -> (Arc<OrdSink>, chaind_core::kv::Env) {
+    let o = match self.ord.runes {
+      Some(network) => OrdSink::with_runes(self.ord.heights, network),
+      None => OrdSink::new(self.ord.heights),
+    };
+    let o = Arc::new(if self.ord.sats { o.with_sats() } else { o });
+    o.set_blocks(Box::new(OwnStoreBlocks(self.store.clone())));
+    let d = self.dir.join(name);
+    std::fs::create_dir_all(&d).unwrap();
+    let env = chaind_core::kv::Env::open(&d).unwrap();
+    let mut w = env.write_txn().unwrap();
+    o.open(&env, &mut w).unwrap();
+    w.commit().unwrap();
+    (o, env)
+  }
+
+  /// Bloecke from..=to in `w` des eigenen Ord-Index (wie ordrun auf die Platte und in die Schicht)
+  fn own_blocks(&self, o: &OrdSink, w: &mut chaind_core::kv::RwTxn, from: u32, to: u32) -> Vec<[u8; 32]> {
+    let state = self.state.borrow();
+    let lookup = |txid: &Txid, vout: u32| -> Result<Option<(Vec<u8>, u32)>, String> {
+      Ok(state.blocks.iter().enumerate().find_map(|(h, txs)| {
+        txs.iter().find(|t| &t.txid.0 == txid).and_then(|t| t.outputs.get(vout as usize)).map(|o| (o.script_pubkey.clone(), h as u32))
+      }))
+    };
+    (from..=to)
+      .map(|h| {
+        let id = self.store.id_at(h).unwrap().0;
+        o.connect_own(w, &StoreBlocks(&self.store).block(h).unwrap(), h, id, &lookup).unwrap();
+        id
+      })
+      .collect()
+  }
+
+  /// Auf die Platte bis `to`
+  fn own_commit(&self, o: &OrdSink, env: &chaind_core::kv::Env, from: u32, to: u32) {
+    let mut w = env.write_txn().unwrap();
+    self.own_blocks(o, &mut w, from, to);
+    w.commit().unwrap();
+  }
+
+  /// Die RAM-Schicht from..=to ueber der Platte (from - 1)
+  fn own_layer(&self, o: &OrdSink, env: &chaind_core::kv::Env, from: u32, to: u32) {
+    let mut w = env.write_txn().unwrap();
+    let ids = self.own_blocks(o, &mut w, from, to);
+    o.set_layer(Some(super::OrdLayer { layer: w.into_layer().unwrap(), settled: from - 1, top: to, ids }));
+  }
+}
+
+/// Alle Eintraege, wie die Abfragen sie sehen (Platte + Schicht)
+fn picture(o: &OrdSink) -> Vec<(Vec<u8>, Vec<u8>)> {
+  o.db().unwrap().1.all(&o.read_txn().unwrap()).unwrap()
+}
+
+#[test]
+fn a_ram_layer_shows_the_last_blocks_and_is_what_the_disk_holds_once_it_catches_up() {
+  for context in Context::configurations() {
+    context.mine_blocks(1);
+    let txid = context.broadcast_tx(TransactionTemplate { inputs: &[(1, 0, 0, inscription("text/plain", "hello").to_witness())], ..default() });
+    let id = InscriptionId { txid, index: 0 };
+    context.mine_blocks(1);
+    // moved on in block 3
+    let moved = context.broadcast_tx(TransactionTemplate { inputs: &[(2, 1, 0, Default::default())], ..default() });
+    context.mine_blocks(2);
+    let (o, env) = context.own_ord("own-layer");
+    // on disk up to block 1 (as at tip - LAG), blocks 2..=4 only in RAM
+    context.own_commit(&o, &env, 1, 1);
+    assert!(!o.inscription_exists(id).unwrap(), "not on disk yet");
+    context.own_layer(&o, &env, 2, 4);
+    assert!(o.inscription_exists(id).unwrap(), "seen from its first confirmation");
+    assert_eq!(o.get_inscription_satpoint_by_id(id).unwrap().unwrap().outpoint, OutPoint { txid: moved, vout: 0 });
+    assert_eq!(o.done(&o.read_txn().unwrap()).unwrap(), 4);
+    let in_ram = picture(&o);
+    // nothing of it is on disk
+    assert_eq!(o.done(&env.read_txn().unwrap()).unwrap(), 1);
+    // the disk catches up block by block under the layer: the picture stays the same
+    for h in 2..=4 {
+      context.own_commit(&o, &env, h, h);
+      assert_eq!(picture(&o), in_ram, "disk at {h} under the layer");
+    }
+    // and without the layer the disk alone holds exactly what the layer showed
+    o.set_layer(None);
+    assert_eq!(picture(&o), in_ram);
+  }
+}
+
+#[test]
+fn a_reorg_inside_the_ram_layer_is_built_again_and_never_touches_the_disk() {
+  // the context's own Ord (in the coin index's pass, no undo) stays LAG behind, as on the box
+  let context = Context::builder().arg("--index-sats").lag(super::LAG).build();
+  context.mine_blocks(2);
+  let txid = context.broadcast_tx(TransactionTemplate { inputs: &[(1, 0, 0, inscription("text/plain", "gone").to_witness())], ..default() });
+  let id = InscriptionId { txid, index: 0 };
+  context.mine_blocks(1);
+  let (o, env) = context.own_ord("own-reorg");
+  context.own_commit(&o, &env, 1, 1);
+  context.own_layer(&o, &env, 2, 3);
+  assert!(o.inscription_exists(id).unwrap());
+  let disk = o.db().unwrap().1.all(&env.read_txn().unwrap()).unwrap();
+  // block 3 goes, an empty block 3 comes
+  let pinned = o.layer().unwrap();
+  context.invalidate_tip();
+  context.mine_blocks(1);
+  // a query still holding the old layer: a reference into the replaced block is refused, never a wrong txid
+  o.set_layer(Some(super::OrdLayer { layer: pinned.layer.clone(), settled: pinned.settled, top: pinned.top, ids: pinned.ids.clone() }));
+  let refused = o.pinned(|| o.get_inscription_satpoint_by_id(id));
+  assert!(refused.as_ref().is_err_and(|e| e.contains(super::REORG)), "{refused:?}");
+  // the layer built again from the new chain: the inscription is gone, the disk is as it was
+  context.own_layer(&o, &env, 2, 3);
+  assert!(!o.inscription_exists(id).unwrap());
+  assert_eq!(o.db().unwrap().1.all(&env.read_txn().unwrap()).unwrap(), disk);
+}

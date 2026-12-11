@@ -490,3 +490,24 @@ fn long_scripts_and_long_names_fit_the_keys() {
   // the ledger hash covers both
   c.ok("ltc20_get_hash_of_all_current_balances", Value::Null);
 }
+
+/// Ord up to the tip (2026-12-11): an LTC-20 mint is seen from its first confirmation (in Ord's RAM layer) and is
+/// exactly what the disk holds once it catches up
+#[test]
+fn a_mint_in_the_ram_layer_is_seen_at_once_and_the_disk_catches_up_to_the_same() {
+  let c = Context::funded(4);
+  c.inscribe(T, r#"{"p":"ltc-20","op":"deploy","tick":"TEST","max":"100","lim":"80","dec":"2"}"#, &S(1));
+  let deployed = c.mine();
+  c.inscribe(T, r#"{"p":"ltc-20","op":"mint","tick":"test","amt":"80"}"#, &S(1));
+  let minted = c.mine();
+  let o = c.own("own-layer");
+  let tick = |c: &Context| c.rpc_on(&o.proto, "ltc20_ticker", json!({"ticker": "test"})).ok().map(|v| v["minted_supply"].clone());
+  c.own_commit(&o, 1, deployed);
+  assert_eq!(tick(&c), Some(json!("0")), "deployed, nothing minted on disk");
+  c.own_layer(&o, minted, minted);
+  assert_eq!(tick(&c), Some(json!(units(8000, 2))), "the mint from its first confirmation");
+  o.ord.set_layer(None);
+  assert_eq!(tick(&c), Some(json!("0")), "the layer was never written");
+  c.own_commit(&o, minted, minted);
+  assert_eq!(tick(&c), Some(json!(units(8000, 2))));
+}

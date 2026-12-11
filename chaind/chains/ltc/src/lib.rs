@@ -354,12 +354,12 @@ impl chaind_ord::rpc::OrdChain for OrdView<'_> {
         }
         Ok(())
     }
-    /// the block the Ord index holds (it runs LAG blocks behind the index, without undo)
+    /// the block Ord answers for: the top of its RAM layer (up to the tip, user 2026-12-11), else what is on disk (LAG
+    /// blocks behind the index, without undo)
     fn tip(&self) -> u32 {
         use chaind_core::sink::BlockSink;
         let Some(ord) = self.0.ord.as_ref() else { return 0 };
-        let Ok((env, _)) = ord.db() else { return 0 };
-        env.read_txn().ok().and_then(|r| ord.done(&r).ok()).unwrap_or(0)
+        ord.read_txn().ok().and_then(|r| ord.done(&r).ok()).unwrap_or(0)
     }
     fn chain(&self) -> &'static str {
         match self.0.view.chain.as_str() {
