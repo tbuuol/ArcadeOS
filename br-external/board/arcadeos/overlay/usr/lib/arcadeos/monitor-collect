@@ -259,6 +259,22 @@ local function chain_state(name, up, now)
 				hpct = net and net > 0 and round(100 * headers / net, 1) or nil, bpct = round(math.max(net or 0, headers) > 0 and 100 * blocks / math.max(net or 0, headers) or 0, 1),
 				ipct = round(blocks > 0 and 100 * idx / blocks or 0, 1), slot = x.init_slot ~= json.null and x.init_slot or nil,
 				mem_mb = tonumber(x.memory_mb) }
+			-- the indexes of their own beside the coin index (txindex, Omni, Ord; chaind since 2026-12-11): height, the
+			-- blocks each stays behind on purpose (Ord: its confirmations), and why it stopped. Done = at blocks - lag.
+			if type(x.indexes) == "table" then
+				local list = {}
+				for name, s in pairs(x.indexes) do
+					if type(s) == "table" then
+						local h, lag = tonumber(s.height) or 0, tonumber(s.lag) or 0
+						local target = math.max(blocks - lag, 0)
+						list[#list + 1] = { name = tostring(name), height = h, target = target,
+							pct = round(target > 0 and math.min(100, 100 * h / target) or 100, 1),
+							done = h >= target, error = s.error ~= json.null and s.error or nil }
+					end
+				end
+				table.sort(list, function(a, b) return a.name < b.name end)
+				if #list > 0 then v.indexes = list end
+			end
 		elseif c and c.v and c.v.stage then
 			v = c.v   -- antwortet gerade nicht in 5 s: letzten Stand behalten
 		else
