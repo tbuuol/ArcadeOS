@@ -394,6 +394,122 @@ pub fn inscribe_offer(node: &dyn Node, n: &Net, address: &str, x: &str, content_
         "inscription_id": format!("{}i0", txid_of(&reveal)?)}))
 }
 
+// ------------------------------------------------------------------ Send an inscription
+//
+// Spends only the output that carries the inscription (input 0) plus clean coins for the fee. Output 0 goes to the
+// recipient with exactly the value of that output, so every sat keeps its offset and the inscription goes along
+// (ord: first in, first out). The rest of the clean coins comes back to the SegWit address. Only addresses, no @name
+// (user 2026-12-11). An output that also holds runes is not sent here (the runes would go along without a runestone).
+
+/// Weight of a P2WPKH spend (72-byte signature) and of an output with this script
+const IN_WU: u64 = 272;
+fn out_wu(script_len: usize) -> u64 {
+    (8 + varint(script_len as u64).len() + script_len) as u64 * 4
+}
+
+pub fn send_offer(node: &dyn Node, n: &Net, address: &str, id: &str, to: &str, rate: f64) -> Result<Value, String> {
+    let address = segwit_address(n, address)?;
+    let p = crate::wallets::params(n.net).ok_or("unknown chain")?;
+    let mine = crate::wallets::script_to(p, &address)?;
+    let to = to.trim();
+    if to.starts_with('@') {
+        return Err("Inscriptions go to addresses only (no @name).".into());
+    }
+    let to_script = crate::wallets::script_to(p, to).map_err(|_| "Invalid recipient address".to_string())?;
+    let min = crate::wallets::min_rate(n.net);
+    if !(rate.is_finite() && rate >= min && rate <= 10_000.0) {
+        return Err(format!("The fee must be at least {min} sat/vByte."));
+    }
+    let i = node.call("ord_inscription", json!([id]))?;
+    if i.is_null() {
+        return Err("No such inscription".into());
+    }
+    let sp = i["satpoint"].as_str().unwrap_or("");
+    let mut parts = sp.split(':');
+    let (txid, vout) = (parts.next().unwrap_or(""), parts.next().and_then(|v| v.parse::<u64>().ok()).ok_or("satpoint")?);
+    let o = node.call("ord_output", json!([format!("{txid}:{vout}")]))?;
+    if o["script_pubkey"].as_str() != Some(mine.as_str()) || o["spent"] != false {
+        return Err("This inscription is not on your SegWit address (or is being sent already).".into());
+    }
+    if o["indexed"] != true || o["confirmations"].as_u64().unwrap_or(0) == 0 {
+        return Err("This inscription waits for its block – send it after the next block.".into());
+    }
+    if o["runes"].as_object().is_some_and(|m| !m.is_empty()) {
+        return Err("This output also holds runes – they would go along. Not sent.".into());
+    }
+    let value = o["value"].as_u64().ok_or("value")?;
+    let along: Vec<Value> = o["inscriptions"].as_array().cloned().unwrap_or_default();
+    let (_, dust) = crate::wallets::fee_policy(n.net);
+    let to_len = to_script.len() / 2;
+    let mut inputs = vec![json!({"txid": txid, "vout": vout, "amount": value, "script": mine, "sequence": SEQ})];
+    let mut coins = clean_coins(node, &address)?;
+    coins.sort_by_key(|c| std::cmp::Reverse(c["amount"].as_u64().unwrap_or(0)));
+    let mut total = 0u64;
+    let (mut fee, mut change, mut done) = (0, 0, false);
+    for c in coins.iter().take(200) {
+        inputs.push(c.clone());
+        total += c["amount"].as_u64().unwrap_or(0);
+        let weight = |with_change: bool| 42 + IN_WU * inputs.len() as u64 + out_wu(to_len) + if with_change { out_wu(22) } else { 0 };
+        let f1 = fee_at(vsize(weight(true)), rate);
+        if total >= f1 + dust {
+            (fee, change, done) = (f1, total - f1, true);
+            break;
+        }
+        let f0 = fee_at(vsize(weight(false)), rate);
+        if total >= f0 {
+            (fee, done) = (total, true);
+            break;
+        }
+    }
+    if !done {
+        return Err(format!("Not enough free {} on {address} for the fee (coins with inscriptions or runes are never spent for fees).", n.unit));
+    }
+    let mut outputs = vec![json!({"value": value, "script": to_script})];
+    if change > 0 {
+        outputs.push(json!({"value": change, "script": mine}));
+    }
+    let tx = json!({"version": 2, "locktime": 0, "inputs": inputs, "outputs": outputs, "fee": fee, "chain": n.net, "kind": "native"});
+    Ok(json!({"tx": tx, "to": to, "to_script": to_script, "inscriptions": along, "value": value, "address": address, "unit": n.unit}))
+}
+
+// ------------------------------------------------------------------ Checks before an inscription (tokens, names, blocks)
+//
+// Tokens, names and block claims are text inscriptions; the page builds the text and inscribes it with the offer above.
+// Before that it asks here what the index says: is the ticker there (and how much is left to mint), is the name or the
+// block still free. The index decides only when the inscription is in a block (first one wins).
+
+pub fn check(node: &dyn Node, n: &Net, kind: &str, key: &str) -> Result<Value, String> {
+    let key = key.trim();
+    if key.is_empty() || key.len() > 2048 {
+        return Err("Please fill in.".into());
+    }
+    let free = |method: String, q: Value, invalid: &str| -> Result<Value, String> {
+        match node.call(&method, json!([q])) {
+            Ok(r) => Ok(json!({"free": false, "record": r["data"]})),
+            Err(e) if e.contains("record not found") => Ok(json!({"free": true})),
+            Err(e) if e.contains("invalid") => Err(invalid.to_string()),
+            Err(e) => Err(e),
+        }
+    };
+    match kind {
+        "ticker" => match node.call(&format!("{}ticker", n.tokens), json!([{"ticker": key}])) {
+            Ok(t) => Ok(json!({"exists": true, "ticker": t})),
+            Err(e) if e.contains("not found") => Ok(json!({"exists": false})),
+            Err(e) => Err(e),
+        },
+        "name" => free(format!("{}claim", n.names), json!({"key": key}), "Not a valid name here."),
+        "map" => {
+            let h: u32 = key.parse().map_err(|_| "A block height (digits only).".to_string())?;
+            let tip = node.call("ord_status", json!([]))?["height"].as_u64().unwrap_or(0);
+            if u64::from(h) > tip {
+                return Err(format!("Block {h} does not exist yet (the chain is at {tip})."));
+            }
+            free(format!("{}claim", n.maps), json!({"key": h.to_string()}), "Not a valid block height.")
+        }
+        _ => Err("unknown check".into()),
+    }
+}
+
 /// /api/ord/<op> (signed in, account `pk`). Body "chain": ltctest or btctest.
 pub fn api(app: &crate::App, pk: &str, method: &str, op: &str, body: &Value) -> Result<Value, (u16, String)> {
     if (method, op) == ("POST", "send") {
@@ -405,6 +521,12 @@ pub fn api(app: &crate::App, pk: &str, method: &str, op: &str, body: &Value) -> 
     match (method, op) {
         ("POST", "view") => view(&node, n, body["address"].as_str().unwrap_or("")).map_err(|e| (400, e)),
         ("POST", "content") => content(&node, body["id"].as_str().unwrap_or("")).map_err(|e| (400, e)),
+        ("POST", "check") => check(&node, n, body["kind"].as_str().unwrap_or(""), body["key"].as_str().unwrap_or("")).map_err(|e| (400, e)),
+        ("POST", "send_offer") => {
+            let mut v = send_offer(&node, n, body["address"].as_str().unwrap_or(""), body["id"].as_str().unwrap_or(""), body["to"].as_str().unwrap_or(""), body["rate"].as_f64().unwrap_or(0.0)).map_err(|e| (400, e))?;
+            v["offer"] = json!(crate::wallets::store_offer(app, n.net, &v["tx"], pk));
+            Ok(v)
+        }
         ("POST", "inscribe") => {
             use base64::Engine;
             let data = base64::engine::general_purpose::STANDARD.decode(body["body"].as_str().unwrap_or("")).map_err(|_| (400, "content: base64 expected".to_string()))?;
@@ -541,6 +663,17 @@ mod tests {
         v["test_body"] = json!(body);
         v["test_ctype"] = json!("text/plain;charset=utf-8");
         std::fs::write(format!("{dir}/offer.json"), v.to_string()).unwrap();
+        // and a send of an inscription sitting on the test address to the BIP84 address of "zoo … wrong" (any address)
+        let mut m = HashMap::new();
+        let id = format!("{}i0", "c4".repeat(32));
+        m.insert("ord_inscription".into(), json!({"satpoint": format!("{}:0:0", "c4".repeat(32))}));
+        m.insert("ord_output".into(), json!({"outpoint": format!("{}:0", "c4".repeat(32)), "value": 10_000, "indexed": true, "spent": false, "confirmations": 2,
+            "inscriptions": [id.clone()], "runes": {}, "script_pubkey": mine}));
+        m.insert("ord_outputs_address".into(), json!({"more": false, "outputs": [
+            {"outpoint": format!("{}:3", "5e".repeat(32)), "value": 30_000, "indexed": true, "spent": false, "confirmations": 9, "inscriptions": [], "runes": {}, "script_pubkey": mine}]}));
+        let mut s = send_offer(&Fake(m), n, a, &id, "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx", 2.0).unwrap();
+        s["test_satpoint"] = json!(format!("{}:0:0", "c4".repeat(32)));
+        std::fs::write(format!("{dir}/send.json"), s.to_string()).unwrap();
     }
 
     #[test]
@@ -568,9 +701,72 @@ mod tests {
         assert_eq!(t.txid.to_hex(), o["commit_txid"].as_str().unwrap());
         let r = arcade_chain::Tx::parse_with(&reveal, &crate::wallets::params("btctest").unwrap().format).unwrap();
         assert_eq!(format!("{}i0", r.txid.to_hex()), o["inscription_id"].as_str().unwrap());
+        let so: Value = serde_json::from_str(&std::fs::read_to_string(format!("{dir}/send.json")).unwrap()).unwrap();
+        let sent = hex::decode(s["send"].as_str().unwrap()).unwrap();
+        check(&sent, so["tx"]["inputs"].as_array().unwrap());
         // the weight the box computed in advance is the real one
         let base = r.encode_legacy().len() as u64;
         assert_eq!(base * 3 + reveal.len() as u64, o["reveal_weight"].as_u64().unwrap());
+    }
+
+    #[test]
+    fn send_moves_only_that_output_and_pays_from_clean_coins() {
+        let n = net("btctest").unwrap();
+        let a = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx";
+        let mine = "0014751e76e8199196d454941c45d1b3a323f1433bd6";
+        let to = "tb1q6rz28mcfaxtmd6v789l9rrlrusdprr9pqcpvkl";
+        let t = |c: char| c.to_string().repeat(64);
+        let id = format!("{}i0", t('e'));
+        let out = |runes: Value, script: &str| json!({"outpoint": format!("{}:0", t('e')), "value": 10_000, "indexed": true, "spent": false, "confirmations": 2,
+            "inscriptions": [id.clone()], "runes": runes, "script_pubkey": script});
+        let mut m = HashMap::new();
+        m.insert("ord_inscription".into(), json!({"satpoint": format!("{}:0:0", t('e'))}));
+        m.insert("ord_output".into(), out(json!({}), mine));
+        m.insert("ord_outputs_address".into(), json!({"more": false, "outputs": [
+            {"outpoint": format!("{}:1", t('a')), "value": 40_000, "indexed": true, "spent": false, "confirmations": 3, "inscriptions": [], "runes": {}, "script_pubkey": mine}]}));
+        let v = send_offer(&Fake(m.clone()), n, a, &id, to, 2.0).unwrap();
+        let tx = &v["tx"];
+        assert_eq!(tx["inputs"][0]["txid"], t('e'));
+        assert_eq!(tx["inputs"][1]["txid"], t('a'));
+        assert_eq!(tx["outputs"][0]["value"], 10_000);
+        assert_eq!(tx["outputs"][0]["script"], "0014d0c4a3ef09e997b6e99e397e518fe3e41a118ca1");
+        assert_eq!(tx["outputs"][1]["script"], mine);
+        let outs: u64 = tx["outputs"].as_array().unwrap().iter().map(|o| o["value"].as_u64().unwrap()).sum();
+        assert_eq!(50_000 - outs, tx["fee"].as_u64().unwrap());
+        assert!(send_offer(&Fake(m.clone()), n, a, &id, "@tbuuol", 2.0).unwrap_err().contains("addresses only"));
+        let mut r = m.clone();
+        r.insert("ord_output".into(), out(json!({"RUNE": 5}), mine));
+        assert!(send_offer(&Fake(r), n, a, &id, to, 2.0).unwrap_err().contains("runes"));
+        let mut f = m;
+        f.insert("ord_output".into(), out(json!({}), "0014d0c4a3ef09e997b6e99e397e518fe3e41a118ca1"));
+        assert!(send_offer(&Fake(f), n, a, &id, to, 2.0).unwrap_err().contains("not on your SegWit"));
+    }
+
+    /// A node that answers with errors as chaind does (message only, as share_rpc returns it)
+    struct Errs(HashMap<String, Result<Value, String>>);
+    impl Node for Errs {
+        fn call(&self, method: &str, _: Value) -> Result<Value, String> {
+            self.0.get(method).cloned().unwrap_or(Err("no answer".into()))
+        }
+    }
+
+    #[test]
+    fn checks_before_tokens_names_and_blocks() {
+        let n = net("ltctest").unwrap();
+        let mut m: HashMap<String, Result<Value, String>> = HashMap::new();
+        m.insert("ltcnames_claim".into(), Err("record not found at the indexed tip".into()));
+        m.insert("litemaps_claim".into(), Ok(json!({"data": {"name": "5.litemap"}})));
+        m.insert("ord_status".into(), Ok(json!({"height": 100})));
+        m.insert("ltc20_ticker".into(), Err("ticker not found".into()));
+        let node = Errs(m);
+        assert_eq!(check(&node, n, "name", "abc.ltc").unwrap()["free"], true);
+        assert_eq!(check(&node, n, "map", "5").unwrap()["free"], false);
+        assert!(check(&node, n, "map", "101").unwrap_err().contains("does not exist yet"));
+        assert!(check(&node, n, "map", "x5").is_err());
+        assert_eq!(check(&node, n, "ticker", "zzqq").unwrap()["exists"], false);
+        let mut m: HashMap<String, Result<Value, String>> = HashMap::new();
+        m.insert("ltcnames_claim".into(), Err("invalid .ltc name".into()));
+        assert_eq!(check(&Errs(m), n, "name", "bad name").unwrap_err(), "Not a valid name here.");
     }
 
     #[test]

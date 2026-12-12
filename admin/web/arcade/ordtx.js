@@ -239,3 +239,58 @@ export function runestone(r) {
 export function runeCommitment(rune) { let n = BigInt(rune); const o = []; while (n > 0n) { o.push(Number(n & 0xffn)); n >>= 8n; } return Uint8Array.from(o); }
 
 export { hex, unhex };
+
+// ------------------------------------------------------------------ Adressen -> Skript (die Seite prueft das Ziel selbst)
+const CHARSET = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
+function polymod(v) {
+  const G = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+  let chk = 1;
+  for (const x of v) { const b = chk >>> 25; chk = ((chk & 0x1ffffff) << 5) ^ x; for (let i = 0; i < 5; i++) if ((b >>> i) & 1) chk ^= G[i]; }
+  return chk >>> 0;
+}
+const hrpExpand = (h) => [...[...h].map((c) => c.charCodeAt(0) >> 5), 0, ...[...h].map((c) => c.charCodeAt(0) & 31)];
+function convertBits(data, from, to) {
+  let acc = 0, bits = 0; const out = [], max = (1 << to) - 1;
+  for (const v of data) { acc = (acc << from) | v; bits += from; while (bits >= to) { bits -= to; out.push((acc >> bits) & max); } }
+  if (bits >= from || ((acc << (to - bits)) & max)) return null;
+  return out;
+}
+/** BIP173/BIP350: hrp1... -> {version, program} or null */
+export function decodeSegwit(addr, hrp) {
+  const a = addr.toLowerCase();
+  if (addr !== a && addr !== addr.toUpperCase()) return null;
+  const pos = a.lastIndexOf('1');
+  if (pos < 1 || a.slice(0, pos) !== hrp || a.length > 90) return null;
+  const data = [...a.slice(pos + 1)].map((c) => CHARSET.indexOf(c));
+  if (data.length < 6 || data.some((d) => d < 0)) return null;
+  const pm = polymod([...hrpExpand(hrp), ...data]);
+  const version = data[0];
+  if (pm !== (version === 0 ? 1 : 0x2bc830a3)) return null;
+  const prog = convertBits(data.slice(1, -6), 5, 8);
+  if (!prog || prog.length < 2 || prog.length > 40 || version > 16) return null;
+  if (version === 0 && prog.length !== 20 && prog.length !== 32) return null;
+  return { version, program: Uint8Array.from(prog) };
+}
+const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+function base58check(s) {
+  let n = 0n;
+  for (const ch of s) { const i = B58.indexOf(ch); if (i < 0) return null; n = n * 58n + BigInt(i); }
+  const bytes = []; while (n > 0n) { bytes.unshift(Number(n & 0xffn)); n >>= 8n; }
+  for (const ch of s) { if (ch !== '1') break; bytes.unshift(0); }
+  const b = Uint8Array.from(bytes);
+  if (b.length < 5) return null;
+  const body = b.subarray(0, -4), chk = C.sha256(C.sha256(body)).subarray(0, 4);
+  return chk.every((x, i) => x === b[b.length - 4 + i]) ? body : null;
+}
+/** Address of chain `c` ({hrp, pkh, p2sh} from /api/chainparams) -> scriptPubKey (hex), or throws */
+export function scriptOf(c, addr) {
+  const a = String(addr).trim();
+  const w = c.hrp ? decodeSegwit(a, c.hrp) : null;
+  if (w) return hex(cat(Uint8Array.of(w.version ? 0x50 + w.version : 0, w.program.length), w.program));
+  const b = base58check(a);
+  if (b && b.length === 21) {
+    if (b[0] === c.pkh) return hex(cat(Uint8Array.of(0x76, 0xa9, 0x14), b.subarray(1), Uint8Array.of(0x88, 0xac)));
+    if (b[0] === c.p2sh) return hex(cat(Uint8Array.of(0xa9, 0x14), b.subarray(1), Uint8Array.of(0x87)));
+  }
+  throw new Error('This is not an address of this chain.');
+}
