@@ -166,15 +166,14 @@ fn start_index_with(
     proto: Option<Arc<ProtocolsSink>>,
     swap: Option<Arc<SwapWatch>>,
 ) -> Result<ModuleRun, String> {
+    // every database is opened before any thread starts: when one fails to open (2026-12-12: brc20prog at boot), no
+    // thread of this attempt keeps running and holding the others, and the next attempt finds them free
     let idx = Arc::new(index::Index::open_with(&view.dir, sinks)?);
     let mut handles = Vec::new();
-    // Omni on its own: its database first (the RPC reads it), then its thread behind the coin index
-    if let Some((o, list)) = &omni {
+    // Omni on its own: its database first (the RPC reads it), its thread behind the coin index (started below)
+    if let Some((o, _)) = &omni {
         chaind_omni::run::open(&view, o)?;
-        let (v, o, list, i) = (view.clone(), o.clone(), list.clone(), idx.clone() as Arc<dyn chaind_core::sink::IndexReader>);
-        handles.push(std::thread::Builder::new().name(format!("{}-omni", view.chain)).spawn(move || chaind_omni::run::run(v, o, list, i)).map_err(|e| e.to_string())?);
     }
-    let omni = omni.map(|(o, _)| o);
     let name = format!("{}-idx", view.chain);
     // the transaction index (as Core's txindex=1): its own database and thread, behind the coin index
     let tx = Arc::new(txindex::TxIndex::open(&view.dir)?);
@@ -186,6 +185,14 @@ fn start_index_with(
     // Ord on its own (step 4): its database first (the RPC reads it), then its thread behind coin index and txindex
     if let Some(o) = &ord {
         ordrun::open(&view, o, proto.as_deref())?;
+    }
+    // all open: now the threads
+    if let Some((o, list)) = &omni {
+        let (v, o, list, i) = (view.clone(), o.clone(), list.clone(), idx.clone() as Arc<dyn chaind_core::sink::IndexReader>);
+        handles.push(std::thread::Builder::new().name(format!("{}-omni", view.chain)).spawn(move || chaind_omni::run::run(v, o, list, i)).map_err(|e| e.to_string())?);
+    }
+    let omni = omni.map(|(o, _)| o);
+    if let Some(o) = &ord {
         let (v, o, p, i, t) = (view.clone(), o.clone(), proto.clone(), idx.clone(), tx.clone());
         handles.push(std::thread::Builder::new().name(format!("{}-ord", view.chain)).spawn(move || ordrun::run(v, o, p, i, t)).map_err(|e| e.to_string())?);
     }

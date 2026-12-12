@@ -51,6 +51,7 @@ fn hex_u128(s: &str) -> R<u128> {
 /// The engine; one per process (its configuration is process-wide), Bitcoin testnet4 only
 pub struct Evm {
   p: Brc20Prog,
+  slot: Arc<SourceSlot>,
   // the engine is driven by one thread (Ord's); queries (balances) come from RPC threads
   lock: Mutex<()>,
 }
@@ -70,9 +71,18 @@ impl Evm {
       evm_record_traces: true,
       ..Default::default()
     };
-    let p = Brc20Prog::open_with_bitcoin_rpc(config, source).map_err(|e| format!("prog: open {}: {e}", dir.display()))?;
-    now(p.brc20_initialise(B256ED::from([0u8; 32]), 0, 0)).map_err(err("initialise"))?;
-    Ok(Evm { p, lock: Mutex::new(()) })
+    let slot = Arc::new(SourceSlot(std::sync::RwLock::new(Some(source))));
+    let opened = Brc20Prog::open_with_bitcoin_rpc(config, slot.clone()).map_err(|e| format!("prog: open {}: {e}", dir.display())).and_then(|p| {
+      now(p.brc20_initialise(B256ED::from([0u8; 32]), 0, 0)).map_err(err("initialise"))?;
+      Ok(p)
+    });
+    match opened {
+      Ok(p) => Ok(Evm { p, slot, lock: Mutex::new(()) }),
+      Err(e) => {
+        slot.clear();
+        Err(e)
+      }
+    }
   }
 
   fn guard(&self) -> std::sync::MutexGuard<'_, ()> {
@@ -276,6 +286,46 @@ impl ChainSource {
   }
 }
 
+/// brc20-prog keeps its Bitcoin source process-wide (a static, set when it opens). It gets this slot instead of the
+/// source itself, and the slot is emptied when the engine goes or its opening fails: else the static would keep the
+/// chain's txindex (and its RocksDB lock) after the chain stopped, and every new start of the chain would fail on that
+/// lock (seen 2026-12-12 after a failed start at boot).
+struct SourceSlot(std::sync::RwLock<Option<Arc<dyn BitcoinRpc>>>);
+
+impl SourceSlot {
+  fn get(&self) -> Result<Arc<dyn BitcoinRpc>, BitcoinRpcError> {
+    self.0.read().unwrap_or_else(|p| p.into_inner()).clone().ok_or_else(|| "prog: the chain's source is closed".to_string().into())
+  }
+
+  fn clear(&self) {
+    *self.0.write().unwrap_or_else(|p| p.into_inner()) = None;
+  }
+}
+
+impl BitcoinRpc for SourceSlot {
+  fn get_transaction(&self, txid: &bitcoin::Txid) -> Result<Option<bitcoin::Transaction>, BitcoinRpcError> {
+    self.get()?.get_transaction(txid)
+  }
+
+  fn get_transaction_with_block_hash(&self, txid: &bitcoin::Txid) -> Result<Option<(bitcoin::Transaction, Option<bitcoin::BlockHash>)>, BitcoinRpcError> {
+    self.get()?.get_transaction_with_block_hash(txid)
+  }
+
+  fn get_block_height(&self, block_hash: &bitcoin::BlockHash) -> Result<usize, BitcoinRpcError> {
+    self.get()?.get_block_height(block_hash)
+  }
+
+  fn network(&self) -> Result<bitcoin::Network, BitcoinRpcError> {
+    self.get()?.network()
+  }
+}
+
+impl Drop for Evm {
+  fn drop(&mut self) {
+    self.slot.clear();
+  }
+}
+
 impl BitcoinRpc for ChainSource {
   fn get_transaction(&self, txid: &bitcoin::Txid) -> Result<Option<bitcoin::Transaction>, BitcoinRpcError> {
     Ok(self.find(txid)?.map(|(_, t)| t))
@@ -298,6 +348,10 @@ impl BitcoinRpc for ChainSource {
     Ok(self.network)
   }
 }
+
+/// brc20-prog's configuration and Bitcoin source are process-wide: tests that open an engine run one at a time
+#[cfg(test)]
+pub(crate) static ENGINE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -323,9 +377,30 @@ mod tests {
     BlockInfo { height, time: 1_700_000_000 + u64::from(height), hash: format!("{n:02x}").repeat(32) }
   }
 
+  /// brc20-prog keeps its source process-wide: after the engine is gone, or when opening it failed, the source (in
+  /// chaind: the chain's txindex with its RocksDB lock) must be free again, or the chain could not start a second time
+  #[test]
+  fn source_is_let_go_after_close_and_after_a_failed_open() {
+    let _one = crate::ENGINE_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = std::env::temp_dir().join(format!("chaind-prog-slot-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let src: Arc<Nothing> = Arc::new(Nothing);
+    {
+      let e = Evm::open(&dir, "testnet4", src.clone()).unwrap();
+      assert!(Arc::strong_count(&src) >= 2, "the engine holds it while open");
+      drop(e);
+    }
+    assert_eq!(Arc::strong_count(&src), 1, "closed: nobody holds the source");
+    // the database was made for testnet4: opening it for signet fails inside brc20-prog, after it took the source
+    assert!(Evm::open(&dir, "signet", src.clone()).is_err());
+    assert_eq!(Arc::strong_count(&src), 1, "failed open: nobody holds the source");
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
   /// The engine as the protocols drive it: blocks on disk, blocks of the RAM layer taken back, a crash without commit
   #[test]
   fn deposit_withdraw_layer_and_crash() {
+    let _one = crate::ENGINE_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let dir = std::env::temp_dir().join(format!("chaind-prog-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let pk = format!("0014{}", "11".repeat(20));
@@ -387,6 +462,7 @@ mod layer_tests {
   /// block) dropped and built again, twice
   #[test]
   fn layer_twice() {
+    let _one = crate::ENGINE_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let dir = std::env::temp_dir().join(format!("chaind-prog-layer-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let pk = format!("0014{}", "22".repeat(20));
