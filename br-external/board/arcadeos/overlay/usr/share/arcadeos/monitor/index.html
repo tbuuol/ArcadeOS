@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="de" data-theme="atlantis">
+<html lang="en" data-theme="atlantis">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -22,6 +22,8 @@
   --head:'Rajdhani', 'Segoe UI', sans-serif; --mono:'Share Tech Mono', ui-monospace, monospace;
   --head-weight:600; --head-track:.2em;
   --cut:16px; --scan:.045; --glitch:.35;
+  /* Tor (Ring, Chevrons, Adress-Slots): Gruen wie die Gate-Diagnose der Serie, Gehaeuse metallgrau */
+  --gate:#8cff78; --gate-rgb:140,255,120; --gate-metal:rgba(150,172,182,.55); --gate-house:rgba(14,22,28,.82);
   color-scheme: dark;
 }
 :root[data-theme="oasis"] {
@@ -36,6 +38,7 @@
   --head:'Orbitron', 'Segoe UI', sans-serif;
   --head-weight:700; --head-track:.12em;
   --cut:22px; --scan:.085; --glitch:1;
+  --gate:var(--acc); --gate-rgb:var(--acc-rgb); --gate-metal:rgba(var(--pri-rgb), .5); --gate-house:rgba(0,0,0,.45);
 }
 
 /* ------------------------------------------------------------------ base: never scroll */
@@ -244,10 +247,10 @@ h1 em { font-style:normal; color:var(--pri); }
 .slots { display:flex; gap:clamp(4px, .45vw, 8px); }
 .slot {
   width:clamp(26px, 2.3vw, 42px); aspect-ratio:1; display:grid; place-items:center;
-  border:1px solid var(--edge-soft); background:rgba(0,0,0,.25); color:var(--acc); position:relative;
+  border:1px solid var(--edge-soft); background:rgba(0,0,0,.25); color:var(--gate); position:relative;
 }
-.slot svg { width:66%; height:66%; opacity:0; transform:scale(.4); transition:.35s; filter:drop-shadow(0 0 4px var(--acc)); }
-.slot.on { border-color:var(--acc); box-shadow:0 0 12px rgba(var(--acc-rgb), .45), inset 0 0 10px rgba(var(--acc-rgb), .25); }
+.slot svg { width:66%; height:66%; opacity:0; transform:scale(.4); transition:.35s; filter:drop-shadow(0 0 4px var(--gate)); }
+.slot.on { border-color:var(--gate); box-shadow:0 0 12px rgba(var(--gate-rgb), .45), inset 0 0 10px rgba(var(--gate-rgb), .25); }
 .slot.on svg { opacity:1; transform:none; }
 .slot span { position:absolute; bottom:-1px; right:2px; font-size:.55rem; color:var(--muted); }
 .addr .status { margin-left:auto; text-align:right; font-size:.76rem; letter-spacing:.1em; line-height:1.3; white-space:nowrap; }
@@ -261,15 +264,15 @@ h1 em { font-style:normal; color:var(--pri); }
 .gl .tick { stroke:rgba(var(--pri-rgb), .45); }
 .gl .tick.l { stroke:var(--pri); }
 .gl .gly path { fill:none; stroke:rgba(var(--pri-rgb), .55); stroke-width:.9; stroke-linecap:round; stroke-linejoin:round; transition:stroke .3s; }
-.gl .gly.sel path { stroke:var(--acc); stroke-width:1.1; filter:drop-shadow(0 0 2px var(--acc)); }
+.gl .gly.sel path { stroke:var(--gate); stroke-width:1.1; filter:drop-shadow(0 0 2px var(--gate)); }
 /* Symbole der Links ab 10 (die keinen Adress-Slot haben): helles Blau/Cyan des Themes; bis alle 39 Symbole vergeben sind */
 .gl .gly.sel2 path { stroke:var(--pri); stroke-width:1.1; filter:drop-shadow(0 0 2px var(--pri)); }
 .gl .sep { stroke:rgba(var(--pri-rgb), .25); }
-.gl .chev .house { fill:rgba(0,0,0,.45); stroke:rgba(var(--pri-rgb), .5); stroke-width:1.2; }
-.gl .chev .v { fill:rgba(var(--acc-rgb), .14); stroke:rgba(var(--acc-rgb), .45); stroke-width:1; transition:fill .25s, stroke .25s; }
-.gl .chev .lamp { fill:rgba(var(--acc-rgb), .15); transition:fill .25s; }
-.gl .chev.lit .v { fill:var(--acc); stroke:#fff6; filter:url(#glow); }
-.gl .chev.lit .lamp { fill:var(--acc); filter:url(#glow); }
+.gl .chev .house { fill:var(--gate-house); stroke:var(--gate-metal); stroke-width:1.2; }
+.gl .chev .v { fill:rgba(var(--gate-rgb), .10); stroke:rgba(var(--gate-rgb), .35); stroke-width:1; transition:fill .25s, stroke .25s; }
+.gl .chev .lamp { fill:rgba(var(--gate-rgb), .12); transition:fill .25s; }
+.gl .chev.lit .v { fill:var(--gate); stroke:#fff6; filter:url(#glow); }
+.gl .chev.lit .lamp { fill:var(--gate); filter:url(#glow); }
 .gl .chev.flash .v { fill:#fff; }
 .gl .grid { fill:none; stroke:rgba(var(--pri-rgb), .18); stroke-dasharray:2 5; }
 .gl .cross { stroke:rgba(var(--pri-rgb), .18); }
@@ -279,7 +282,7 @@ h1 em { font-style:normal; color:var(--pri); }
 .gl .blip.ws { fill:#dc143c; }
 .gl .sweepline { stroke:var(--pri); stroke-width:1.5; filter:url(#glow); }
 .gl .arc { fill:none; stroke:var(--pri); stroke-width:2; opacity:.55; }
-.gl .arc2 { fill:none; stroke:var(--acc); stroke-width:1; opacity:.5; stroke-dasharray:3 6; }
+.gl .arc2 { fill:none; stroke:var(--gate); stroke-width:1; opacity:.5; stroke-dasharray:3 6; }
 .gl .ctext { font-family:var(--head); text-anchor:middle; dominant-baseline:central; }
 .gl .ctext.s { fill:var(--muted); font-size:11px; letter-spacing:.3em; }
 .gl .ctext.b { fill:var(--text); font-size:22px; font-weight:700; letter-spacing:.18em; }
@@ -368,10 +371,13 @@ h1 em { font-style:normal; color:var(--pri); }
 .sector.sync.ibd { background:linear-gradient(90deg, rgba(61,255,139,.34) var(--fill, 0%), transparent var(--fill, 0%)), linear-gradient(90deg, rgba(255,214,74,.32) var(--hfill, 0%), rgba(255,214,74,.05) var(--hfill, 0%)); }
 .sector.sync.ibd .dot { background:var(--acc); box-shadow:0 0 8px var(--acc); }
 .sector.sync.ibd .stt { color:var(--acc); }
-/* Coin-Index der Box fuer diese Chain: duenner Strich am unteren Rand in der Farbe der Chevrons, pulsiert solange er aufbaut */
+/* Coin-Index der Box fuer diese Chain: duenner Strich am unteren Rand in der Akzentfarbe, pulsiert solange er aufbaut */
 .sector.ix { position:relative; }
 .sector.ix::after { content:""; position:absolute; left:0; bottom:0; height:2px; width:var(--ix, 0%); background:var(--acc); box-shadow:0 0 6px var(--acc); pointer-events:none; }
 .sector.ix.ixb::after { animation:ixp 1.8s ease-in-out infinite; }
+/* eigene Indizes (txindex, Omni, Ord; 2026-12-11): je aufholendem Index ein duenner Strich ueber dem Index-Strich */
+.sector .ixs { position:absolute; left:0; right:0; bottom:3px; display:flex; flex-direction:column-reverse; gap:1px; pointer-events:none; }
+.sector .ixs i { display:block; height:1px; width:var(--p, 0%); background:var(--acc); opacity:.75; }
 @keyframes ixp { 50% { opacity:.4; } }
 .foot.lost .live { color:var(--warn); background:rgba(255,80,60,.14); border-right-color:var(--warn); }
 .foot.lost .live i { background:var(--warn); box-shadow:0 0 8px var(--warn); }
@@ -505,6 +511,81 @@ h1 em { font-style:normal; color:var(--pri); }
 .x-noscan body::after { display:none !important; }
 .x-noclip .panel { clip-path:none !important; }
 .x-nocss *, .x-nocss *::before, .x-nocss *::after { animation:none !important; }
+/* ------------------------------------------------------------------ ENTWURF 1 (2026-12-11): kompakt + ineinandergreifende Rahmen, nur ab 1800x900 (Klasse e1) */
+.frame-under, .frame-over { display:none; position:absolute; inset:0; width:100%; height:100%; pointer-events:none; overflow:visible; animation:none !important; }
+.e1 .frame-under, .e1 .frame-over { display:block; }
+.frame-under { z-index:-1; } .frame-over { z-index:5; }
+.frame-under .fill { fill:rgba(var(--pri-rgb), .035); }
+.frame-over .ed { fill:none; stroke:rgba(var(--pri-rgb), .30); stroke-width:1; }
+.frame-over .dg { fill:none; stroke:rgba(var(--pri-rgb), .48); stroke-width:1.2; filter:drop-shadow(0 0 2px rgba(var(--pri-rgb), .35)); }  /* Schraegen nur etwas heller als die Kanten */
+.e1 .app { gap:4px; padding:6px; }
+.e1 .panel { box-shadow:inset 0 0 42px rgba(var(--pri-rgb), .06); }
+.e1 .panel::before, .e1 .panel::after { display:none; }
+.e1 .top { padding:6px 20px 24px; margin-bottom:-16px; }  /* 16px laenger nach unten (Raster unveraendert): Platz fuer die Zacken in den Schraegen der Seiten */
+.e1 .emblem { width:38px; height:38px; }
+.e1 .title-wrap { display:flex; align-items:center; gap:20px; }
+.e1 h1 { font-size:1.6rem; }
+.e1 .glyphline { margin-top:3px; }
+.e1 .modes { margin-bottom:10px; }
+.e1 .core { gap:4px; }
+.e1 .addr { margin-top:-12px; padding:7px 26px; }
+.e1 .side-scroll { padding:10px 14px; gap:10px; }
+.e1 .side-scroll > .mini { display:none; }
+.e1 .ring-wrap .stats { display:contents; }
+.e1 .ring-wrap .stat {
+  position:absolute; left:16px; width:220px; z-index:3; padding:.35em .9em .45em; border-right:0;
+  border-left:2px solid var(--pri); background:linear-gradient(90deg, rgba(var(--pri-rgb), .1), transparent);
+}
+.e1 .ring-wrap .stat:nth-child(1) { top:12px; } .e1 .ring-wrap .stat:nth-child(2) { top:80px; }
+.e1 .ring-wrap .stat:nth-child(3) { bottom:80px; } .e1 .ring-wrap .stat:nth-child(4) { bottom:12px; }
+.e1 .ring-wrap .tag { z-index:3; }
+.e1 .tag.tl { left:auto; right:16px; top:12px; border-left:0; border-right:2px solid var(--acc); text-align:right; background:linear-gradient(270deg, rgba(var(--acc-rgb), .1), transparent); }
+.e1 .tag.br { right:16px; bottom:12px; }
+.e1 .foot { height:50px; padding-top:16px; margin-top:-16px; }  /* 16px hoeher nach oben (Raster unveraendert): Platz fuer die Zacken in den unteren Schraegen der Seiten */
+.e1 .live { padding-left:2em; margin-top:-16px; padding-top:16px; }  /* reicht in die Zacke des Fusses; Form per clip-path aus draw() */
+.e1 .fcode { padding-right:2.2em; }
+.e1 .glyphline { max-width:430px; }
+.e1 .modes span, .e1 .clock small { white-space:nowrap; }
+.e1 .ring-wrap .stat { width:190px; }
+/* Entwurf 1b: unten je eine Kachel (Laufzeit / Mesh), in die Schraegen der Torkammer eingepasst */
+.e1 .stat:has(#sTime) { display:none; }
+.e1 .btile { position:absolute; z-index:4; box-sizing:border-box; display:flex; flex-direction:column; justify-content:center;
+  padding:0 18px 0 40px; border:0; background:linear-gradient(90deg, rgba(var(--pri-rgb), .14), rgba(var(--pri-rgb), .03)); }
+.e1 .btile.r { padding:0 40px 0 18px; text-align:right; background:linear-gradient(270deg, rgba(var(--pri-rgb), .14), rgba(var(--pri-rgb), .03)); }
+.e1 .btile .k { display:flex; justify-content:space-between; gap:1em; }
+.e1 .btile.r .k { flex-direction:row-reverse; }
+.e1 .btile .k b { color:var(--text); font-weight:400; }
+.e1 .btile .v b { font-weight:inherit; }
+.e1 .btile .spark { margin-top:6px; }
+.e1 .btile.r .spark i { inset:0 0 0 auto; }
+.e1 .btile .k b { text-transform:none; letter-spacing:.06em; }
+.core > .stats { grid-template-columns:repeat(4, 1fr); }
+.st-mesh .k { display:flex; justify-content:space-between; gap:1em; }
+/* Entwurf 1c: oben Netz / System als gleiche Kacheln, IPv4 raus (steht in der Adresszeile des Browsers) */
+.e1 .stat:has(#sIp) { display:none; }
+.e1 .btile.up { padding:0 18px; }
+.st-sys .k { display:flex; justify-content:space-between; gap:1em; }
+.st-sys .k b { text-transform:none; color:var(--text); font-weight:400; letter-spacing:.06em; }
+html:not(.e1) .st-sys, html:not(.e1) .st-mesh { display:none; }
+/* Entwurf 1d: Tor detaillierter (nach Lomax' Gate-Diagnose) */
+.gl .gly path.cell { fill:rgba(8,20,28,.55); stroke:rgba(var(--pri-rgb), .32); stroke-width:.8; filter:none; }
+.gl .gly.sel path.cell { fill:rgba(var(--gate-rgb), .16); stroke:var(--gate); stroke-width:1; filter:none; }
+.gl .gly.sel2 path.cell { fill:rgba(var(--pri-rgb), .10); stroke:var(--pri); stroke-width:1; filter:none; }
+.gl .band2 { fill:none; stroke:var(--gate-house); opacity:.65; }
+.gl .rim { fill:none; stroke:var(--pri); opacity:.85; filter:drop-shadow(0 0 3px rgba(var(--pri-rgb), .7)); }
+.gl .chev .cap, .gl .chev .claw { fill:var(--gate-house); stroke:var(--gate-metal); stroke-width:1; }
+.gl .chev .bevel { fill:none; stroke:var(--gate-metal); stroke-width:.7; opacity:.75; }
+.gl .chev.lit .claw { stroke:rgba(var(--gate-rgb), .8); }
+.gl .clamp rect { fill:var(--gate-house); stroke:var(--gate-metal); stroke-width:1; }
+.gl .clamp line { stroke:rgba(var(--pri-rgb), .75); stroke-width:1.4; }
+.gl .arctext { fill:rgba(2,12,21,.62); font-family:var(--mono); font-size:8.5px; letter-spacing:.28em; }
+/* Entwurf 1e: dunkle Tor-Mitte */
+.gu .rip { border-color:rgba(var(--pri-rgb), .28); }
+.gl .arctext { fill:rgba(var(--pri-rgb), .6); }
+/* Entwurf 2: Prozesse-Stadt in 3D (three.js); 2D-Karte und HTML-Punkte nur noch als Rueckfall */
+.map-wrap .map3d { position:absolute; inset:0; width:100%; height:100%; display:block; }
+.map-wrap.m3d #map, .map-wrap.m3d .lifes { display:none; }
+.right .map-wrap.m3d, .right:has(.stake:not([hidden])) .map-wrap.m3d { width:100%; aspect-ratio:auto; height:27vh; }
 </style>
 <script>
 for (const x of (new URLSearchParams(location.search).get('x') || '').split(',')) if (/^no[a-z]+$/.test(x)) document.documentElement.classList.add('x-' + x);
@@ -517,9 +598,9 @@ for (const x of (new URLSearchParams(location.search).get('x') || '').split(',')
   <div class="boot-in">
     <svg viewBox="-50 -50 100 100"><circle r="44" fill="none" stroke="currentColor" stroke-width="2" stroke-dasharray="40 14"/><circle r="30" fill="none" stroke="currentColor" stroke-width="1" stroke-dasharray="4 6"/><path d="M0-20L17 10H-17Z" fill="none" stroke="currentColor" stroke-width="2"/></svg>
     <p style="animation-delay:.1s" id="boot1">ARCADEOS MONITOR <b>OK</b></p>
-    <p style="animation-delay:.45s">NUR LESEN <b>OK</b></p>
-    <p style="animation-delay:.8s">STATUS ABRUFEN <b>OK</b></p>
-    <p style="animation-delay:1.15s">MESH-VERBINDUNGEN <b>OK</b></p>
+    <p style="animation-delay:.45s">READ ONLY <b>OK</b></p>
+    <p style="animation-delay:.8s">FETCH STATUS <b>OK</b></p>
+    <p style="animation-delay:1.15s">MESH LINKS <b>OK</b></p>
     <p style="animation-delay:1.5s">LIVE <b>&#9670;</b></p>
     <div class="boot-bar"><i></i></div>
   </div>
@@ -541,8 +622,8 @@ for (const x of (new URLSearchParams(location.search).get('x') || '').split(',')
         <div class="glyphline" id="glyphline" aria-hidden="true"></div>
       </div>
     </div>
-    <nav class="modes" aria-label="Gerät">
-      <span class="on" id="navHost">—</span><span>Slot <b id="navSlot">—</b></span><span id="navVer">—</span><span>nur lesen</span>
+    <nav class="modes" aria-label="Device">
+      <span class="on" id="navHost">—</span><span>Slot <b id="navSlot">—</b></span><span id="navVer">—</span><span>read only</span>
     </nav>
     <div class="hdr-right">
       <div class="clock"><b id="clock">00:00:00</b><small id="date">—</small></div>
@@ -554,25 +635,25 @@ for (const x of (new URLSearchParams(location.search).get('x') || '').split(',')
   </header>
 
   <!-- mobile tabs -->
-  <nav class="tabs panel" role="tablist" aria-label="Bereiche">
+  <nav class="tabs panel" role="tablist" aria-label="Sections">
     <button type="button" role="tab" data-tab="left" aria-selected="false">System</button>
     <button type="button" role="tab" data-tab="core" aria-selected="true">Mesh</button>
-    <button type="button" role="tab" data-tab="right" aria-selected="false">Protokoll</button>
+    <button type="button" role="tab" data-tab="right" aria-selected="false">Log</button>
   </nav>
 
   <!-- left: systems -->
-  <section class="left panel side" aria-label="Systemstatus">
+  <section class="left panel side" aria-label="System status">
     <div class="side-scroll">
       <div>
-        <div class="sh"><span data-atl="Leistung" data-oas="Power Cores">Leistung</span><span class="code" id="cpuModel">CPU</span></div>
+        <div class="sh"><span data-atl="Performance" data-oas="Power Cores">Performance</span><span class="code" id="cpuModel">CPU</span></div>
         <div class="zpms" id="zpms" style="margin-top:10px"></div>
       </div>
       <div>
-        <div class="sh">Sensoren</div>
+        <div class="sh">Sensors</div>
         <div class="bars" id="bars" style="margin-top:10px"></div>
       </div>
       <div>
-        <div class="sh"><span data-atl="Dienste" data-oas="Prozesse">Dienste</span><span class="code" id="svcCode">—</span></div>
+        <div class="sh"><span data-atl="Services" data-oas="Processes">Services</span><span class="code" id="svcCode">—</span></div>
         <div class="sectors" id="sectors" style="margin-top:8px"></div>
       </div>
       <div id="chainBox" hidden>
@@ -580,58 +661,69 @@ for (const x of (new URLSearchParams(location.search).get('x') || '').split(',')
         <div class="chainrows" id="chainTiles" style="margin-top:8px"></div>
       </div>
       <div class="wave-box">
-        <div class="sh"><span data-atl="Netzverkehr" data-oas="Datenstrom">Netzverkehr</span><span class="code" id="freq">—</span></div>
+        <div class="sh"><span data-atl="Network traffic" data-oas="Data stream">Network traffic</span><span class="code" id="freq">—</span></div>
         <canvas id="wave" aria-hidden="true"></canvas>
       </div>
     </div>
   </section>
 
   <!-- center: gate / radar -->
-  <section class="core" aria-label="Tor">
+  <section class="core" aria-label="Gate">
     <div class="addr panel">
-      <span class="lab" data-atl="Mesh-Verbindungen" data-oas="Mesh-Links">Mesh-Verbindungen</span>
+      <span class="lab" data-atl="Mesh links" data-oas="Mesh links">Mesh links</span>
       <div class="slots" id="slots"></div>
-      <div class="status" id="status"><b id="statusMain">Verbinde</b><span id="statusSub">warte auf Gerät</span></div>
+      <div class="status" id="status"><b id="statusMain">Connecting</b><span id="statusSub">waiting for device</span></div>
     </div>
     <div class="ring-wrap">
-      <svg id="gate" viewBox="-310 -310 620 620" role="img" aria-label="Mesh-Verbindungen als Radar"></svg>
-      <div class="tag tl">SYSTEM <b id="tagCore">—</b><br>ROT. <b id="tagRot">0.0°</b></div>
-      <div class="tag br">MESH <b id="tagContacts">—</b><br>RTT Ø <b id="tagRtt">—</b></div>
-    </div>
-    <div class="stats panel">
-      <div class="stat"><div class="k">IPv4</div><div class="v sm" id="sIp">—</div><div class="spark"><i id="sIpBar" style="width:0%"></i></div></div>
-      <div class="stat"><div class="k">Netz</div><div class="v sm" id="sNet">—</div><div class="spark"><i id="sNetBar" style="width:0%"></i></div></div>
-      <div class="stat"><div class="k">Laufzeit</div><div class="v" id="sUp">—</div><div class="spark a"><i id="sUpBar" style="width:0%"></i></div></div>
-      <div class="stat"><div class="k">Uhr</div><div class="v sm" id="sTime">—</div><div class="spark"><i id="sTimeBar" style="width:0%"></i></div></div>
+      <svg id="gate" viewBox="-310 -310 620 620" role="img" aria-label="Mesh links as radar"></svg>
+      <div class="stats">
+        <div class="stat"><div class="k">IPv4</div><div class="v sm" id="sIp">—</div><div class="spark"><i id="sIpBar" style="width:0%"></i></div></div>
+        <div class="stat"><div class="k">Network</div><div class="v sm" id="sNet">—</div><div class="spark"><i id="sNetBar" style="width:0%"></i></div></div>
+        <div class="stat"><div class="k">Uptime</div><div class="v" id="sUp">—</div><div class="spark a"><i id="sUpBar" style="width:0%"></i></div></div>
+        <div class="stat"><div class="k">Clock</div><div class="v sm" id="sTime">—</div><div class="spark"><i id="sTimeBar" style="width:0%"></i></div></div>
+        <div class="stat st-mesh"><div class="k"><span>Mesh</span><span>RTT Ø <b id="tagRtt">—</b></span></div><div class="v"><b id="tagContacts">—</b><small>Links</small></div><div class="spark"><i id="meshBar" style="width:0%"></i></div></div>
+        <div class="stat st-sys"><div class="k"><span>System</span><span>Rot. <b id="tagRot">0.0°</b></span></div><div class="v" id="tagCore">—</div><div class="spark"><i id="sysBar" style="width:0%"></i></div></div>
+      </div>
     </div>
   </section>
 
   <!-- right: sensors + comms -->
-  <section class="right panel side" aria-label="Sensoren">
+  <section class="right panel side" aria-label="Sensors">
     <div class="side-scroll">
-      <div class="sh"><span data-atl="Prozesse" data-oas="Weltkarte">Prozesse</span><span class="code" id="kernel">—</span></div>
+      <div class="sh"><span data-atl="Processes" data-oas="World map">Processes</span><span class="code" id="kernel">—</span></div>
       <div class="map-wrap">
         <canvas id="map" aria-hidden="true"></canvas>
         <span class="corner c1" id="mapC1">—</span><span class="corner c2" id="mapC2">—</span><span class="corner c3">LIVE</span><span class="corner c4" id="mapAlert">—</span>
       </div>
       <div class="mini">
-        <div><div class="k">Prozesse</div><div class="v" id="life">—</div></div>
-        <div><div class="k">Dienste aus</div><div class="v a" id="unk">—</div></div>
-        <div><div class="k">Mesh-Links</div><div class="v" id="jump">—</div></div>
+        <div><div class="k">Processes</div><div class="v" id="life">—</div></div>
+        <div><div class="k">Services down</div><div class="v a" id="unk">—</div></div>
+        <div><div class="k">Mesh links</div><div class="v" id="jump">—</div></div>
       </div>
       <div class="stake" id="stakeBox" hidden>
         <div class="sh"><span>Staking</span><span class="code" id="stakeCode">KOTIA</span></div>
         <div class="mini">
           <div><div class="k">Stakes 24 h</div><div class="v" id="stakeN">—</div></div>
-          <div><div class="k">Ertrag 24 h</div><div class="v a" id="stakeSum">—</div></div>
-          <div><div class="k">Netzanteil</div><div class="v" id="stakeShare">—</div></div>
+          <div><div class="k">Reward 24 h</div><div class="v a" id="stakeSum">—</div></div>
+          <div><div class="k">Network share</div><div class="v" id="stakeShare">—</div></div>
         </div>
-        <div class="stk-hist" id="stakeHist" title="Stakes pro Stunde, letzte 24 h"></div>
-        <div class="stk-foot"><span>−24 h</span><span id="stakeLast">—</span><span>jetzt</span></div>
-        <div class="stk-next" id="stakeNext" title="Staking ist Zufall: im Mittel kommt der n&auml;chste Stake nach der erwarteten Zeit, egal wie lange der letzte her ist">—</div>
+        <div class="stk-hist" id="stakeHist" title="Stakes per hour, last 24 h"></div>
+        <div class="stk-foot"><span>−24 h</span><span id="stakeLast">—</span><span>now</span></div>
+        <div class="stk-next" id="stakeNext" title="Staking is random: on average the next stake comes after the expected time, no matter how long ago the last one was">—</div>
+      </div>
+      <div class="stake" id="minerBox" hidden>
+        <div class="sh"><span>Miner</span><span class="code" id="minerCode">MERGE</span></div>
+        <div class="mini">
+          <div><div class="k">State</div><div class="v" id="minerState">—</div></div>
+          <div><div class="k">Hashrate</div><div class="v" id="minerRate">—</div></div>
+          <div><div class="k">Mainnet</div><div class="v a" id="minerWon">—</div></div>
+        </div>
+        <div class="stk-next" id="minerLtc">—</div>
+        <div class="stk-next" id="minerPep">—</div>
+        <div class="stk-next" id="minerMain">—</div>
       </div>
       <div class="log-box">
-        <div class="sh"><span data-atl="Protokoll" data-oas="Feed">Protokoll</span><span class="code">AUDIT</span></div>
+        <div class="sh"><span data-atl="Log" data-oas="Feed">Log</span><span class="code">AUDIT</span></div>
         <ul class="log" id="log" aria-live="polite"></ul>
       </div>
     </div>
@@ -705,6 +797,9 @@ document.querySelectorAll('.tabs button').forEach(b => b.addEventListener('click
 }));
 
 /* ---------------------------------------------------------------- formatting */
+// Namen, die die Box deutsch liefert (Dienste, Laufwerke), englisch anzeigen
+const EN_NAME = { 'ARCADE-Knoten': 'ARCADE node', 'Zeit (NTP)': 'Time (NTP)', 'Daten': 'Data' };
+const enName = v => EN_NAME[v] || v;
 const esc = v => String(v == null ? '' : v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const pct = (u, t) => t > 0 ? 100 * u / t : 0;
@@ -722,9 +817,9 @@ for (let i = 0; i < 6; i++) {
 $('#glyphline').innerHTML = Array.from({ length: 40 }, (_, i) => glyphSvg((i * 7) % 39, 1.1)).join('');
 function tickClock() {
   const d = new Date();
-  $('#clock').textContent = d.toLocaleTimeString('de-DE', { hour12: false });
+  $('#clock').textContent = d.toLocaleTimeString('en-GB', { hour12: false });
   const doy = Math.floor((d - new Date(d.getFullYear(), 0, 0)) / 864e5);
-  $('#date').textContent = `${d.toLocaleDateString('de-DE')} · ${D ? 'GERÄT ' + esc(D.host || '?').toUpperCase() : 'VERBINDE …'}`;
+  $('#date').textContent = `${d.toLocaleDateString('en-GB')} · ${D ? 'DEVICE ' + esc(D.host || '?').toUpperCase() : 'CONNECTING …'}`;
 }
 tickClock(); setInterval(tickClock, 1000);
 
@@ -743,8 +838,8 @@ const bps = b => b == null ? '–' : b >= 1e6 ? (b / 1e6).toFixed(b >= 1e7 ? 0 :
 function buildZpms(d) {
   const mp = pct(d.mem.used_kb, d.mem.total_kb);
   const out = [
-    ring(d.cpu.pct, 'CPU', `${d.cpu.cores} Kern${d.cpu.cores === 1 ? '' : 'e'}`, level(d.cpu.pct, 70, 90)),
-    ring(d.gpu ? d.gpu.pct : null, 'GPU', d.gpu ? 'Grafik' : 'keine', level(d.gpu && d.gpu.pct, 70, 90)),
+    ring(d.cpu.pct, 'CPU', `${d.cpu.cores} core${d.cpu.cores === 1 ? '' : 's'}`, level(d.cpu.pct, 70, 90)),
+    ring(d.gpu ? d.gpu.pct : null, 'GPU', d.gpu ? 'graphics' : 'none', level(d.gpu && d.gpu.pct, 70, 90)),
     ring(mp, 'RAM', `${(d.mem.used_kb * 1024 / 1e9).toFixed(1)}/${kb(d.mem.total_kb)}`, level(mp, 75, 90)),
   ];
   for (const x of (d.drives || []).filter(x => !x.removable)) {
@@ -765,12 +860,12 @@ function buildBars(d) {
   // Reihenfolge: System (/) zuerst, dann die uebrigen Partitionen. Die CPU-Last steht schon oben im Ring.
   // Akku und Temperatur nicht mehr (Nutzer 2026-12-01: "aus den Sensoren Akku und Temperatur entfernen").
   // System (/) ist schreibgeschuetzt und immer voll: nur die Datenpartition kann volllaufen
-  const disk = x => bar(`${x.name} ${x.mount}`, pct(x.used_kb, x.total_kb), `${kb(x.used_kb)} / ${kb(x.total_kb)}`, x.mount !== '/' && pct(x.used_kb, x.total_kb) > 90);
+  const disk = x => bar(`${enName(x.name)} ${x.mount}`, pct(x.used_kb, x.total_kb), `${kb(x.used_kb)} / ${kb(x.total_kb)}`, x.mount !== '/' && pct(x.used_kb, x.total_kb) > 90);
   for (const x of d.disks) if (x.mount === '/') out.push(disk(x));
   for (const x of d.disks) if (x.mount !== '/') out.push(disk(x));
   const w = d.net.find(n => n.type === 'wifi' && n.wifi);
-  if (w) out.push(w.wifi.signal_dbm != null ? bar('WLAN-Signal', wifiPct(w.wifi.signal_dbm), `${w.wifi.signal_dbm} dBm`, w.wifi.signal_dbm < -75)
-                                            : bar('WLAN-Signal', 0, w.wifi.state === 'off' ? 'aus' : 'sucht', w.wifi.state !== 'off'));
+  if (w) out.push(w.wifi.signal_dbm != null ? bar('Wi-Fi signal', wifiPct(w.wifi.signal_dbm), `${w.wifi.signal_dbm} dBm`, w.wifi.signal_dbm < -75)
+                                            : bar('Wi-Fi signal', 0, w.wifi.state === 'off' ? 'off' : 'searching', w.wifi.state !== 'off'));
   $('#bars').innerHTML = out.join('');
 }
 // Kotia-Staking (vom Sammler alle 60 s): Stakes und Ertrag der letzten 24 h, Anteil am Netz, Stakes pro Stunde
@@ -778,22 +873,22 @@ function buildStake(d) {
   const k = d.stake, box = $('#stakeBox');
   box.hidden = !k;
   if (!k) return;
-  const n = new Intl.NumberFormat('de-DE', { maximumFractionDigits: 0 });
-  $('#stakeCode').textContent = k.staking ? 'KOTIA · AKTIV' : k.enabled ? 'KOTIA · WARTET' : 'KOTIA · AUS';
+  const n = new Intl.NumberFormat('en-GB', { maximumFractionDigits: 0 });
+  $('#stakeCode').textContent = k.staking ? 'KOTIA · ACTIVE' : k.enabled ? 'KOTIA · WAITING' : 'KOTIA · OFF';
   $('#stakeCode').style.color = k.staking ? '' : 'var(--acc)';
   $('#stakeN').textContent = n.format(k.count_24h || 0);
   $('#stakeSum').innerHTML = `${esc(n.format(k.reward_24h || 0))}<small>KOT</small>`;
-  $('#stakeShare').textContent = k.share_pct != null ? `${k.share_pct.toFixed(1).replace('.', ',')} %` : '—';
+  $('#stakeShare').textContent = k.share_pct != null ? `${k.share_pct.toFixed(1)} %` : '—';
   const h = (k.per_hour || []).slice().reverse(), max = Math.max(1, ...h);
-  $('#stakeHist').innerHTML = h.map((c, i) => `<i class="${c ? '' : 'z'}" style="height:${c ? Math.max(8, 100 * c / max) : 4}%" title="${24 - i} h zurück: ${c} Stake${c === 1 ? '' : 's'}"></i>`).join('');
+  $('#stakeHist').innerHTML = h.map((c, i) => `<i class="${c ? '' : 'z'}" style="height:${c ? Math.max(8, 100 * c / max) : 4}%" title="${24 - i} h ago: ${c} stake${c === 1 ? '' : 's'}"></i>`).join('');
   const ago = k.last_t ? Math.max(0, d.t - k.last_t) : null;
-  $('#stakeLast').textContent = (ago == null ? 'noch keiner' : ago < 60 ? 'letzter gerade eben' : `letzter vor ${ago < 3600 ? Math.floor(ago / 60) + ' min' : dur(ago)}`) +
+  $('#stakeLast').textContent = (ago == null ? 'none yet' : ago < 60 ? 'last just now' : `last ${ago < 3600 ? Math.floor(ago / 60) + ' min' : dur(ago)} ago`) +
     '';
   // naechster Stake: zufaellig (Poisson), im Mittel nach expected_s ab jetzt; zu 80 % binnen ln(5) * expected_s
   const mins = s => s < 90 ? `${Math.round(s)} s` : `${Math.round(s / 60)} min`;
   $('#stakeNext').innerHTML = k.staking && k.expected_s
-    ? `nächster Stake: <b>~${mins(k.expected_s)}</b> · zu 80 % binnen <b>${mins(k.expected_s * Math.log(5))}</b>`
-    : k.enabled ? 'nächster Stake: wartet (Sync oder keine reifen Münzen)' : 'nächster Stake: Staking aus';
+    ? `next stake: <b>~${mins(k.expected_s)}</b> · 80 % within <b>${mins(k.expected_s * Math.log(5))}</b>`
+    : k.enabled ? 'next stake: waiting (sync or no mature coins)' : 'next stake: staking off';
 }
 function buildSectors(d) {
   const wifiOn = d.net.some(n => n.type === 'wifi' && n.wifi && n.wifi.state !== 'off');
@@ -803,16 +898,16 @@ function buildSectors(d) {
     const optional = (sv.proc === 'wpa_supplicant' && !wifiOn) || (sv.proc === 'meshd' && !d.mesh.running && !sv.up);
     const cls = sv.up ? '' : optional ? 'o' : 'a';
     if (cls === 'a') down++;
-    let stt = sv.up ? 'läuft' : optional ? 'aus' : 'gestoppt', more = '', attrs = '';
+    let stt = sv.up ? 'up' : optional ? 'off' : 'stopped', more = '', attrs = '';
     // Chain-Knoten: die Kachel fuellt sich mit dem Sync-Stand (Bloecke / Blockkoepfe, vom Sammler alle 30 s)
     const sy = sv.up && sv.sync ? sv.sync : null;
-    if (sy && sy.starting) stt = 'startet';
+    if (sy && sy.starting) stt = 'starting';
     else if (sy) {
       const pct = clamp(+sy.pct || 0, 0, 100);
       more = ' sync' + (sy.ibd ? ' ibd' : '');
       const hp = clamp(sy.hpct == null ? 100 : +sy.hpct, 0, 100), hk = sy.checked == null ? sy.headers : sy.checked;
-      attrs = ` style="--fill:${pct}%;--hfill:${hp}%" title="${esc(sy.chain)} · Netzhöhe ${esc(sy.headers)}&#10;gelb: Blockköpfe geprüft ${esc(hk)} (${hp.toFixed(1)} %)&#10;grün: ganze Blöcke ${esc(sy.blocks)} (${pct.toFixed(1)} %)"`;
-      stt = sy.ibd ? `sync ${pct.toFixed(1)} %` : 'synchron';
+      attrs = ` style="--fill:${pct}%;--hfill:${hp}%" title="${esc(sy.chain)} · network height ${esc(sy.headers)}&#10;yellow: headers checked ${esc(hk)} (${hp.toFixed(1)} %)&#10;green: full blocks ${esc(sy.blocks)} (${pct.toFixed(1)} %)"`;
+      stt = sy.ibd ? `sync ${pct.toFixed(1)} %` : 'synced';
     }
     // Coin-Index der Box (arcadeos-admin): goldener Strich unten, ohne Text
     const ix = sv.up && sv.index ? sv.index : null;
@@ -821,7 +916,7 @@ function buildSectors(d) {
       more += ' ix' + (ix.done ? '' : ' ixb');
       attrs = attrs ? attrs.replace('style="', `style="--ix:${ip}%;`) : ` style="--ix:${ip}%"`;
     }
-    return `<div class="sector ${cls}${more}"${attrs}><i class="dot"></i><span class="nm">${esc(sv.name)}</span><span class="stt">${stt}</span></div>`;
+    return `<div class="sector ${cls}${more}"${attrs}><i class="dot"></i><span class="nm">${esc(enName(sv.name))}</span><span class="stt">${stt}</span></div>`;
   };
   $('#sectors').innerHTML = d.services.map(cell).join('');
   $('#svcCode').textContent = `${d.services.filter(x => x.up).length}/${d.services.length}`;
@@ -839,12 +934,19 @@ function buildChains(d) {
   let down = 0;
   const tile = (n, wide) => {
     const s = n.state || {};
-    let cls = '', stt = '', sub = '', attrs = '', tip = '';
-    if (!n.configured) { cls = 'o'; stt = 'aus'; sub = 'nicht eingerichtet'; }
-    else if (!n.up) { cls = 'a'; stt = 'gestoppt'; sub = `${n.proc || 'chaind'} läuft nicht`; down++; }
+    let cls = '', stt = '', sub = '', attrs = '', tip = '', bars = '';
+    // eigene Indizes neben dem Muenzindex (txindex, Omni, Ord; chaind seit 2026-12-11): fertig = Bloecke minus ihr Abstand
+    const ixs = arr(s.indexes), ixName = x => ({ txindex: 'Tx', omni: 'Omni', ord: 'Ord' })[x.name] || x.name;
+    const ixBad = ixs.find(x => x.error), ixBehind = ixs.filter(x => !x.done);
+    if (!n.configured) { cls = 'o'; stt = 'off'; sub = 'not set up'; }
+    else if (!n.up) { cls = 'a'; stt = 'stopped'; sub = `${n.proc || 'chaind'} not running`; down++; }
     else if (s.alarm) { cls = 'a'; stt = esc(s.alarm); sub = s.alarm_sub || ''; down++; }
-    else if (s.starting) { cls = 'w'; stt = 'startet'; }
-    else if (s.norpc) { cls = 'w'; stt = 'kein RPC'; sub = 'rpc= fehlt'; }
+    else if (ixBad && (s.stage === 'live' || s.stage === 'synchron')) {
+      cls = 'a'; stt = `${esc(ixName(ixBad))} stalled`; sub = String(ixBad.error).slice(0, 90); down++;
+      tip = ixs.map(x => `${ixName(x)} ${x.height} of ${x.target}${x.error ? ': ' + x.error : ''}`).join('\n');
+    }
+    else if (s.starting) { cls = 'w'; stt = 'starting'; }
+    else if (s.norpc) { cls = 'w'; stt = 'no RPC'; sub = 'rpc= missing'; }
     else if (s.stage === 'init') {
       // hpct fehlt, solange chaind die Netzhoehe nicht kennt (er braucht dafuer mehrere Peers): dann keine Prozente
       const hp = s.hpct == null ? null : clamp(+s.hpct, 0, 100), bp = clamp(+s.bpct || 0, 0, 100);
@@ -854,24 +956,32 @@ function buildChains(d) {
       // Header-Phase mit allen Headern (auf Netzhoehe), aber noch fehlenden Bloecken: der Kern wartet, bis die Peers
       // nichts Neueres mehr haben, erst dann holt er die letzten Bloecke
       const gap = (+s.headers || 0) - (+s.blocks || 0);
-      if (s.phase === 'blocks') sub = `Blöcke ${bp.toFixed(1)} %`;
-      else if (hp == null) sub = `Header ${(+s.headers || 0).toLocaleString('de-DE')} · Netzhöhe noch unbekannt`;
-      else if (hp >= 99.95 && gap > 0) sub = `Header 100 % · wartet auf Peers · noch ${gap} Blöcke`;
+      if (s.phase === 'blocks') sub = `blocks ${bp.toFixed(1)} %`;
+      else if (hp == null) sub = `Header ${(+s.headers || 0).toLocaleString('en-GB')} · network height unknown`;
+      else if (hp >= 99.95 && gap > 0) sub = `Header 100 % · waiting for peers · ${gap} blocks left`;
       else sub = `Header ${hp.toFixed(1)} %`;
       if (s.slot === n.name) sub += ' · Slot';
-      tip = `Header ${s.headers} · Blöcke ${s.blocks} · Netz ${s.net == null ? 'unbekannt' : s.net}`;
+      tip = `Header ${s.headers} · blocks ${s.blocks} · network ${s.net == null ? 'unknown' : s.net}`;
     } else if (s.stage === 'live' || s.stage === 'synchron') {
       const ip = clamp(+s.ipct || 0, 0, 100), bp = clamp(+s.bpct || 0, 0, 100);
       cls = 'sync ix' + (s.stage === 'live' ? ' ixb' : '');
       attrs = ` style="--fill:${bp}%;--ix:${ip}%"`;
-      stt = s.stage;
+      stt = s.stage === 'synchron' ? 'synced' : s.stage;
       sub = s.stage === 'live' ? `Index ${ip.toFixed(1)} %` : `Block ${s.blocks}`;
-      tip = `Blöcke ${s.blocks} · Index ${s.indexed} · Netz ${s.net}`;
+      tip = `blocks ${s.blocks} · index ${s.indexed} · network ${s.net}`;
+      if (ixBehind.length) {
+        // ein Index holt auf: alle mit Stand in der Zeile, je aufholendem ein duenner Strich
+        sub = (s.stage === 'live' ? `Index ${ip.toFixed(1)} % · ` : '') + ixs.map(x => x.done ? `${ixName(x)} ✓` : `${ixName(x)} ${(+x.pct || 0).toFixed(1)} %`).join(' · ');
+        bars = `<span class="ixs">${ixBehind.map(x => `<i style="--p:${clamp(+x.pct || 0, 0, 100)}%"></i>`).join('')}</span>`;
+      } else if (ixs.length && s.stage === 'synchron') {
+        sub = `Block ${s.blocks} · ${ixs.map(ixName).join(' ')} ✓`;  // Entwurf: kuerzer, passt in die schmale Spalte
+      }
+      if (ixs.length) tip += '\n' + ixs.map(x => `${ixName(x)} ${x.height} of ${x.target}`).join('\n');
     } else { cls = 'w'; stt = esc(s.stage || '?'); }
-    const title = n.configured ? ` title="${esc(n.name)}${tip ? '&#10;' + esc(tip) : ''}${s.mem_mb != null ? '&#10;Speicher ' + s.mem_mb + ' MB' : ''}"` : '';
+    const title = n.configured ? ` title="${esc(n.name)}${tip ? '&#10;' + esc(tip) : ''}${s.mem_mb != null ? '&#10;memory ' + s.mem_mb + ' MB' : ''}"` : '';
     if (wide) attrs = attrs ? attrs.replace('style="', 'style="grid-column:span 2;') : ' style="grid-column:span 2"';
     return `<div class="sector ctile ${cls}"${attrs}${title}><i class="dot"></i><span class="nm">${esc(n.label)}</span><span class="stt">${stt}</span>` +
-      `<span class="sub">${esc(sub)}</span></div>`;
+      `<span class="sub">${esc(sub)}</span>${bars}</div>`;
   };
   // ARCADE-Knoten (arcnode, eigenes Programm): eine eigene Zeile "ARC", dieselbe Kachel wie die chaind-Ketten
   // (dieselbe Funktion `tile`) mit der Phase, die arcnode meldet (wie chaind): "init" nur beim ersten Sync, "live",
@@ -890,11 +1000,11 @@ function buildChains(d) {
       ? { stage: 'init', phase: 'blocks', headers: net, blocks: a.height, net, hpct: 100, bpct: pct }
       : { stage, blocks: a.height, indexed: a.height, net, bpct: stage === 'synchron' ? 100 : pct, ipct: 100 };
     if (a.update) {
-      n.state.alarm = 'Regel-Update';
-      n.state.alarm_sub = `Version ${a.update.version} ab Block ${a.update.from_block} · Update nötig`;
+      n.state.alarm = 'rule update';
+      n.state.alarm_sub = `version ${a.update.version} from block ${a.update.from_block} · update needed`;
       if (arcWarned !== a.update.version) {
         arcWarned = a.update.version;
-        addLog(`Regel-Version ${a.update.version} ab Block ${a.update.from_block} angekündigt – diese Box braucht ein Update`, 'ARCADE', true);
+        addLog(`rule version ${a.update.version} announced from block ${a.update.from_block} – this box needs an update`, 'ARCADE', true);
       }
     }
     return n;
@@ -1095,8 +1205,8 @@ function drawMap(t) {
 const gate = $('#gate');
 gate.innerHTML = `<defs>
   <filter id="glow" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="3" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
-  <radialGradient id="ehGrad"><stop offset="0" style="stop-color:#fff;stop-opacity:.85"/><stop offset=".35" style="stop-color:var(--pri);stop-opacity:.55"/><stop offset=".8" style="stop-color:var(--sec);stop-opacity:.35"/><stop offset="1" style="stop-color:var(--pri);stop-opacity:.75"/></radialGradient>
-  <radialGradient id="coreGrad"><stop offset="0" style="stop-color:var(--pri);stop-opacity:.10"/><stop offset="1" style="stop-color:var(--pri);stop-opacity:0"/></radialGradient>
+  <radialGradient id="ehGrad"><stop offset="0" style="stop-color:var(--pri);stop-opacity:0"/><stop offset=".7" style="stop-color:var(--pri);stop-opacity:0"/><stop offset=".92" style="stop-color:var(--pri);stop-opacity:.07"/><stop offset="1" style="stop-color:var(--pri);stop-opacity:.32"/></radialGradient>
+  <radialGradient id="coreGrad"><stop offset="0" style="stop-color:var(--bg0);stop-opacity:.9"/><stop offset=".75" style="stop-color:var(--bg0);stop-opacity:.82"/><stop offset="1" style="stop-color:var(--bg1);stop-opacity:.7"/></radialGradient>
   <linearGradient id="sweepGrad" gradientUnits="userSpaceOnUse" x1="-150" y1="-90" x2="0" y2="-185"><stop offset="0" style="stop-color:var(--pri);stop-opacity:0"/><stop offset="1" style="stop-color:var(--pri);stop-opacity:.38"/></linearGradient>
 </defs>`;
 // Ebenen: #gate (unten) traegt die Definitionen und alles Statische; jedes bewegte Teil bekommt ein eigenes
@@ -1127,8 +1237,13 @@ for (let i = 0; i < 120; i++) {
 }
 // chevron band
 el('circle', { class: 'band', r: 252, 'stroke-width': 36 }, ticks);
+el('circle', { class: 'band2', r: 251, 'stroke-width': 32 }, ticks);
 el('circle', { class: 'ln', r: 234, 'stroke-width': 1.2, opacity: .7 }, ticks);
 el('circle', { class: 'ln', r: 268, 'stroke-width': 1.2, opacity: .7 }, ticks);
+el('circle', { class: 'rim', r: 271, 'stroke-width': 2.2 }, ticks);
+el('circle', { class: 'rim', r: 231, 'stroke-width': 1.8 }, ticks);
+el('circle', { class: 'ln', r: 238, 'stroke-width': .6, opacity: .45 }, ticks);
+el('circle', { class: 'ln', r: 264, 'stroke-width': .6, opacity: .45 }, ticks);
 // rotating glyph ring: eigene Ebene (dreht per Uebergang zum Ziel) in einer Huelle, die stetig driftet
 const ringDrift = document.createElement('div'); ringDrift.className = 'ringdrift';
 ringWrap.insertBefore(ringDrift, ringTag);
@@ -1138,13 +1253,15 @@ const glyphRing = G('glyphRing', glyphLayer);
 el('circle', { class: 'band', r: 207, 'stroke-width': 50 }, glyphRing);
 el('circle', { class: 'ln', r: 182, 'stroke-width': 1, opacity: .5 }, glyphRing);
 const glyphEls = [];
+const CELL = (() => { const h = (180 / 39 - .7) * Math.PI / 180, r1 = 186, r2 = 229, sx = Math.sin(h), cy = Math.cos(h);
+  return `M${-r1 * sx},${-r1 * cy}L${-r2 * sx},${-r2 * cy}A${r2},${r2} 0 0 1 ${r2 * sx},${-r2 * cy}L${r1 * sx},${-r1 * cy}A${r1},${r1} 0 0 0 ${-r1 * sx},${-r1 * cy}Z`; })();
 for (let i = 0; i < 39; i++) {
   const ang = i * 360 / 39;
-  const g = el('g', { class: 'gly', transform: `rotate(${ang}) translate(-12,-219) scale(2.4)` }, glyphRing);
-  el('path', { d: GLYPHS[i] }, g);
+  // jedes Symbol in einem eigenen Feld (Ringsektor mit Fuge), wie die Symbolfelder des Tors in der Serie
+  const g = el('g', { class: 'gly', transform: `rotate(${ang})` }, glyphRing);
+  el('path', { class: 'cell', d: CELL }, g);
+  el('path', { d: GLYPHS[i] }, el('g', { transform: 'translate(-12,-219) scale(2.4)' }, g));
   glyphEls.push(g);
-  const s = (ang + 180 / 39) * Math.PI / 180;
-  el('line', { class: 'sep', x1: 186 * Math.sin(s), y1: -186 * Math.cos(s), x2: 230 * Math.sin(s), y2: -230 * Math.cos(s), 'stroke-width': .8 }, glyphRing);
 }
 // radar
 const radar = G('radar');
@@ -1207,7 +1324,7 @@ function setBlips(links) {
 const ehL = layer('');
 const eh = G('eh', ehL);
 el('circle', { r: 181, fill: 'url(#ehGrad)' }, eh);
-el('circle', { r: 181, fill: 'none', stroke: '#fff', 'stroke-opacity': .6, 'stroke-width': 2, filter: 'url(#glow)' }, eh);
+el('circle', { r: 181, fill: 'none', stroke: 'var(--pri)', 'stroke-opacity': .7, 'stroke-width': 2, filter: 'url(#glow)' }, eh);
 const rips = hlayer('rips');
 for (let i = 0; i < 3; i++) rips.appendChild(document.createElement('i')).className = 'rip';
 // center text und Chevrons: oberste statische Ebene
@@ -1220,11 +1337,25 @@ const chevG = G('chevrons', topL);
 const chevs = [];
 for (let j = 0; j < 9; j++) {
   const g = el('g', { class: 'chev', transform: `rotate(${j * 40}) translate(0,-252)` }, chevG);
+  el('path', { class: 'cap', d: 'M-17,-20L17,-20L11,-31L-11,-31Z' }, g);
+  el('path', { class: 'claw', d: 'M-15,14L-8,14L-4,29L-10,29Z' }, g);
+  el('path', { class: 'claw', d: 'M15,14L8,14L4,29L10,29Z' }, g);
   el('path', { class: 'house', d: 'M-24,-20L24,-20L15,16L-15,16Z' }, g);
+  el('path', { class: 'bevel', d: 'M-19.5,-16.5L19.5,-16.5L12.5,12.5L-12.5,12.5Z' }, g);
   el('path', { class: 'v', d: 'M-15,-13L0,9L15,-13L8,-13L0,-1L-8,-13Z' }, g);
   el('rect', { class: 'lamp', x: -6, y: -27, width: 12, height: 4 }, g);
   chevs.push(g);
 }
+// Klammern am Aussenring, je zwischen zwei Chevrons
+for (let j = 0; j < 9; j++) {
+  const k = el('g', { class: 'clamp', transform: `rotate(${j * 40 + 20}) translate(0,-270)` }, chevG);
+  el('rect', { x: -10, y: -6, width: 20, height: 12 }, k);
+  el('line', { x1: -4, y1: -3, x2: -4, y2: 3 }, k); el('line', { x1: 4, y1: -3, x2: 4, y2: 3 }, k);
+}
+// gebogene Diagnose-Schrift innen oben links
+el('path', { id: 'arcT', d: arcPath(171, 283, 357), fill: 'none' }, topL);
+const arcTxt = el('text', { class: 'arctext' }, topL);
+el('textPath', { href: '#arcT' }, arcTxt).textContent = 'MESH DIAGNOSTIC ACTIVE  ›  39 SYMBOLS';
 
 /* address slots */
 $('#slots').innerHTML = Array.from({ length: 9 }, (_, i) => `<div class="slot" data-i="${i}"><span>${i + 1}</span></div>`).join('');
@@ -1250,7 +1381,7 @@ function renderMesh(m) {
   const used = new Set(), glyphOf = links.slice(0, 39).map(l => { let g = hash(l.id) % 39; while (used.has(g)) g = (g + 1) % 39; used.add(g); return g; });
   slotEls.forEach((el2, i) => {
     const l = links[i];
-    if (l) { const g = glyphOf[i]; glyphEls[g].classList.add('sel'); el2.innerHTML = glyphSvg(g, 1.2) + `<span>${i + 1}</span>`; el2.classList.add('on'); el2.title = `${l.id} · ${l.transport} · ${l.rtt_ms != null ? l.rtt_ms + ' ms' : '–'} · seit ${dur(l.up_s)}`; }
+    if (l) { const g = glyphOf[i]; glyphEls[g].classList.add('sel'); el2.innerHTML = glyphSvg(g, 1.2) + `<span>${i + 1}</span>`; el2.classList.add('on'); el2.title = `${l.id} · ${l.transport} · ${l.rtt_ms != null ? l.rtt_ms + ' ms' : '–'} · up ${dur(l.up_s)}`; }
     else { el2.classList.remove('on'); el2.innerHTML = `<span>${i + 1}</span>`; el2.title = ''; }
   });
   // Link 10 und weiter: Symbol leuchtet hellblau/cyan (Link 1-9 gold ueber ihre Slots)
@@ -1259,8 +1390,8 @@ function renderMesh(m) {
     if (links.length) { ringTarget = -glyphOf[glyphOf.length - 1] * 360 / 39 - 360; setRing(); }
     if (shownLinks !== '') {
       const before = shownLinks ? shownLinks.split(',') : [];
-      for (const l of links) if (!before.includes(l.id)) addLog(`Verbindung zu ${l.id} (${l.transport}${l.rtt_ms != null ? ', ' + l.rtt_ms + ' ms' : ''})`, 'MESH', false);
-      for (const id of before) if (!links.some(l => l.id === id)) addLog(`Verbindung zu ${id} getrennt`, 'MESH', true);
+      for (const l of links) if (!before.includes(l.id)) addLog(`link to ${l.id} (${l.transport}${l.rtt_ms != null ? ', ' + l.rtt_ms + ' ms' : ''})`, 'MESH', false);
+      for (const id of before) if (!links.some(l => l.id === id)) addLog(`link to ${id} closed`, 'MESH', true);
     }
     shownLinks = key;
   }
@@ -1269,18 +1400,18 @@ function renderMesh(m) {
   if (bkey !== shownBlips) { shownBlips = bkey; setBlips(links); }
   eh.classList.toggle('on', links.length > 0);
   rips.classList.toggle('on', links.length > 0);
-  if (!m.running) { ctS.textContent = 'MESH'; ctB.textContent = 'AUS'; setStatus('Mesh aus', 'meshd läuft nicht'); }
-  else if (!links.length) { ctS.textContent = 'MESH'; ctB.textContent = 'SUCHT'; setStatus('Suche', `${m.dialing || 0} Versuche · ${m.addrs_known || 0} Adr.`); }
-  else { ctS.textContent = 'MESH-LINKS'; ctB.textContent = String(links.length); setStatus(theme === 'oasis' ? 'Portal offen' : 'Verbunden', `${links.length} Link${links.length === 1 ? '' : 's'}${avg != null ? ' · Ø ' + avg.toFixed(0) + ' ms' : ''}`, true); }
+  if (!m.running) { ctS.textContent = 'MESH'; ctB.textContent = 'OFF'; setStatus('Mesh off', 'meshd not running'); }
+  else if (!links.length) { ctS.textContent = 'MESH'; ctB.textContent = 'SEARCHING'; setStatus('Searching', `${m.dialing || 0} attempts · ${m.addrs_known || 0} addr.`); }
+  else { ctS.textContent = 'MESH-LINKS'; ctB.textContent = String(links.length); setStatus(theme === 'oasis' ? 'Portal open' : 'Connected', `${links.length} Link${links.length === 1 ? '' : 's'}${avg != null ? ' · Ø ' + avg.toFixed(0) + ' ms' : ''}`, true); }
   $('#tagContacts').textContent = String(links.length);
   $('#tagRtt').textContent = avg != null ? avg.toFixed(0) + ' ms' : '–';
   $('#jump').textContent = String(links.length);
-  $('#fcode').textContent = m.running ? `NODE ${m.node_id ? m.node_id.slice(0, 8).toUpperCase() : '?'} · ${avg != null ? avg.toFixed(0) + ' ms' : 'kein Link'}` : 'MESH AUS';
+  $('#fcode').textContent = m.running ? `NODE ${m.node_id ? m.node_id.slice(0, 8).toUpperCase() : '?'}` : 'MESH OFF';
 }
 
 /* ---------------------------------------------------------------- comm log */
 const logEl = $('#log');
-function ts(offsetSec = 0) { const d = new Date(Date.now() - offsetSec * 1000); return (offsetSec > 86400 ? d.toLocaleDateString('de-DE', { day: '2-digit', month: '2-digit' }) + ' ' : '') + d.toLocaleTimeString('de-DE', { hour12: false }); }
+function ts(offsetSec = 0) { const d = new Date(Date.now() - offsetSec * 1000); return (offsetSec > 86400 ? d.toLocaleDateString('en-GB', { day: '2-digit', month: '2-digit' }) + ' ' : '') + d.toLocaleTimeString('en-GB', { hour12: false }); }
 function addLog(text, who, alert, instant, offset) {
   const li = document.createElement('li');
   if (alert) li.className = 'al';
@@ -1313,15 +1444,14 @@ let tickerKey = '';
 function buildTicker(d) {
   const items = [];
   if (d.cpu.model) items.push(esc(d.cpu.model));
-  items.push(`Kernel <em>${esc(d.kernel)}</em>`, `ArcadeOS <em>${esc(d.version)}</em> · Kanal ${esc(d.channel)}`);
-  for (const x of d.drives || []) items.push(`Laufwerk ${esc(x.name)} <em>${esc(x.size_gb)} GB</em>${x.removable ? ' (wechselbar)' : ''}`);
-  items.push(`Daten: <em>${d.state_mode === 'persistent' ? 'bleiben erhalten' : 'nur im RAM'}</em>`);
-  for (const n of d.net) items.push(`${esc(n.name)} ${esc(n.mac)} · ↓ ${bytes(n.rx_bytes)} ↑ ${bytes(n.tx_bytes)}`);
+  items.push(`Channel <em>${esc(d.channel)}</em>`);
+  for (const x of d.drives || []) if (x.removable) items.push(`removable drive ${esc(x.name)} <em>${esc(x.size_gb)} GB</em>`);
+  items.push(`Data: <em>${d.state_mode === 'persistent' ? 'persistent' : 'RAM only'}</em>`);
+  for (const n of d.net) items.push(`${esc(n.name)} total ↓ ${bytes(n.rx_bytes)} ↑ ${bytes(n.tx_bytes)}`);
   if (d.gateway) items.push(`Router ${esc(d.gateway)}`);
-  items.push(`Uhr <em>${d.time_synced ? 'gestellt (NTP)' : 'nicht gestellt'}</em>`);
-  if (d.mesh.running) items.push(`Mesh-Knoten <em>${esc(d.mesh.node_id)}</em> · ${d.mesh.addrs_reached || 0}/${d.mesh.addrs_known || 0} Adressen erreicht`);
-  items.push(`${d.cpu.procs} Prozesse`);
-  if (d.config_pending) items.push('<em>Konfigurationsänderung wartet auf Bestätigung</em>');
+  items.push(`Clock <em>${d.time_synced ? 'set (NTP)' : 'not set'}</em>`);
+  if (d.mesh.running) items.push(`Mesh: <em>${d.mesh.addrs_reached || 0}/${d.mesh.addrs_known || 0}</em> addresses reached`);
+  if (d.config_pending) items.push('<em>configuration change waiting for confirmation</em>');
   const html = items.map(t => `<span>${t}</span>`).join('');
   if (html === tickerKey) return;
   // Neuen Text erst einsetzen, wenn das Laufband von vorn beginnt: mitten im Lauf aendert eine andere Textlaenge
@@ -1475,26 +1605,26 @@ function render(d) {
   renderMesh(d.mesh);
   const main = d.net.find(n => n.default_route) || d.net.find(n => n.up) || d.net[0];
   const ip = main && main.ipv4[0];
-  $('#sIp').textContent = ip ? ip.replace(/\/\d+$/, '') : 'keine';
+  $('#sIp').textContent = ip ? ip.replace(/\/\d+$/, '') : 'none';
   $('#sIpBar').style.width = ip ? '100%' : '0%';
   if (main && main.type === 'wifi' && main.wifi) {
-    $('#sNet').textContent = main.up ? `WLAN ${main.wifi.signal_dbm != null ? main.wifi.signal_dbm + ' dBm' : ''}` : 'WLAN sucht';
+    $('#sNet').textContent = main.up ? `Wi-Fi ${main.wifi.signal_dbm != null ? main.wifi.signal_dbm + ' dBm' : ''}` : 'Wi-Fi searching';
     $('#sNetBar').style.width = (main.wifi.signal_dbm != null ? wifiPct(main.wifi.signal_dbm) : 0) + '%';
   } else if (main) {
-    $('#sNet').textContent = main.up ? `Kabel ${main.speed_mbit ? main.speed_mbit + ' Mbit' : ''}` : 'kein Kabel';
+    $('#sNet').textContent = main.up ? `Cable ${main.speed_mbit ? main.speed_mbit + ' Mbit' : ''}` : 'no cable';
     $('#sNetBar').style.width = main.up ? '100%' : '0%';
-  } else { $('#sNet').textContent = 'keine Karte'; $('#sNetBar').style.width = '0%'; }
+  } else { $('#sNet').textContent = 'no adapter'; $('#sNetBar').style.width = '0%'; }
   $('#sUp').textContent = dur(d.uptime_s);
   $('#sUpBar').style.width = clamp(d.uptime_s / 864, 0, 100) + '%';
-  $('#sTime').textContent = d.time_synced ? 'gestellt' : 'nicht gestellt';
+  $('#sTime').textContent = d.time_synced ? 'set' : 'not set';
   $('#sTimeBar').style.width = d.time_synced ? '100%' : '15%';
   const warn = down > 0 || (d.temp_c != null && d.temp_c >= 85) || d.state_mode !== 'persistent';
-  $('#tagCore').textContent = warn ? 'WARNUNG' : 'STABIL';
+  $('#tagCore').textContent = warn ? 'WARNING' : 'STABLE';
   $('#life').textContent = String(d.cpu.procs);
   $('#unk').textContent = String(down);
-  $('#mapC1').textContent = `${d.cpu.procs} PROZ.`;
+  $('#mapC1').textContent = `${d.cpu.procs} PROC.`;
   $('#mapC2').textContent = d.temp_c != null ? d.temp_c.toFixed(0) + ' °C' : '';
-  $('#mapAlert').textContent = down ? `${down} AUS` : 'ALLE OK';
+  $('#mapAlert').textContent = down ? `${down} DOWN` : 'ALL OK';
   setLifes(d.cpu.procs, down);
   buildTicker(d);
   renderAudit(d.audit);
@@ -1511,27 +1641,303 @@ function normalize(d) {
   d.hist = d.hist || {}; for (const k of ['cpu', 'mem', 'rx', 'tx', 'temp']) d.hist[k] = arr(d.hist[k]);
   return d;
 }
+// Merge-Miner (nur Anzeige; geschaltet wird im Admin): miner.json schreibt der Waechter mergemine/switch.sh
+const MNAMES = { pep: 'PEP', doge: 'DOGE', flop: 'FLOP', shic: 'SHIC', lky: 'LKY', jkc: 'JKC' };
+function ago(t) { const s = Math.max(0, Math.floor(Date.now() / 1000) - t); return s < 120 ? s + ' s' : s < 7200 ? Math.round(s / 60) + ' min' : Math.round(s / 3600) + ' h'; }
+async function minerPoll() {
+  let m = null;
+  try { const r = await fetch('miner.json', { cache: 'no-store' }); if (r.ok) m = await r.json(); } catch (e) { m = null; }
+  const box = $('#minerBox');
+  // ohne Waechter (z.B. nach einem Neustart) oder ohne Datei: nichts zeigen
+  if (!m || Date.now() / 1000 - m.t > 60) { box.hidden = true; return; }
+  box.hidden = false;
+  const x = m.miner;
+  $('#minerState').textContent = m.running ? (x ? 'on' : 'starting') : (m.on ? 'starting' : 'off');
+  $('#minerRate').textContent = x ? (x.rate / 1000).toFixed(1) + ' kH/s' : '—';
+  $('#minerWon').textContent = x ? String(x.won) : '—';
+  if (!x) { $('#minerLtc').textContent = m.running ? 'waiting for first report …' : 'switch in Admin under “Miner”'; $('#minerPep').textContent = ''; $('#minerMain').textContent = ''; return; }
+  const last = (b) => b ? `last own <b>${b.h.toLocaleString('en-GB')}</b> ${ago(b.t)} ago` : 'none of our own yet';
+  $('#minerLtc').innerHTML = `tLTC <b>${(x.ltc.h + 1).toLocaleString('en-GB')}</b>${x.ltc.pause ? ' · Pause' : ''} · ${last(x.last1)}`;
+  $('#minerPep').innerHTML = `tPEP <b>${(x.pep.h + 1).toLocaleString('en-GB')}</b> · ${last(x.last2)}`;
+  $('#minerMain').innerHTML = x.riders.map((r) => `${esc(MNAMES[r.chain] || r.chain)}${r.h != null ? '' : '?'}`).join(' · ') + (x.hits.length ? ` · hits: ${x.hits.map((h) => esc(MNAMES[h.chain] || h.chain) + ' ' + h.h).join(', ')}` : '');
+}
+minerPoll(); setInterval(minerPoll, 10000);
 async function poll() {
   try {
     const r = await fetch('status.json', { cache: 'no-store' });
     if (!r.ok) throw new Error('HTTP ' + r.status);
     const d = normalize(await r.json());
-    if (fails >= 3) addLog('Verbindung zum Gerät wieder da', 'MONITOR', false);
+    if (fails >= 3) addLog('connection to device restored', 'MONITOR', false);
     fails = 0;
     $('#foot').classList.remove('lost');
     if (d.t !== lastT) {
-      if (lastT && d.t - lastT > 30) addLog(`Sammler war ${d.t - lastT} s still`, 'MONITOR', true);
+      if (lastT && d.t - lastT > 30) addLog(`collector was silent for ${d.t - lastT} s`, 'MONITOR', true);
       lastT = d.t; lastChange = Date.now(); D = d; render(d);
     } else if (Date.now() - lastChange > 15000) {
       // Geraeteuhr kann falsch gehen (ohne NTP): Alter nach der Uhr des Browsers messen
-      setStatus('Daten veraltet', `Sammler seit ${Math.round((Date.now() - lastChange) / 1000)} s still`);
+      setStatus('Data stale', `collector silent for ${Math.round((Date.now() - lastChange) / 1000)} s`);
     }
   } catch (e) {
     fails++;
-    if (fails === 3) { addLog('Gerät antwortet nicht', 'MONITOR', true); $('#foot').classList.add('lost'); setStatus('Keine Verbindung', 'Gerät antwortet nicht'); }
+    if (fails === 3) { addLog('device not responding', 'MONITOR', true); $('#foot').classList.add('lost'); setStatus('No connection', 'device not responding'); }
   }
   setTimeout(poll, (D && D.interval_s ? D.interval_s : 2) * 1000);
 }
+
+/* ---------------------------------------------------------------- ENTWURF: Stadt in 3D (three.js, lokal unter lib/) */
+// Dieselbe Stadt (CITY / PIER_HALF) und dieselben Prozesswege (lifes) wie die 2D-Karte, als 3D-Modell mit kreisender
+// Kamera. Gerechnet wird im Browser des Betrachters; hoechstens 30 Bilder/s, Pause wenn Tab oder Tafel unsichtbar.
+// Ohne WebGL (oder mit ?x=no3d) bleibt die 2D-Karte.
+(async () => {
+  if (root.classList.contains('x-no3d')) return;
+  let T;
+  try { T = await import('./lib/three-lite.min.js'); } catch (e) { return; }
+  const cv = document.createElement('canvas');
+  cv.className = 'map3d';
+  let gl;
+  try { gl = new T.WebGLRenderer({ canvas: cv, antialias: true, alpha: true, powerPreference: 'low-power' }); } catch (e) { return; }
+  gl.setClearColor(0x000000, 0);
+  gl.outputColorSpace = T.SRGBColorSpace;
+  mapWrap.insertBefore(cv, mapC.nextSibling);
+  mapWrap.classList.add('m3d');
+
+  const scene = new T.Scene(), cam = new T.PerspectiveCamera(30, 1, .05, 30);
+  // Glanz: weiche Umgebungs-Spiegelung (neutraler Raum), schwach, damit die Stadt dunkel bleibt
+  try { const pm = new T.PMREMGenerator(gl); scene.environment = pm.fromScene(new T.RoomEnvironment(), .04).texture; scene.environmentIntensity = .3; pm.dispose(); } catch (e) {}
+  const sc = CITY.scale, CORE_UP = .014, DEPTH = .035;
+  const coreTop = DEPTH + CORE_UP, pierTop = DEPTH;
+
+  // Plattform: Kern etwas hoeher als die Piers (verdeckt auch deren innere Enden), Kanten leuchten wie die 2D-Kontur
+  const shape = pts => { const s = new T.Shape(); pts.forEach(([x, y], j) => j ? s.lineTo(x * sc, y * sc) : s.moveTo(x * sc, y * sc)); s.closePath(); return s; };
+  const flat = (shapes, depth, up) => {
+    const g = new T.ExtrudeGeometry(shapes, { depth, bevelEnabled: false, curveSegments: 1 });
+    g.rotateX(Math.PI / 2);          // Form-y (Canvas nach unten) -> Welt-z, Extrusion nach unten
+    g.translate(0, depth + up, 0);
+    return g;
+  };
+  const platMat = new T.MeshStandardMaterial({ color: 0x14303d, metalness: .6, roughness: .45, emissiveIntensity: .06 });
+  const edgeMat = new T.LineBasicMaterial({ transparent: true, opacity: .85 });
+  const city = new T.Group();
+  const coreG = flat([shape(cityCore())], DEPTH + CORE_UP, 0);
+  const pierG = flat(Array.from({ length: 6 }, (_, i) => shape(cityPier(i).poly.map(([x, r]) => pierPoint(i, x, r, 1)))), DEPTH, 0);
+  for (const g of [pierG, coreG]) {
+    city.add(new T.Mesh(g, platMat));
+    city.add(new T.LineSegments(new T.EdgesGeometry(g, 20), edgeMat));
+  }
+
+  // Tuerme: sechseckige Saeulen mit Fensterbaendern (leuchtende Textur), hoechster in der Mitte, nach aussen flacher
+  const tex = (() => {
+    const c = document.createElement('canvas'); c.width = 64; c.height = 256;
+    const x = c.getContext('2d'), r = rng(7);
+    x.fillStyle = '#000'; x.fillRect(0, 0, 64, 256);
+    for (let y = 4; y < 256; y += 9) for (let k = 0; k < 8; k++) {
+      if (r() < .45) continue;
+      x.fillStyle = `rgba(255,255,255,${(.35 + r() * .65).toFixed(2)})`;
+      x.fillRect(k * 8 + 1, y, 5, 4);
+    }
+    const t = new T.CanvasTexture(c); t.colorSpace = T.SRGBColorSpace; return t;
+  })();
+  const towMat = new T.MeshStandardMaterial({ color: 0x1b3a49, metalness: .7, roughness: .32, emissiveMap: tex, emissiveIntensity: 1.1 });
+  const r = rng(31), towers = [];
+  // ring1 / ring2: Turmkraenze im Kern (Aufzuege fuer die kreisenden Prozesse), pierB: flache Bauten auf den Piers
+  const ring1 = [], ring2 = [], pierB = [];
+  const add = (x, z, rad, h, base, list, t) => { towers.push([x * sc, z * sc, rad * sc, h, base]); if (list) list.push({ x: x * sc, z: z * sc, h, base, t, rad: rad * sc }); };
+  for (let j = 0; j < 10; j++) { const t = j * Math.PI / 5; add(Math.cos(t) * .12, Math.sin(t) * .12, .024, .24 + r() * .12, coreTop, ring1, t); }
+  for (let j = 0; j < 16; j++) { const t = j * Math.PI / 8 + Math.PI / 16; add(Math.cos(t) * .245, Math.sin(t) * .245, .017, .09 + r() * .08, coreTop, ring2, t); }
+  for (let i = 0; i < 6; i++) {
+    const main = i % 2 === 0, spots = main
+      ? [[0, .45], [-.15, .575], [.15, .575], [0, .62], [0, .74], [0, .87]]
+      : [[0, .40], [-.12, .505], [.12, .505], [0, .60], [0, .68]];
+    for (const [px, pr] of spots) { const [x, z] = pierPoint(i, px, pr, 1); add(x, z, .016, .035 + r() * .05, pierTop, pierB); }
+  }
+  const tg = new T.CylinderGeometry(1, 1, 1, 6); tg.translate(0, .5, 0);
+  const inst = new T.InstancedMesh(tg, towMat, towers.length), dummy = new T.Object3D();
+  towers.forEach(([x, z, rad, h, base], k) => { dummy.position.set(x, base, z); dummy.scale.set(rad, h, rad); dummy.rotation.y = k; dummy.updateMatrix(); inst.setMatrixAt(k, dummy.matrix); });
+  city.add(inst);
+  // Zentralturm mit Spitze
+  const spire = new T.Mesh(new T.CylinderGeometry(.034 * sc, .05 * sc, .6, 8), towMat);
+  spire.position.y = coreTop + .3; city.add(spire);
+  const tipMat = new T.MeshStandardMaterial({ color: 0x2a5566, metalness: .8, roughness: .25, emissiveIntensity: .8 });
+  const tip = new T.Mesh(new T.ConeGeometry(.034 * sc, .16, 8), tipMat);
+  tip.position.y = coreTop + .6 + .08; city.add(tip);
+  // Gateraum oben im Zentralturm: leuchtendes Glasband, darin kreisen ein paar Prozesse
+  const GATE_Y = coreTop + .5;
+  const gateMat = new T.MeshStandardMaterial({ color: 0x0b2733, transparent: true, opacity: .4, depthWrite: false, emissiveIntensity: .55 });
+  const gateRoom = new T.Mesh(new T.CylinderGeometry(.047 * sc, .049 * sc, .075, 16, 1, true), gateMat);
+  gateRoom.position.y = GATE_Y; city.add(gateRoom);
+  scene.add(city);
+
+  // Wasser als feines Polarnetz unter der Stadt
+  const grid = new T.PolarGridHelper(1.35, 12, 6, 64);
+  grid.position.y = -.02;
+  for (const m of [].concat(grid.material)) { m.transparent = true; m.opacity = .16; }
+  scene.add(grid);
+
+  // Licht
+  const hemi = new T.HemisphereLight(0xffffff, 0x02131c, 1.1);
+  const sun = new T.DirectionalLight(0xffffff, 1.6); sun.position.set(2, 3, 1.2);
+  const glow = new T.PointLight(0xffffff, 1.6, 1.6, 1.5); glow.position.set(0, .5, 0);
+  scene.add(hemi, sun, glow);
+
+  // Prozesse: Lichtpunkte auf denselben Wegen wie in 2D (lifes / setLifes), Unbekannte groesser in der Akzentfarbe
+  const sprite = (() => {
+    const c = document.createElement('canvas'); c.width = c.height = 64;
+    const x = c.getContext('2d'), g = x.createRadialGradient(32, 32, 0, 32, 32, 32);
+    g.addColorStop(0, 'rgba(255,255,255,1)'); g.addColorStop(.25, 'rgba(255,255,255,.9)'); g.addColorStop(.6, 'rgba(255,255,255,.25)'); g.addColorStop(1, 'rgba(255,255,255,0)');
+    x.fillStyle = g; x.fillRect(0, 0, 64, 64);
+    return new T.CanvasTexture(c);
+  })();
+  const MAXP = 60;
+  const mkPts = size => {
+    const g = new T.BufferGeometry();
+    g.setAttribute('position', new T.BufferAttribute(new Float32Array(MAXP * 3), 3));
+    g.setDrawRange(0, 0);
+    // depthTest aus + zuletzt gezeichnet: Prozesse bleiben immer sichtbar, auch hinter Tuermen
+    const m = new T.PointsMaterial({ size, map: sprite, transparent: true, depthWrite: false, depthTest: false, blending: T.AdditiveBlending, sizeAttenuation: true });
+    const p = new T.Points(g, m); p.frustumCulled = false; p.renderOrder = 10; scene.add(p);
+    return p;
+  };
+  const ptsOk = mkPts(.09), ptsUnk = mkPts(.15);
+  const ease = u => u * u * (3 - 2 * u);
+  const out = [0, 0, 0], HOVER = .02, FLOOR = .028, GATE_N = 3;
+  const clamp01 = v => v < 0 ? 0 : v > 1 ? 1 : v;
+  // Boden: am Kernrand weich von Kern- auf Pierhoehe (sonst springt der Punkt an der Kante)
+  const ground = (x, z) => pierTop + HOVER + (coreTop - pierTop) * ease(clamp01((CITY.core * sc + .02 - Math.hypot(x, z)) / .04));
+  const mod = (a, n) => ((a % n) + n) % n;
+  const frac = v => { const s = Math.sin(v) * 43758.5453; return s - Math.floor(s); };   // feste Pseudo-Zufallszahl 0..1
+  // Aufzug: ruhige, gleichmaessige Fahrt mit weichem Anfahren/Abbremsen (Einheiten je Sekunde)
+  const SPEED = .03, WALK = 4, LEG = 5, MOVE = 3;
+  // Im Raum: vom Aufzug (Mitte) zu ein paar Stellen im Raum, je 3 s gehen und 2 s bleiben, zuletzt zurueck zum Aufzug.
+  // legs = Anzahl Wege (Dauer legs * LEG); d = Sekunden seit Ankunft im Raum
+  function roomPos(cx, cz, rad, y, d, legs, seed) {
+    const leg = Math.min(Math.floor(d / LEG), legs - 1), w = ease(clamp01((d - leg * LEG) / MOVE));
+    const pt = k => { if (k <= 0 || k >= legs) return [0, 0]; const a = frac(seed + k * 7.31) * 2 * Math.PI, rr = rad * (.5 + .5 * frac(seed * 1.7 + k)); return [rr * Math.cos(a), rr * Math.sin(a)]; };
+    const A = pt(leg), B = pt(leg + 1);
+    out[0] = cx + A[0] + (B[0] - A[0]) * w; out[2] = cz + A[1] + (B[1] - A[1]) * w; out[1] = y; return out;
+  }
+  // Gateraum: kreist eng um den Zentralturm, leicht auf und ab
+  function gatePos(p, now) {
+    const a = 2 * Math.PI * (now + p.del) / (p.dur / 3) * (p.rev ? -1 : 1), rr = .041 * sc;
+    out[0] = rr * Math.cos(a); out[2] = rr * Math.sin(a); out[1] = GATE_Y + .022 * Math.sin(now * .7 + p.del); return out;
+  }
+  // Kern: je Halt (S Sekunden) zum naechsten Turm des eigenen Kranzes gehen, mit dem Aufzug in eine Etage fahren,
+  // dort im Raum zu tun haben, hinunterfahren; Rest des Halts unten am Turm warten
+  function hubPos(p, now) {
+    const ring = p.r0 < .185 * sc ? ring1 : ring2, n = ring.length, S = 40 + (p.dur % 8), dir = p.rev ? -1 : 1;
+    const tt = (now + p.del) / S, stop = Math.floor(tt), t = (tt - stop) * S, start = Math.floor(p.del * 7);
+    const k1 = mod(start + dir * stop, n), k0 = mod(k1 - dir, n), A = ring[k0], B = ring[k1];
+    const y0 = coreTop + HOVER;
+    if (t < WALK) {
+      let t0 = A.t, t1 = B.t; if (dir > 0 && t1 < t0) t1 += 2 * Math.PI; if (dir < 0 && t1 > t0) t1 -= 2 * Math.PI;
+      const a = t0 + (t1 - t0) * ease(t / WALK), rr = Math.hypot(A.x, A.z);
+      out[0] = rr * Math.cos(a); out[2] = rr * Math.sin(a); out[1] = y0; return out;
+    }
+    const floors = Math.max(2, Math.floor(B.h * (.35 + .55 * frac(stop * 3.7 + start)) / FLOOR)), y1 = y0 + floors * FLOOR;
+    const ride = (y1 - y0) / SPEED, legs = Math.max(1, Math.floor((S - WALK - 2 * ride) / LEG)), dwell = legs * LEG;
+    const t2 = t - WALK;
+    out[0] = B.x; out[2] = B.z;
+    if (t2 < ride) { out[1] = y0 + (y1 - y0) * ease(t2 / ride); return out; }
+    if (t2 < ride + dwell) return roomPos(B.x, B.z, B.rad * .9, y1, t2 - ride, legs, stop * 1.3 + start);
+    if (t2 < 2 * ride + dwell) { out[1] = y1 - (y1 - y0) * ease((t2 - ride - dwell) / ride); return out; }
+    out[1] = y0; return out;
+  }
+  // Piers: Weg wie in 2D; am Ziel steigt der Prozess ein, zwei Etagen in den Bau dort (wenn einer nah genug steht)
+  const pierLv = new WeakMap();
+  function levelsAt(p) {
+    let lv = pierLv.get(p);
+    if (lv == null) {
+      const q = p.p, t = p.rot * Math.PI / 180, x = q[6] * Math.cos(t) + q[7] * Math.sin(t), z = q[6] * Math.sin(t) - q[7] * Math.cos(t);
+      let best = null, bd = 1e9; for (const b of pierB) { const d = Math.hypot(b.x - x, b.z - z); if (d < bd) { bd = d; best = b; } }
+      lv = best && bd < .07 * sc ? { n: Math.min(2, Math.max(1, Math.floor(best.h / FLOOR))), b: best } : null;
+      pierLv.set(p, lv);
+    }
+    return lv;
+  }
+  function walkAt(p, ph) {
+    const s = Math.min(ph * 3, 2.9999), k = Math.floor(s), u = ease(s - k), q = p.p;
+    const x = q[2 * k] + (q[2 * k + 2] - q[2 * k]) * u, rr = q[2 * k + 1] + (q[2 * k + 3] - q[2 * k + 1]) * u;
+    const t = p.rot * Math.PI / 180, c = Math.cos(t), sn = Math.sin(t);
+    out[0] = x * c + rr * sn; out[2] = x * sn - rr * c; out[1] = ground(out[0], out[2]);
+    return out;
+  }
+  // Piers: hin wie in 2D; steht am Ziel ein Bau: zum Aufzug, hinauffahren, eine Weile im Raum, hinunter, zurueck
+  function walkPos(p, now) {
+    const lv = levelsAt(p);
+    if (!lv) { let ph = ((now + p.del) / p.dur) % 2; if (ph > 1) ph = 2 - ph; return walkAt(p, ph); }
+    const legs = 2 + Math.floor(p.dur % 2), dwell = legs * LEG, rise = lv.n * FLOOR, ride = rise / SPEED, GO = 2;
+    const T = 2 * p.dur + 2 * (GO + ride) + dwell, t = mod(now + p.del, T), b = lv.b, d = p.dur;
+    if (t < d) return walkAt(p, t / d);
+    walkAt(p, 1); const ex = out[0], ez = out[2], y0 = out[1], y1 = y0 + rise;
+    const go = u => { const e = ease(u); out[0] = ex + (b.x - ex) * e; out[2] = ez + (b.z - ez) * e; out[1] = y0; return out; };
+    let s = t - d;
+    if (s < GO) return go(s / GO);
+    s -= GO;
+    out[0] = b.x; out[2] = b.z;
+    if (s < ride) { out[1] = y0 + rise * ease(s / ride); return out; }
+    s -= ride;
+    if (s < dwell) return roomPos(b.x, b.z, .02 * sc, y1, s, legs, p.del * 3.1);
+    s -= dwell;
+    if (s < ride) { out[1] = y1 - rise * ease(s / ride); return out; }
+    s -= ride;
+    if (s < GO) return go(1 - s / GO);
+    return walkAt(p, 1 - (s - GO) / d);
+  }
+  function placeLifes(now) {
+    let a = 0, b = 0, g = 0;
+    const pa = ptsOk.geometry.attributes.position.array, pb = ptsUnk.geometry.attributes.position.array;
+    for (const p of lifes) {
+      const [x, y, z] = p.hub ? (g++ < GATE_N ? gatePos(p, now) : hubPos(p, now)) : walkPos(p, now);
+      if (p.unk) { if (b < MAXP) { pb.set([x, y, z], b * 3); b++; } } else if (a < MAXP) { pa.set([x, y, z], a * 3); a++; }
+    }
+    ptsOk.geometry.setDrawRange(0, a); ptsOk.geometry.attributes.position.needsUpdate = true;
+    ptsUnk.geometry.setDrawRange(0, b); ptsUnk.geometry.attributes.position.needsUpdate = true;
+    ptsUnk.material.opacity = .55 + .45 * Math.abs(Math.sin(now * 2.5));
+  }
+
+  // Farben aus dem Theme (Atlantis / OASIS)
+  let colKey = '';
+  function applyColors() {
+    const pri = new T.Color(C.pri);
+    edgeMat.color.copy(pri); platMat.emissive.copy(pri); towMat.emissive.copy(pri); tipMat.emissive.copy(pri); gateMat.emissive.copy(pri);
+    hemi.color.copy(pri); glow.color.copy(pri);
+    for (const m of [].concat(grid.material)) m.color.copy(pri);
+    ptsOk.material.color.set(C.ok); ptsUnk.material.color.set(C.acc);
+  }
+
+  // Groesse, Sichtbarkeit, Schleife (30 Bilder/s; bei reduzierter Bewegung steht die Kamera, 2 Bilder/s)
+  let size = function () {
+    const w = mapWrap.clientWidth, h = mapWrap.clientHeight; if (!w || !h) return;
+    gl.setPixelRatio(Math.min(devicePixelRatio || 1, 2)); gl.setSize(w, h, false);
+    cam.aspect = w / h; cam.updateProjectionMatrix();
+  };
+  // Leuchten: Bloom ueber hellen Stellen (Kanten, Fenster, Prozesse); ohne Composer normal zeichnen
+  let fx = null;
+  try {
+    // eigenes Zwischenbild mit 4-fach Multisampling, sonst gehen die glatten Kanten verloren
+    fx = new T.EffectComposer(gl, new T.WebGLRenderTarget(256, 256, { type: T.HalfFloatType, samples: 4 }));
+    fx.addPass(new T.RenderPass(scene, cam));
+    fx.addPass(new T.UnrealBloomPass(new T.Vector2(256, 256), .9, .3, .82));
+    fx.addPass(new T.OutputPass());
+  } catch (e) { fx = null; }
+  const size0 = size;
+  size = () => { size0(); const w = mapWrap.clientWidth, h = mapWrap.clientHeight; if (fx && w && h) { fx.setPixelRatio(Math.min(devicePixelRatio || 1, 2)); fx.setSize(w, h); } };
+  new ResizeObserver(() => size()).observe(mapWrap); size();
+  let vis = true, last = -1e9;
+  new IntersectionObserver(e => { vis = e[0].isIntersecting; }).observe(mapWrap);
+  const FPS_MS = reduce ? 500 : 33, DIST = 2.35, ELEV = 1.1;
+  function frame(ms) {
+    requestAnimationFrame(frame);
+    if (!vis || document.hidden || ms - last < FPS_MS) return;
+    last = ms;
+    if (C.pri !== colKey) { colKey = C.pri; applyColors(); }
+    const now = ms / 1000, a = reduce ? .9 : .9 + now * .045;   // eine Umdrehung in etwa 2:20 min
+    cam.position.set(DIST * Math.cos(a), ELEV, DIST * Math.sin(a));
+    cam.lookAt(0, .1, 0);
+    placeLifes(now);
+    if (fx) fx.render(); else gl.render(scene, cam);
+  }
+  requestAnimationFrame(frame);
+})();
 
 /* ---------------------------------------------------------------- init */
 setTheme(theme, true);
@@ -1541,6 +1947,130 @@ setTimeout(() => $('#app').classList.add('ready'), reduce ? 0 : 3400);
 setInterval(paint, 500);
 poll();
 addEventListener('resize', () => requestAnimationFrame(paint));
+})();
+</script>
+<script>
+// ENTWURF 1: ein Rahmen fuer alles. Formen aus den echten Positionen der Tafeln; dieselben Vielecke schneiden die Tafeln zu
+// (clip-path) und werden als Linien darueber gezeichnet (Schraegen hell). Nur ab 1800x900 (Klasse e1 an <html>).
+(() => {
+  const mq = matchMedia('(min-width:1800px) and (min-height:900px)');
+  const app = document.getElementById('app'), NS = 'http://www.w3.org/2000/svg';
+  const under = document.createElementNS(NS, 'svg'), over = document.createElementNS(NS, 'svg');
+  under.setAttribute('class', 'frame-under'); over.setAttribute('class', 'frame-over');
+  under.setAttribute('aria-hidden', 'true'); over.setAttribute('aria-hidden', 'true');
+  app.prepend(under); app.append(over);
+  const q = s => app.querySelector(s);
+  // Ohne Entwurf (Fenster zu klein): Stats wieder als Leiste unter dem Tor, wie im Live-Monitor; mit Entwurf in der Torkammer
+  const ringWrap = q('.ring-wrap'), statsBox = q('.ring-wrap .stats'), uhr = q('#sTime').closest('.stat');
+  // vier Kacheln in den Ecken der Torkammer: oben Netz / System, unten Laufzeit / Mesh
+  const tiles = { tl: q('#sNet').closest('.stat'), tr: q('.st-sys'), bl: q('#sUp').closest('.stat'), br: q('.st-mesh') };
+  const ORDER = ['tl', 'bl', 'uhr', 'br', 'tr'];
+  function placeTiles(on) {
+    if (on && statsBox.parentNode !== ringWrap) { ringWrap.appendChild(statsBox); statsBox.classList.remove('panel'); }
+    if (!on && statsBox.parentNode === ringWrap) { ringWrap.after(statsBox); statsBox.classList.add('panel'); }
+    if (on) {
+      for (const k in tiles) {
+        const e = tiles[k];
+        if (e.parentNode !== app) { app.insertBefore(e, over); e.classList.add('btile'); e.classList.toggle('r', k[1] === 'r'); e.classList.toggle('up', k[0] === 't'); }
+      }
+    } else if (tiles.tl.parentNode === app) {
+      for (const k of ORDER) { const e = k === 'uhr' ? uhr : tiles[k]; statsBox.appendChild(e); if (k !== 'uhr') { e.classList.remove('btile', 'r', 'up'); e.removeAttribute('style'); } }
+    }
+  }
+  // Balken der System-Kachel: Stellung des Glyphenrings (0-360 Grad)
+  const rc = q('#tagRot'), rb = q('#sysBar');
+  new MutationObserver(() => { const v = parseFloat(rc.textContent); rb.style.width = (isNaN(v) ? 0 : v / 3.6) + '%'; })
+    .observe(rc, { childList: true, characterData: true, subtree: true });
+  // Balken der Mesh-Kachel: wie viele der 9 Chevrons leuchten
+  const mc = q('#tagContacts'), mb = q('#meshBar');
+  new MutationObserver(() => { const n = parseInt(mc.textContent, 10); mb.style.width = (isNaN(n) ? 0 : Math.min(n, 9) / 9 * 100) + '%'; })
+    .observe(mc, { childList: true, characterData: true, subtree: true });
+  // Lage ohne Transform (Einblend-Animation), relativ zu .app
+  function box(e) { let x = 0, y = 0, n = e; while (n && n !== app) { x += n.offsetLeft; y += n.offsetTop; n = n.offsetParent; } return { x0: x, y0: y, x1: x + e.offsetWidth, y1: y + e.offsetHeight }; }
+  const G = 4, s = 12, c = 14, W = 30, S = 78;
+  // Gerade durch a,b um d parallel verschoben (Normale n zeigt zur Seite von 'side'); Schnitt mit x=X bzw. y=Y
+  function offLine(a, b, d, side) {
+    let nx = b[1] - a[1], ny = a[0] - b[0]; const l = Math.hypot(nx, ny); nx /= l; ny /= l;
+    if (nx * (side[0] - a[0]) + ny * (side[1] - a[1]) < 0) { nx = -nx; ny = -ny; }
+    const k = nx * a[0] + ny * a[1] + d;
+    return { atX: X => [X, (k - nx * X) / ny], atY: Y => [(k - ny * Y) / nx, Y] };
+  }
+  const clip = (e, pts) => { const B = box(e); e.style.clipPath = 'polygon(' + pts.map(([x, y]) => `${(x - B.x0).toFixed(1)}px ${(y - B.y0).toFixed(1)}px`).join(',') + ')'; };
+  const pathD = pts => 'M' + pts.map(p => p[0].toFixed(1) + ',' + p[1].toFixed(1)).join('L') + 'Z';
+  function draw() {
+    const on = mq.matches;
+    document.documentElement.classList.toggle('e1', on);
+    const E = { top: q('.top'), left: q('.left'), right: q('.right'), addr: q('.addr'), foot: q('.foot') };
+    placeTiles(on);
+    if (!on) { for (const k in E) E[k].style.clipPath = ''; q('.foot .live').style.clipPath = ''; under.innerHTML = over.innerHTML = ''; return; }
+    const T = box(E.top), HX = 16, L = box(E.left), R = box(E.right), A = box(E.addr), F = box(E.foot), K = box(q('.core'));
+    const cx0 = K.x0, cx1 = K.x1;
+    const P = {};
+    // Kopf: oben gerade Ecken; ueber der Mitte um s angehoben (Schultern in den Fugen);
+    // aussen unten je eine Zacke, die die obere Schraege der Seitenpanels fuellt (Fuge G parallel zur Schraege)
+    const hb = T.y1 - HX;
+    const le = offLine([L.x0, L.y0 + c], [L.x0 + c, L.y0], G, [L.x0 - 50, L.y0 - 50]);
+    const re = offLine([R.x1, R.y0 + c], [R.x1 - c, R.y0], G, [R.x1 + 50, R.y0 - 50]);
+    P.top = [[T.x0, T.y0], [T.x1, T.y0], re.atX(R.x1), re.atY(hb), [cx1 + G, hb], [cx1 + G - s, hb - s], [cx0 - G + s, hb - s], [cx0 - G, hb], le.atY(hb), le.atX(L.x0)];
+    // Adressleiste: greift in die Stufe des Kopfes, Kanten parallel zu den Schultern
+    const sl = offLine([cx0 - G, hb], [cx0 - G + s, hb - s], G, [cx0 + 50, hb + 50]);
+    const aTL = sl.atY(A.y0), aL = sl.atX(cx0);
+    P.addr = [aTL, [cx1 - (aTL[0] - cx0), A.y0], [cx1, aL[1]], [cx1, A.y1], [cx0, A.y1], aL];
+    // Seiten: innen unten grosse Schraege, aussen oben kleine Kappe
+    P.left = [[L.x0, L.y0 + c], [L.x0 + c, L.y0], [L.x1, L.y0], [L.x1, L.y1 - S], [L.x1 - W, L.y1], [L.x0 + c, L.y1], [L.x0, L.y1 - c]];  // unten links abgeschraegt wie oben links
+    P.right = [[R.x1, R.y0 + c], [R.x1 - c, R.y0], [R.x0, R.y0], [R.x0, R.y1 - S], [R.x0 + W, R.y1], [R.x1 - c, R.y1], [R.x1, R.y1 - c]];  // unten rechts abgeschraegt wie oben rechts
+    // Torkammer: unter der Adressleiste, unten breiter, Kanten parallel zu den Schraegen der Seiten
+    const yt = A.y1 + G, yb = L.y1;
+    const ll = offLine([L.x1, L.y1 - S], [L.x1 - W, L.y1], G, [cx0 + 50, yb]);
+    const rl = offLine([R.x0, R.y1 - S], [R.x0 + W, R.y1], G, [cx1 - 50, yb]);
+    P.ch = [[cx0, yt], [cx1, yt], rl.atX(cx1), rl.atY(yb), ll.atY(yb), ll.atX(cx0)];
+    // Fuss: Leiste mit spitzen Enden
+    // Fuss: unten gerade Ecken; aussen oben je eine Zacke, die die untere Schraege der Seitenpanels fuellt (Fuge G)
+    const ft = F.y0 + 16;
+    const lf = offLine([L.x0 + c, L.y1], [L.x0, L.y1 - c], G, [L.x0 - 50, L.y1 + 50]);
+    const rf = offLine([R.x1 - c, R.y1], [R.x1, R.y1 - c], G, [R.x1 + 50, R.y1 + 50]);
+    P.foot = [[F.x0, F.y1], lf.atX(L.x0), lf.atY(ft), rf.atY(ft), rf.atX(R.x1), [F.x1, F.y1]];
+
+    // Kacheln unten (Laufzeit links, Mesh rechts): Aussenkante parallel zur Schraege der Torkammer, Abstand wie die Fugen
+    // Kacheln oben (Netz links, System rechts): gleich gross, buendig in den rechten Winkeln der Kammer, innen unten gekappt
+    const TH = 70, TW = 250, TI = 3, TC = 16;
+    const lt = offLine(P.ch[5], P.ch[4], TI, [cx0 + 80, yb - 20]), rt = offLine(P.ch[2], P.ch[3], TI, [cx1 - 80, yb - 20]);
+    const tb = yb - TI, tt = tb - TH;
+    const LB = lt.atY(tb), LT = lt.atY(tt), RB = rt.atY(tb), RT = rt.atY(tt);
+    P.bl = [LT, [LB[0] + TW - TC, tt], [LB[0] + TW, tt + TC], [LB[0] + TW, tb], LB];
+    P.br = [[RB[0] - TW + TC, tt], RT, RB, [RB[0] - TW, tb], [RB[0] - TW, tt + TC]];
+    const ut = yt + TI, ub = ut + TH, ul = cx0 + TI, ur = cx1 - TI;
+    P.tl = [[ul, ut], [ul + TW, ut], [ul + TW, ub - TC], [ul + TW - TC, ub], [ul, ub]];
+    P.tr = [[ur - TW, ut], [ur, ut], [ur, ub], [ur - TW + TC, ub], [ur - TW, ub - TC]];
+    for (const k of ['tl', 'tr', 'bl', 'br']) {
+      const e = tiles[k], p = P[k];
+      const xs = p.map(v => v[0]), ys = p.map(v => v[1]), x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+      Object.assign(e.style, { left: x0 + "px", top: y0 + "px", width: (x1 - x0) + "px", height: (y1 - y0) + "px" });
+      e.style.clipPath = "polygon(" + p.map(([x, y]) => `${(x - x0).toFixed(1)}px ${(y - y0).toFixed(1)}px`).join(",") + ")";
+    }
+    for (const k in E) clip(E[k], P[k]);
+    // LIVE-Kachel im Fuss: folgt links der Zacke (gleiche Schraege wie der Fuss), rechts gerade
+    { const lv = q('.foot .live'), V = box(lv);
+      clip(lv, [[F.x0, F.y1], lf.atX(L.x0), lf.atY(ft), [V.x1, ft], [V.x1, F.y1]]); }
+    const w = app.offsetWidth, h = app.offsetHeight;
+    for (const sv of [under, over]) sv.setAttribute('viewBox', `0 0 ${w} ${h}`);
+    under.innerHTML = `<path class="fill" d="${pathD(P.ch)}"/>`;
+    let o = '';
+    for (const k in P) {
+      const p = P[k];
+      o += `<path class="ed" d="${pathD(p)}"/>`;
+      for (let i = 0; i < p.length; i++) {
+        const a = p[i], b = p[(i + 1) % p.length];
+        if (Math.abs(a[0] - b[0]) > .5 && Math.abs(a[1] - b[1]) > .5) o += `<path class="dg" d="M${a[0].toFixed(1)},${a[1].toFixed(1)}L${b[0].toFixed(1)},${b[1].toFixed(1)}"/>`;
+      }
+    }
+    over.innerHTML = o;
+  }
+  const ro = new ResizeObserver(() => requestAnimationFrame(draw));
+  for (const s of ['.top', '.addr', '.left', '.foot']) ro.observe(q(s));
+  ro.observe(app);
+  mq.addEventListener('change', draw);
+  draw();
 })();
 </script>
 </body>
