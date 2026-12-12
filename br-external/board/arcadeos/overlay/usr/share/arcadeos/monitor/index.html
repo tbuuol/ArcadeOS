@@ -635,7 +635,7 @@ html.e1 { font-size:calc(16px * var(--k)); }
 .e1d .addr .lab { width:100%; }
 .e1d .addr .status { display:flex; margin-left:0; width:100%; justify-content:space-between; align-items:baseline; text-align:left; }
 .e1d .addr .status b { display:inline; }
-.e1d .slots { width:100%; display:grid; grid-template-columns:repeat(9, minmax(0, 1fr)); gap:4px; }
+.e1d .slots { width:100%; display:grid; grid-template-columns:repeat(9, minmax(0, calc(52px * var(--k)))); justify-content:space-between; gap:4px; }  /* breites Hochformat: Felder nicht riesig */
 html.e1d .slot { width:auto; max-width:none; }  /* schlaegt die Breitenregel aus Stufe B */
 html.e1d .hdr-right .clock { display:block; }  /* alte Regel blendet die Uhr unter 420 aus */
 .e1d .side-scroll > .mini { display:none; }
@@ -2042,7 +2042,7 @@ addEventListener('resize', () => requestAnimationFrame(paint));
 // ENTWURF 1: ein Rahmen fuer alles. Formen aus den echten Positionen der Tafeln; dieselben Vielecke schneiden die Tafeln zu
 // (clip-path) und werden als Linien darueber gezeichnet (Schraegen hell). Nur ab 1800x900 (Klasse e1 an <html>).
 (() => {
-  const mq = matchMedia('(min-width:1280px) and (min-height:480px)');  // Stufe A (ab 1800x900, k = 1) und B (darunter, k < 1); auch flache breite Fenster: drei Spalten statt Luecke neben dem Tor
+  const mq = matchMedia('(min-width:1280px) and (min-height:480px) and (orientation:landscape)');  // Hochformat (Breite < Hoehe) immer Stufe D. Stufe A (ab 1800x900, k = 1) und B (darunter, k < 1); auch flache breite Fenster: drei Spalten statt Luecke neben dem Tor
   const mqC = matchMedia('(min-width:701px) and (orientation:landscape)');  // Stufe C: darunter, aber noch quer und breiter als ein Handy
   const app = document.getElementById('app'), NS = 'http://www.w3.org/2000/svg';
   const under = document.createElementNS(NS, 'svg'), over = document.createElementNS(NS, 'svg');
