@@ -1091,6 +1091,20 @@ fn spaced_text(name: &str, spacers: u32) -> String {
     s
 }
 
+/// For the view's hint: what sits on the background Taproot address (the page names it only while unlocked)
+pub fn taproot_status(node: &dyn Node, n: &Net, taproot: &str) -> Result<Value, String> {
+    let p = crate::wallets::params(n.net).ok_or("unknown chain")?;
+    let taproot = taproot.trim().to_ascii_lowercase();
+    let spk = crate::wallets::script_to(p, &taproot).map_err(|_| "Invalid Taproot address".to_string())?;
+    if spk.len() != 68 || !spk.starts_with("5120") {
+        return Err("Invalid Taproot address".into());
+    }
+    let outs = taproot_outputs(node, &taproot, &spk)?;
+    let carried = outs.iter().filter(|c| c["inscriptions"].as_array().is_some_and(|l| !l.is_empty()) || c["runes"].as_object().is_some_and(|m| !m.is_empty())).count();
+    let total: u64 = outs.iter().map(|c| c["amount"].as_u64().unwrap_or(0)).sum();
+    Ok(json!({"address": taproot, "outputs": outs.len(), "total": total, "carried": carried}))
+}
+
 /// kind "key" | "inscribe" (content_type, body) | "etch" (rune). -> {found, tx?, ...}
 pub fn recover_offer(node: &dyn Node, n: &Net, address: &str, x: &str, kind: &str, content_type: &str, body: &[u8], rune: &str, rate: f64) -> Result<Value, String> {
     let address = segwit_address(n, address)?;
@@ -1156,7 +1170,13 @@ pub fn api(app: &crate::App, pk: &str, method: &str, op: &str, body: &Value) -> 
     let n = net(body["chain"].as_str().unwrap_or("")).ok_or((400, "no Ordinals on this chain".to_string()))?;
     let node = live(n).map_err(|e| (409, e))?;
     match (method, op) {
-        ("POST", "view") => view(&node, n, body["address"].as_str().unwrap_or("")).map_err(|e| (400, e)),
+        ("POST", "view") => {
+            let mut v = view(&node, n, body["address"].as_str().unwrap_or("")).map_err(|e| (400, e))?;
+            if let Some(t) = body["taproot"].as_str().filter(|t| !t.is_empty()) {
+                v["taproot"] = taproot_status(&node, n, t).map_err(|e| (400, e))?;
+            }
+            Ok(v)
+        }
         ("POST", "content") => content(&node, body["id"].as_str().unwrap_or("")).map_err(|e| (400, e)),
         ("POST", "check") => check(&node, n, body["kind"].as_str().unwrap_or(""), body["key"].as_str().unwrap_or("")).map_err(|e| (400, e)),
         ("POST", "rune_mint") => {
@@ -1591,6 +1611,24 @@ mod tests {
         assert_eq!(hex::encode(&commit_of(&x, &env).unwrap().0[2..]), "99627d6ead023c829ca224cdecec64a7c14560070e517800296db9b03f4e00cd");
         let e = Etching { rune, spacers, divisibility: 2, symbol: Some('A'), premine: 1000, terms: Some((100, 50)) };
         assert_eq!(hex::encode(etching_runestone(&e)), "6a5d1a02030494c2a1dfd4aec6b63a010203a004054106e8070a640832");
+    }
+
+    #[test]
+    fn taproot_hint_counts_only_that_address() {
+        let n = net("btctest").unwrap();
+        let x: [u8; 32] = hex::decode("55355ca83c973f1d97ce0e3843c85d78905af16b4dc531bc488e57212d230116").unwrap().try_into().unwrap();
+        let q = tweak(&x, None).unwrap().0;
+        let addr = crate::swaps::bech32_encode("tb", 1, &q);
+        let spk = format!("5120{}", hex::encode(q));
+        let mut m: HashMap<String, Value> = HashMap::new();
+        m.insert(format!("ord_outputs_address [\"{addr}\",\"any\",null]"), json!({"more": false, "outputs": [
+            {"outpoint": format!("{}:0", "a1".repeat(32)), "value": 5000, "spent": false, "script_pubkey": spk, "inscriptions": ["xi0"], "runes": {}},
+            {"outpoint": format!("{}:1", "a1".repeat(32)), "value": 3000, "spent": false, "script_pubkey": spk, "inscriptions": [], "runes": {}},
+            {"outpoint": format!("{}:2", "a1".repeat(32)), "value": 9000, "spent": true, "script_pubkey": spk}]}));
+        let v = taproot_status(&Fake(m.clone()), n, &addr.to_uppercase()).unwrap();
+        assert_eq!((v["outputs"].as_u64(), v["total"].as_u64(), v["carried"].as_u64()), (Some(2), Some(8000), Some(1)));
+        assert!(taproot_status(&Fake(m.clone()), n, "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx").is_err());
+        assert!(taproot_status(&Fake(m), n, "bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr").is_err());
     }
 
     #[test]

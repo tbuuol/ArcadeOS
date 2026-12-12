@@ -10,7 +10,7 @@ import * as C from './crypto.js?v=15';
 import * as W from './wallet.js?v=11';
 import * as O from './omni.js?v=7';
 import * as S from './swap.js?v=2';
-import * as D from './ord.js?v=3';
+import * as D from './ord.js?v=4';
 import { qrSvg } from './qr.js?v=1';
 // Die Heimat ist ARCADE (Plan arcade-heimat): Konto-Adressen in ARCADE-Form, Signaturen mit dem v1-Praefix (/api/home)
 const HOME = await fetch('/api/home', { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).catch(() => null);

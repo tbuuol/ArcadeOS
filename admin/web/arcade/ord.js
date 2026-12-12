@@ -34,6 +34,8 @@ export function ordPane(el) {
   if (X.chain() !== st.chain || (a?.address || '') !== st.addr) {
     st.chain = X.chain(); st.addr = a?.address || ''; st.data = null; st.detail = null; previews.clear();
   }
+  // unlocked or locked since the last load: load again (the Taproot hint needs the words)
+  if (st.data && st.withTap !== !!X.acct()) st.data = null;
   el.innerHTML = `<div class="tabs" id="dsub">${SUBS.map(([k, t]) => `<button type="button" data-s="${k}" class="${k === st.sub ? 'on' : ''}">${t}</button>`).join('')}</div><div id="dbody"></div>`;
   el.querySelectorAll('#dsub button').forEach((b) => { b.onclick = () => { st.sub = b.dataset.s; st.detail = null; ordPane(el); }; });
   draw(el.querySelector('#dbody'));
@@ -49,8 +51,26 @@ export function ordRefresh(el) {
 function load() {
   const a = segwitAddr();
   if (!a) return Promise.reject(new Error('no address'));
-  st.loading = api('view', { address: a.address }).then((d) => { st.data = d; return d; }).finally(() => { st.loading = null; });
+  st.withTap = !!X.acct();
+  st.loading = api('view', { address: a.address, taproot: tapAddr() }).then((d) => { st.data = d; return d; }).finally(() => { st.loading = null; });
   return st.loading;
+}
+
+/** The background Taproot address (BIP86), only while unlocked: computed here from the words, kept nowhere */
+function tapAddr() {
+  if (!X.acct()) return '';
+  try { const k = keys(); return W.addressOf(k.c, 'taproot', k.tap); } catch { return ''; }
+}
+
+/** Hint above the view: coins on the background Taproot address (they belong on SegWit) */
+function tapHint(body, d) {
+  const t = d.taproot;
+  if (!t || !t.outputs) return;
+  const p = document.createElement('div');
+  p.className = 'msg wait';
+  p.innerHTML = `${(t.total / 1e8).toFixed(8)} ${e(d.unit)} in ${t.outputs} output${t.outputs === 1 ? '' : 's'} sit on your background Taproot address${t.carried ? ` (${t.carried} with inscriptions or runes)` : ''} – they belong on SegWit. <button type="button" class="link dtapback">Bring back to SegWit …</button>`;
+  p.querySelector('.dtapback').onclick = () => { act.k = 'rec'; act.recKind = 'key'; actionsPane(act.el); act.el?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' }); };
+  body.prepend(p);
 }
 
 function draw(body) {
@@ -69,6 +89,7 @@ function draw(body) {
     return;
   }
   ({ insc: drawInsc, tok: drawTokens, runes: drawRunes, names: drawNames })[st.sub](body, st.data);
+  tapHint(body, st.data);
 }
 
 // ------------------------------------------------------------------ Inscriptions
