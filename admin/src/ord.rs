@@ -414,7 +414,8 @@ pub fn inscribe_offer(node: &dyn Node, n: &Net, address: &str, x: &str, content_
     if change > 0 {
         outputs.push(json!({"value": change, "script": mine}));
     }
-    let commit = json!({"version": 2, "locktime": 0, "inputs": inputs, "outputs": outputs, "fee": fee, "chain": n.net, "kind": "native"});
+    let commit = json!({"version": 2, "locktime": 0, "inputs": inputs, "outputs": outputs, "fee": fee, "chain": n.net, "kind": "native",
+        "note": {"kind": "inscription", "script": hex::encode(&spk), "leaf": hex::encode(tap_leaf(&script)), "content_type": content_type, "size": body.len()}});
     let ctxid = txid_of(&commit)?;
     let reveal = json!({"version": 2, "locktime": 0,
         "inputs": [{"txid": ctxid, "vout": 0, "amount": commit_value, "script": hex::encode(&spk), "sequence": SEQ}],
@@ -1028,7 +1029,10 @@ pub fn etch_offer(node: &dyn Node, n: &Net, address: &str, x: &str, f: &Value, r
         outputs.push(json!({"value": change, "script": mine}));
     }
     v["phase"] = json!("commit");
-    v["tx"] = json!({"version": 2, "locktime": 0, "inputs": inputs, "outputs": outputs, "fee": fee, "chain": n.net, "kind": "native"});
+    let txt = |k: &str| f[k].as_str().unwrap_or("").trim().to_string();
+    let form = json!({"rune": spaced.clone(), "divisibility": div.to_string(), "symbol": sym, "premine": txt("premine"), "amount": txt("amount"), "cap": txt("cap")});
+    v["tx"] = json!({"version": 2, "locktime": 0, "inputs": inputs, "outputs": outputs, "fee": fee, "chain": n.net, "kind": "native",
+        "note": {"kind": "etch", "script": spk_hex, "leaf": hex::encode(tap_leaf(&script)), "form": form}});
     v["reveal_fee"] = json!(reveal_fee);
     v["reveal_weight"] = json!(rw);
     Ok(v)
@@ -1105,55 +1109,203 @@ pub fn taproot_status(node: &dyn Node, n: &Net, taproot: &str) -> Result<Value, 
     Ok(json!({"address": taproot, "outputs": outs.len(), "total": total, "carried": carried}))
 }
 
-/// kind "key" | "inscribe" (content_type, body) | "etch" (rune). -> {found, tx?, ...}
-pub fn recover_offer(node: &dyn Node, n: &Net, address: &str, x: &str, kind: &str, content_type: &str, body: &[u8], rune: &str, rate: f64) -> Result<Value, String> {
+// ------------------------------------------------------------------ Commit notes (user 2026-12-12, way C)
+//
+// So that "Check Taproot" needs no input, the box notes each commit it built - but only once the commit was really sent
+// (it cost fees), at most NOTES_PER_ACCOUNT open per account and NOTES_MAX in all, and never the content: kind, the
+// commit script, the leaf hash (enough to bring the coins back by the key path; it says nothing about the content), for
+// an inscription its content type and size, for an etching the form (public with the reveal anyway). A note goes when
+// its commit is spent (reveal or recovery). File: <state>/ord-notes.json {account: [note]}.
+
+pub const NOTES_PER_ACCOUNT: usize = 3;
+const NOTES_MAX: usize = 5000;
+/// A note whose commit is neither unspent nor in the mempool is dropped only after this (a fresh commit may still travel)
+const NOTE_GRACE_SECS: u64 = 3600;
+
+fn notes() -> &'static std::sync::Mutex<Option<serde_json::Map<String, Value>>> {
+    static N: std::sync::OnceLock<std::sync::Mutex<Option<serde_json::Map<String, Value>>>> = std::sync::OnceLock::new();
+    N.get_or_init(Default::default)
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Works on the notes (loaded on first use, written back after a change; in tests nothing touches the disk)
+fn with_notes<R>(change: bool, f: impl FnOnce(&mut serde_json::Map<String, Value>) -> R) -> R {
+    let disk = crate::appnets::state_ready();
+    let path = crate::appnets::state_path("ord-notes.json");
+    let mut g = notes().lock().unwrap();
+    if g.is_none() {
+        let m = if disk { std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|v| v.as_object().cloned()) } else { None };
+        *g = Some(m.unwrap_or_default());
+    }
+    let m = g.as_mut().unwrap();
+    let r = f(m);
+    if change && disk {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, Value::Object(m.clone()).to_string()).is_ok() {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+    r
+}
+
+/// The notes of an account on one chain
+fn notes_of(account: &str, chain: &str) -> Vec<Value> {
+    with_notes(false, |m| m.get(account).and_then(|l| l.as_array()).map(|l| l.iter().filter(|x| x["chain"] == chain).cloned().collect()).unwrap_or_default())
+}
+
+fn note_remove(account: &str, ids: &[String]) {
+    with_notes(true, |m| {
+        if let Some(l) = m.get_mut(account).and_then(|l| l.as_array_mut()) {
+            l.retain(|x| !ids.iter().any(|i| x["id"].as_str() == Some(i.as_str())));
+        }
+        m.retain(|_, l| l.as_array().is_some_and(|l| !l.is_empty()));
+    });
+}
+
+/// Room for one more commit of this account?
+fn note_room(account: &str) -> Result<(), String> {
+    with_notes(false, |m| {
+        if m.get(account).and_then(|l| l.as_array()).map_or(0, |l| l.len()) >= NOTES_PER_ACCOUNT {
+            return Err(format!("You have {NOTES_PER_ACCOUNT} unfinished commits – finish them or bring them back first (Recover → Check Taproot)."));
+        }
+        if m.values().filter_map(|l| l.as_array()).map(|l| l.len()).sum::<usize>() >= NOTES_MAX {
+            return Err("The box holds too many unfinished commits right now – please try again later.".into());
+        }
+        Ok(())
+    })
+}
+
+/// After /api/ord/send: note a sent commit (the offer carried its note), forget notes whose commit this transaction spends
+pub fn notes_after_send(account: &str, tx: &Value, txid: &str) {
+    let spent: Vec<String> = tx["inputs"].as_array().map(|l| l.iter().map(|i| format!("{}:{}", i["txid"].as_str().unwrap_or(""), i["vout"])).collect()).unwrap_or_default();
+    note_remove(account, &spent);
+    if let Some(note) = tx["note"].as_object() {
+        let mut note = note.clone();
+        note.insert("id".into(), json!(format!("{txid}:0")));
+        note.insert("chain".into(), tx["chain"].clone());
+        note.insert("created".into(), json!(now_secs()));
+        with_notes(true, |m| {
+            let l = m.entry(account.to_string()).or_insert(json!([]));
+            if let Some(l) = l.as_array_mut() {
+                if l.len() < NOTES_PER_ACCOUNT {
+                    l.push(Value::Object(note));
+                }
+            }
+        });
+    }
+}
+
+/// The notes of an account with their state on the chain: "mempool" (not in a block yet) or "ready" (unspent, with
+/// value and confirmations; an etching also with blocks_left and name_taken). Spent ones are dropped.
+fn open_commits(node: &dyn Node, n: &Net, account: &str) -> Result<Vec<Value>, String> {
+    let p = crate::wallets::params(n.net).ok_or("unknown chain")?;
+    let hrp = p.bech32_hrp.ok_or("no SegWit on this chain")?;
+    let mempool: Vec<String> = node.call("getrawmempool", json!([]))?.as_array().map(|l| l.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+    let (mut out, mut gone) = (Vec::new(), Vec::new());
+    for mut note in notes_of(account, n.net) {
+        let id = note["id"].as_str().unwrap_or("").to_string();
+        let spk = note["script"].as_str().unwrap_or("").to_string();
+        let q = hex::decode(spk.get(4..).unwrap_or("")).map_err(|_| "note")?;
+        let addr = crate::swaps::bech32_encode(hrp, 1, &q);
+        let o = node.call("ord_outputs_address", json!([addr, "any", Value::Null]))?;
+        let found = o["outputs"].as_array().and_then(|l| l.iter().find(|x| x["outpoint"].as_str() == Some(id.as_str()) && x["spent"] == false).cloned());
+        if let Some(x) = found {
+            let conf = x["confirmations"].as_u64().unwrap_or(0);
+            note["state"] = json!("ready");
+            note["value"] = x["value"].clone();
+            note["confirmations"] = json!(conf);
+            note["carried"] = json!(x["inscriptions"].as_array().is_some_and(|l| !l.is_empty()) || x["runes"].as_object().is_some_and(|m| !m.is_empty()));
+            if note["kind"] == "etch" {
+                note["blocks_left"] = json!(RUNE_COMMIT_CONFIRMATIONS.saturating_sub(conf));
+                let taken = !node.call("ord_rune", json!([note["form"]["rune"]]))?.is_null();
+                note["name_taken"] = json!(taken);
+            }
+            out.push(note);
+        } else if mempool.iter().any(|t| id.starts_with(t.as_str())) || now_secs().saturating_sub(note["created"].as_u64().unwrap_or(0)) < NOTE_GRACE_SECS {
+            note["state"] = json!("mempool");
+            out.push(note);
+        } else {
+            gone.push(id);
+        }
+    }
+    if !gone.is_empty() {
+        note_remove(account, &gone);
+    }
+    Ok(out)
+}
+
+/// "Check Taproot": the background address (BIP86 key of `x`) and the account's open commits
+pub fn taproot_check(node: &dyn Node, n: &Net, account: &str, x: &str) -> Result<Value, String> {
+    let p = crate::wallets::params(n.net).ok_or("unknown chain")?;
+    let xb: [u8; 32] = hex::decode(x).ok().and_then(|v| v.try_into().ok()).ok_or("x-only key: 32 bytes hex")?;
+    let q = tweak(&xb, None)?.0;
+    let key_address = crate::swaps::bech32_encode(p.bech32_hrp.ok_or("no SegWit on this chain")?, 1, &q);
+    let mut key = taproot_status(node, n, &key_address)?;
+    key["script"] = json!(format!("5120{}", hex::encode(q)));
+    Ok(json!({"key": key, "commits": open_commits(node, n, account)?, "unit": n.unit}))
+}
+
+/// Bring back to SegWit: `items` = "key" (the background address) and/or ids of the account's ready commits; one
+/// transaction, every input by the key path (inputs carry their leaf hash, none for the background address), one output
+pub fn recover_offer(node: &dyn Node, n: &Net, account: &str, address: &str, x: &str, items: &[String], rate: f64) -> Result<Value, String> {
     let address = segwit_address(n, address)?;
     let p = crate::wallets::params(n.net).ok_or("unknown chain")?;
     let mine = crate::wallets::script_to(p, &address)?;
     let xb: [u8; 32] = hex::decode(x).ok().and_then(|v| v.try_into().ok()).ok_or("x-only key: 32 bytes hex")?;
     check_rate(n, rate)?;
-    let spk: Vec<u8> = match kind {
-        "key" => [&[0x51, 0x20][..], &tweak(&xb, None)?.0].concat(),
-        "inscribe" => {
-            if content_type.is_empty() || body.is_empty() {
-                return Err("The same content type and content as for the inscription, please.".into());
-            }
-            commit_of(&xb, &envelope(&xb, content_type, body))?.0
-        }
-        "etch" => {
-            let (name, number, spacers) = spaced_rune(rune)?;
-            let text = spaced_text(&name, spacers);
-            commit_of(&xb, &envelope_tags(&xb, "text/plain;charset=utf-8", text.as_bytes(), &[(13, &rune_commitment(number))]))?.0
-        }
-        _ => return Err("unknown kind".into()),
-    };
-    let spk_hex = hex::encode(&spk);
-    let taproot_address = crate::swaps::bech32_encode(p.bech32_hrp.ok_or("no SegWit on this chain")?, 1, &spk[2..]);
-    let mut ins = taproot_outputs(node, &taproot_address, &spk_hex)?;
-    ins.truncate(200);
-    let total: u64 = ins.iter().map(|c| c["amount"].as_u64().unwrap_or(0)).sum();
-    let carried = ins.iter().filter(|c| c["inscriptions"].as_array().is_some_and(|l| !l.is_empty()) || c["runes"].as_object().is_some_and(|m| !m.is_empty())).count();
-    let mut v = json!({"kind": kind, "taproot_address": taproot_address, "script": spk_hex, "found": ins.len(), "total": total, "carried": carried,
-        "address": address, "unit": n.unit});
-    if ins.is_empty() {
-        return Ok(v);
+    if items.is_empty() {
+        return Err("Nothing chosen.".into());
     }
+    let check = taproot_check(node, n, account, x)?;
+    let mut ins = Vec::new();
+    let mut carried = 0;
+    if items.iter().any(|i| i == "key") {
+        let spk = check["key"]["script"].as_str().unwrap_or("").to_string();
+        let addr = check["key"]["address"].as_str().unwrap_or("").to_string();
+        for mut i in taproot_outputs(node, &addr, &spk)? {
+            carried += usize::from(i["inscriptions"].as_array().is_some_and(|l| !l.is_empty()) || i["runes"].as_object().is_some_and(|m| !m.is_empty()));
+            i["leaf"] = Value::Null;
+            ins.push(i);
+        }
+    }
+    for c in check["commits"].as_array().cloned().unwrap_or_default() {
+        let id = c["id"].as_str().unwrap_or("");
+        if !items.iter().any(|i| i == id) || c["state"] != "ready" {
+            continue;
+        }
+        // the leaf must belong to this key and this script (else the page could not sign anyway)
+        let leaf: [u8; 32] = hex::decode(c["leaf"].as_str().unwrap_or("")).ok().and_then(|v| v.try_into().ok()).ok_or("note")?;
+        if format!("5120{}", hex::encode(tweak(&xb, Some(&leaf))?.0)) != c["script"] {
+            return Err("This commit belongs to another key.".into());
+        }
+        let (txid, vout) = id.split_once(':').ok_or("note")?;
+        carried += usize::from(c["carried"] == true);
+        ins.push(json!({"txid": txid, "vout": vout.parse::<u64>().map_err(|_| "note")?, "amount": c["value"], "script": c["script"], "sequence": SEQ, "leaf": c["leaf"]}));
+    }
+    ins.truncate(200);
+    if ins.is_empty() {
+        return Err("Nothing there to bring back (a commit still waiting for its block can be brought back after it).".into());
+    }
+    let total: u64 = ins.iter().map(|c| c["amount"].as_u64().unwrap_or(0)).sum();
     // key path input: 41 bytes + witness (count 1, 64-byte signature) = 164 + 66 WU
-    let weight = 42 + 230 * ins.len() as u64 + out_wu(22);
-    let fee = fee_at(vsize(weight), rate);
+    let fee = fee_at(vsize(42 + 230 * ins.len() as u64 + out_wu(22)), rate);
     let (_, dust) = crate::wallets::fee_policy(n.net);
     if total < fee + dust {
-        v["too_little"] = json!(true);
-        return Ok(v);
+        return Err(format!("Only {total} sat there – too little to pay the fee for bringing it back."));
     }
     for i in &mut ins {
-        i.as_object_mut().map(|o| {
+        if let Some(o) = i.as_object_mut() {
             o.remove("inscriptions");
-            o.remove("runes")
-        });
+            o.remove("runes");
+        }
     }
-    v["tx"] = json!({"version": 2, "locktime": 0, "inputs": ins, "outputs": [{"value": total - fee, "script": mine}], "fee": fee, "chain": n.net, "kind": "taproot-key"});
-    Ok(v)
+    Ok(json!({"tx": {"version": 2, "locktime": 0, "inputs": ins, "outputs": [{"value": total - fee, "script": mine}], "fee": fee, "chain": n.net, "kind": "taproot-key"},
+        "total": total, "carried": carried, "address": address, "unit": n.unit}))
 }
 
 /// /api/ord/<op> (signed in, account `pk`). Body "chain": ltctest or btctest.
@@ -1164,6 +1316,7 @@ pub fn api(app: &crate::App, pk: &str, method: &str, op: &str, body: &Value) -> 
         let r = crate::wallets::pay_send(app, pk, body).map_err(|e| (400, e))?;
         if let (Some(tx), Some(txid)) = (tx, r["txid"].as_str()) {
             remember_commits(&tx, txid);
+            notes_after_send(pk, &tx, txid);
         }
         return Ok(r);
     }
@@ -1191,22 +1344,20 @@ pub fn api(app: &crate::App, pk: &str, method: &str, op: &str, body: &Value) -> 
         }
         ("POST", "etch") => {
             let mut v = etch_offer(&node, n, body["address"].as_str().unwrap_or(""), body["x"].as_str().unwrap_or(""), body, body["rate"].as_f64().unwrap_or(0.0)).map_err(|e| (400, e))?;
+            if v["phase"] == "commit" {
+                open_commits(&node, n, pk).map_err(|e| (400, e))?;
+                note_room(pk).map_err(|e| (400, e))?;
+            }
             if v["tx"].is_object() {
                 v["offer"] = json!(crate::wallets::store_offer(app, n.net, &v["tx"], pk));
             }
             Ok(v)
         }
+        ("POST", "taproot") => taproot_check(&node, n, pk, body["x"].as_str().unwrap_or("")).map_err(|e| (400, e)),
         ("POST", "recover") => {
-            use base64::Engine;
-            let data = match body["body"].as_str() {
-                Some(b) if !b.is_empty() => base64::engine::general_purpose::STANDARD.decode(b).map_err(|_| (400, "content: base64 expected".to_string()))?,
-                _ => Vec::new(),
-            };
-            let mut v = recover_offer(&node, n, body["address"].as_str().unwrap_or(""), body["x"].as_str().unwrap_or(""), body["kind"].as_str().unwrap_or(""),
-                body["content_type"].as_str().unwrap_or(""), &data, body["rune"].as_str().unwrap_or(""), body["rate"].as_f64().unwrap_or(0.0)).map_err(|e| (400, e))?;
-            if v["tx"].is_object() {
-                v["offer"] = json!(crate::wallets::store_offer(app, n.net, &v["tx"], pk));
-            }
+            let items: Vec<String> = body["items"].as_array().map(|l| l.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+            let mut v = recover_offer(&node, n, pk, body["address"].as_str().unwrap_or(""), body["x"].as_str().unwrap_or(""), &items, body["rate"].as_f64().unwrap_or(0.0)).map_err(|e| (400, e))?;
+            v["offer"] = json!(crate::wallets::store_offer(app, n.net, &v["tx"], pk));
             Ok(v)
         }
         ("POST", "send_offer") => {
@@ -1220,6 +1371,8 @@ pub fn api(app: &crate::App, pk: &str, method: &str, op: &str, body: &Value) -> 
             let rate = body["rate"].as_f64().unwrap_or(0.0);
             let mut v = inscribe_offer(&node, n, body["address"].as_str().unwrap_or(""), body["x"].as_str().unwrap_or(""), body["content_type"].as_str().unwrap_or(""), &data, rate).map_err(|e| (400, e))?;
             if v["phase"] == "commit" {
+                open_commits(&node, n, pk).map_err(|e| (400, e))?;
+                note_room(pk).map_err(|e| (400, e))?;
                 v["commit_offer"] = json!(crate::wallets::store_offer(app, n.net, &v["commit"], pk));
             }
             v["reveal_offer"] = json!(crate::wallets::store_offer(app, n.net, &v["reveal"], pk));
@@ -1404,14 +1557,27 @@ mod tests {
         let (nm, num, sp) = spaced_rune("ARCADE•PROBE•RUNE").unwrap();
         let etch_spk = commit_of(&xb, &envelope_tags(&xb, "text/plain;charset=utf-8", spaced_text(&nm, sp).as_bytes(), &[(13, &rune_commitment(num))])).unwrap().0;
         let key_spk = [&[0x51, 0x20][..], &tweak(&xb, None).unwrap().0].concat();
-        for (kind, spk) in [("key", &key_spk), ("inscribe", &ins_spk), ("etch", &etch_spk)] {
-            let mut m: HashMap<String, Value> = HashMap::new();
-            let outs: Vec<Value> = (0..2).map(|i| json!({"outpoint": format!("{}:{i}", "d1".repeat(32)), "value": 7_000 + i * 1000, "spent": false, "confirmations": 2, "script_pubkey": hex::encode(spk), "inscriptions": [], "runes": {}})).collect();
-            m.insert("ord_outputs_address".into(), json!({"more": false, "outputs": outs}));
-            let v = recover_offer(&Fake(m), n, a, xk, kind, "text/plain;charset=utf-8", content, "ARCADE•PROBE•RUNE", 2.0).unwrap();
-            assert_eq!(v["found"], 2);
-            rec.insert(kind.into(), v);
-        }
+        // the box noted both commits when they were sent; "Check Taproot" finds them and the background coins
+        let acct = "probe-account";
+        let ins_script = envelope(&xb, "text/plain;charset=utf-8", content);
+        let etch_script = envelope_tags(&xb, "text/plain;charset=utf-8", spaced_text(&nm, sp).as_bytes(), &[(13, &rune_commitment(num))]);
+        notes_after_send(acct, &json!({"chain": "btctest", "inputs": [], "note": {"kind": "inscription", "script": hex::encode(&ins_spk), "leaf": hex::encode(tap_leaf(&ins_script)), "content_type": "text/plain;charset=utf-8", "size": content.len()}}), &"d1".repeat(32));
+        notes_after_send(acct, &json!({"chain": "btctest", "inputs": [], "note": {"kind": "etch", "script": hex::encode(&etch_spk), "leaf": hex::encode(tap_leaf(&etch_script)), "form": {"rune": "ARCADE•PROBE•RUNE"}}}), &"d2".repeat(32));
+        let mut m: HashMap<String, Value> = HashMap::new();
+        m.insert("getrawmempool".into(), json!([]));
+        m.insert("ord_rune".into(), Value::Null);
+        let hx = |s: &[u8]| crate::swaps::bech32_encode("tb", 1, &s[2..]);
+        let o = |t: &str, v: u64, conf: u64, spk: &[u8]| json!({"outpoint": t, "value": v, "spent": false, "confirmations": conf, "script_pubkey": hex::encode(spk), "inscriptions": [], "runes": {}});
+        m.insert(format!("ord_outputs_address [\"{}\",\"any\",null]", hx(&key_spk)), json!({"more": false, "outputs": [o(&format!("{}:0", "d0".repeat(32)), 7000, 2, &key_spk), o(&format!("{}:1", "d0".repeat(32)), 8000, 2, &key_spk)]}));
+        m.insert(format!("ord_outputs_address [\"{}\",\"any\",null]", hx(&ins_spk)), json!({"more": false, "outputs": [o(&format!("{}:0", "d1".repeat(32)), 12_000, 3, &ins_spk)]}));
+        m.insert(format!("ord_outputs_address [\"{}\",\"any\",null]", hx(&etch_spk)), json!({"more": false, "outputs": [o(&format!("{}:0", "d2".repeat(32)), 11_000, 4, &etch_spk)]}));
+        let chk = taproot_check(&Fake(m.clone()), n, acct, xk).unwrap();
+        assert_eq!((chk["key"]["outputs"].as_u64(), chk["commits"].as_array().unwrap().len()), (Some(2), 2));
+        assert_eq!(chk["commits"][1]["blocks_left"], 2);
+        let all = recover_offer(&Fake(m.clone()), n, acct, a, xk, &["key".into(), format!("{}:0", "d1".repeat(32)), format!("{}:0", "d2".repeat(32))], 2.0).unwrap();
+        assert_eq!(all["tx"]["inputs"].as_array().unwrap().len(), 4);
+        rec.insert("all".into(), all);
+        rec.insert("etch".into(), recover_offer(&Fake(m), n, acct, a, xk, &[format!("{}:0", "d2".repeat(32))], 2.0).unwrap());
         let mut m: HashMap<String, Value> = HashMap::new();
         m.insert("ord_outputs_address".into(), json!({"more": false, "outputs": [{"outpoint": format!("{}:1", "c7".repeat(32)), "value": 12_000, "spent": false, "confirmations": 1, "script_pubkey": hex::encode(&ins_spk)}]}));
         let fin = inscribe_offer(&Fake(m), n, a, xk, "text/plain;charset=utf-8", content, 2.0).unwrap();
@@ -1454,7 +1620,7 @@ mod tests {
             check(&raw, eo[k]["tx"]["inputs"].as_array().unwrap());
         }
         let rc: Value = serde_json::from_str(&std::fs::read_to_string(format!("{dir}/recover.json")).unwrap()).unwrap();
-        for k in ["key", "inscribe", "etch"] {
+        for k in ["all", "etch"] {
             let raw = hex::decode(s[format!("rec_{k}")].as_str().unwrap()).unwrap();
             check(&raw, rc[k]["tx"]["inputs"].as_array().unwrap());
         }
@@ -1611,6 +1777,42 @@ mod tests {
         assert_eq!(hex::encode(&commit_of(&x, &env).unwrap().0[2..]), "99627d6ead023c829ca224cdecec64a7c14560070e517800296db9b03f4e00cd");
         let e = Etching { rune, spacers, divisibility: 2, symbol: Some('A'), premine: 1000, terms: Some((100, 50)) };
         assert_eq!(hex::encode(etching_runestone(&e)), "6a5d1a02030494c2a1dfd4aec6b63a010203a004054106e8070a640832");
+    }
+
+    #[test]
+    fn commit_notes_only_after_send_limited_and_dropped_when_spent() {
+        let n = net("btctest").unwrap();
+        let acct = "notes-test-account";
+        let spk = format!("5120{}", "ab".repeat(32));
+        let note = |t: &str| json!({"chain": "btctest", "inputs": [{"txid": t, "vout": 7}], "note": {"kind": "inscription", "script": spk, "leaf": "00".repeat(32)}});
+        // an offer alone notes nothing; a send without a note notes nothing
+        assert!(notes_of(acct, "btctest").is_empty());
+        notes_after_send(acct, &json!({"chain": "btctest", "inputs": []}), &"01".repeat(32));
+        assert!(notes_of(acct, "btctest").is_empty());
+        for t in ["a1", "a2", "a3", "a4"] {
+            assert_eq!(note_room(acct).is_ok(), notes_of(acct, "btctest").len() < NOTES_PER_ACCOUNT);
+            notes_after_send(acct, &note("ff"), &t.repeat(32));
+        }
+        assert_eq!(notes_of(acct, "btctest").len(), NOTES_PER_ACCOUNT);
+        assert!(note_room(acct).unwrap_err().contains("unfinished commits"));
+        assert!(notes_of(acct, "ltctest").is_empty() && notes_of("someone-else", "btctest").is_empty());
+        // a transaction spending a commit (reveal or recovery) drops its note
+        notes_after_send(acct, &json!({"chain": "btctest", "inputs": [{"txid": "a1".repeat(32), "vout": 0}]}), &"02".repeat(32));
+        assert_eq!(notes_of(acct, "btctest").len(), 2);
+        // fresh ones not found on the chain stay (grace), old ones go; one in the mempool stays
+        with_notes(true, |m| {
+            for x in m[acct].as_array_mut().unwrap() {
+                x["created"] = json!(0);
+            }
+        });
+        let mut m: HashMap<String, Value> = HashMap::new();
+        m.insert("getrawmempool".into(), json!(["a3".repeat(32)]));
+        m.insert("ord_outputs_address".into(), json!({"more": false, "outputs": []}));
+        let open = open_commits(&Fake(m), n, acct).unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!((open[0]["id"].as_str().unwrap(), open[0]["state"].as_str().unwrap()), (format!("{}:0", "a3".repeat(32)).as_str(), "mempool"));
+        assert_eq!(notes_of(acct, "btctest").len(), 1);
+        assert!(note_room(acct).is_ok());
     }
 
     #[test]

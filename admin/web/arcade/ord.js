@@ -69,7 +69,7 @@ function tapHint(body, d) {
   const p = document.createElement('div');
   p.className = 'msg wait';
   p.innerHTML = `${(t.total / 1e8).toFixed(8)} ${e(d.unit)} in ${t.outputs} output${t.outputs === 1 ? '' : 's'} sit on your background Taproot address${t.carried ? ` (${t.carried} with inscriptions or runes)` : ''} – they belong on SegWit. <button type="button" class="link dtapback">Bring back to SegWit …</button>`;
-  p.querySelector('.dtapback').onclick = () => { act.k = 'rec'; act.recKind = 'key'; actionsPane(act.el); act.el?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' }); };
+  p.querySelector('.dtapback').onclick = () => { act.k = 'rec'; act.recAuto = true; actionsPane(act.el); act.el?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' }); };
   body.prepend(p);
 }
 
@@ -734,11 +734,15 @@ export function checkEtch(o, k, plan) {
   return { hex: T.hex(T.serialize(rtx)), vsize: Math.ceil(w / 4), txid: T.txid(rtx) };
 }
 
-async function etchGo(box, addr, min) {
+function etchGo(box, addr, min) {
+  const v = (id) => box.querySelector(id).value;
+  return etchRun(box, addr, { rune: v('#drname'), divisibility: v('#drdiv').trim(), symbol: v('#drsym'), premine: v('#drpre'), amount: v('#drper'), cap: v('#drcap') }, min);
+}
+
+/** Etch with this form (from the Runes tab, or from a note of an unfinished etching in Recover) */
+async function etchRun(box, addr, form, min) {
   const res = box.querySelector('#dres'), btn = box.querySelector('#dgo');
   try {
-    const v = (id) => box.querySelector(id).value;
-    const form = { rune: v('#drname'), divisibility: v('#drdiv').trim(), symbol: v('#drsym'), premine: v('#drpre'), amount: v('#drper'), cap: v('#drcap') };
     const plan = etchPlan(form);
     const rate = rateOf(box, 'dfee', min());
     X.setBusy(true); btn.disabled = true; res.innerHTML = '';
@@ -777,78 +781,103 @@ async function etchGo(box, addr, min) {
   } catch (err) { X.msg(box, err.message); X.toast(err.message, 'err'); } finally { X.setBusy(false); btn.disabled = false; }
 }
 
-// ------------------------------------------------------------------ Recover: coins on Taproot back to SegWit
-/** The Taproot script of what is recovered, computed here from the words: {spk, root} (root: null = BIP86 key path) */
-export function recoverTarget(k, kind, f) {
-  if (kind === 'key') return { spk: `5120${T.hex(T.tweak(T.xonly(k.tap.priv).x).x)}`, root: null };
-  let commit;
-  if (kind === 'inscribe') commit = T.commitFor(k.tap.priv, f.content_type, f.body);
-  else if (kind === 'etch') { const p = etchPlan({ rune: f.rune, premine: '1' }); commit = T.commitFor(k.tap.priv, 'text/plain;charset=utf-8', p.body, [[13, p.commitment]]); }
-  else throw new Error('unknown kind');
-  return { spk: T.hex(commit.scriptPubKey), root: commit.leaf };
-}
-
-/** Checks the box's offer (every input = our Taproot script, one output = our SegWit address) and signs by the key path */
-export function checkRecover(o, k, target) {
-  const tx = o.tx;
-  if (o.script !== target.spk || !tx.inputs.length || !tx.inputs.every((i) => i.script === target.spk)) throw new Error('The box offered other coins than those of your Taproot address – nothing signed.');
+// ------------------------------------------------------------------ Recover: one button, the box finds what is on Taproot
+/**
+ * Checks the box's recovery and signs it by the key path: every input must be exactly our Taproot key tweaked with its
+ * leaf (none = the background address) - so a wrong leaf or foreign coins are refused - and the one output our SegWit.
+ */
+export function checkRecover(o, k) {
+  const tx = o.tx, { x } = T.xonly(k.tap.priv);
+  if (!tx.inputs.length) throw new Error('Nothing to sign.');
+  const roots = tx.inputs.map((i) => {
+    const root = i.leaf ? T.unhex(i.leaf) : null;
+    if (root && root.length !== 32) throw new Error('A leaf of the box is not 32 bytes – nothing signed.');
+    if (`5120${T.hex(T.tweak(x, root).x)}` !== i.script) throw new Error('The box offered coins that are not on your Taproot key – nothing signed.');
+    return root;
+  });
   if (tx.outputs.length !== 1 || tx.outputs[0].script !== k.segScript) throw new Error('The coins would not come back to your SegWit address – nothing signed.');
-  const rtx = { version: tx.version, locktime: tx.locktime, inputs: tx.inputs.map((i) => ({ txid: i.txid, vout: i.vout, sequence: i.sequence })), outputs: tx.outputs.map((x) => ({ value: x.value, script: T.unhex(x.script) })) };
+  const rtx = { version: tx.version, locktime: tx.locktime, inputs: tx.inputs.map((i) => ({ txid: i.txid, vout: i.vout, sequence: i.sequence })), outputs: tx.outputs.map((y) => ({ value: y.value, script: T.unhex(y.script) })) };
   const prev = tx.inputs.map((i) => ({ value: i.amount, script: T.unhex(i.script) }));
-  const priv = T.tweakPriv(k.tap.priv, target.root);
-  rtx.inputs.forEach((inp, i) => { inp.witness = [T.signSchnorr(T.sighash(rtx, i, prev, 0, null), priv)]; });
+  rtx.inputs.forEach((inp, i) => { inp.witness = [T.signSchnorr(T.sighash(rtx, i, prev, 0, null), T.tweakPriv(k.tap.priv, roots[i]))]; });
   const w = T.weight(rtx);
   return { hex: T.hex(T.serialize(rtx)), vsize: Math.ceil(w / 4), txid: T.txid(rtx) };
 }
 
 function drawRecover(box, addr) {
-  if (!act.recKind) act.recKind = 'key';
-  const min = textForm(box, 'Brings coins that sit on Taproot back to your SegWit address. Taproot is only used in the background: <b>Background address</b> = coins sent to your hidden Taproot address; <b>Unfinished inscription</b> = a commit whose reveal never came (give the same content: “Inscribe” with it finishes it instead); <b>Rune commit</b> = an etching commit whose name was taken.',
-    `<label class="ocheck"><input type="radio" name="drk" value="key"${act.recKind === 'key' ? ' checked' : ''}> Background Taproot address</label>
-    <label class="ocheck"><input type="radio" name="drk" value="inscribe"${act.recKind === 'inscribe' ? ' checked' : ''}> Unfinished inscription</label>
-    <label class="ocheck"><input type="radio" name="drk" value="etch"${act.recKind === 'etch' ? ' checked' : ''}> Rune commit</label>
-    <div id="drcins"><label class="ocheck"><input type="radio" name="drck" value="text" checked> Text</label><label class="ocheck"><input type="radio" name="drck" value="file"> File</label>
-    <div id="drctext"><label for="drct">Text (exactly as inscribed)</label><textarea id="drct" rows="3" spellcheck="false"></textarea></div>
-    <div id="drcfile" class="hidden"><label for="drcf">File</label><input type="file" id="drcf"></div>
-    <label for="drctype">Content type</label><input id="drctype" autocapitalize="none" spellcheck="false" value="text/plain;charset=utf-8"></div>
-    <div id="drcetch"><label for="drcrune">Rune name (as for the etching)</label><input id="drcrune" autocapitalize="characters" spellcheck="false"></div>`, 'Look and bring back …');
-  const ck = () => box.querySelector('input[name="drck"]:checked').value;
-  const sync = () => {
-    act.recKind = box.querySelector('input[name="drk"]:checked').value;
-    box.querySelector('#drcins').classList.toggle('hidden', act.recKind !== 'inscribe');
-    box.querySelector('#drcetch').classList.toggle('hidden', act.recKind !== 'etch');
-    box.querySelector('#drctext').classList.toggle('hidden', ck() !== 'text');
-    box.querySelector('#drcfile').classList.toggle('hidden', ck() !== 'file');
-  };
-  box.querySelectorAll('input[name="drk"], input[name="drck"]').forEach((r) => { r.onchange = sync; }); sync();
-  box.querySelector('#drcf').onchange = (ev) => { const f = ev.target.files?.[0]; if (f?.type) box.querySelector('#drctype').value = f.type; };
-  box.querySelector('#dgo').onclick = async () => {
-    const res = box.querySelector('#dres'), btn = box.querySelector('#dgo');
+  const min = textForm(box, 'No coins should stay on Taproot (it is only used in the background). “Check Taproot” looks at your background Taproot address and at commits the box started for you (inscriptions, etchings) whose second step never came – and offers what can be done.',
+    '', 'Check Taproot');
+  const res = box.querySelector('#dres'), btn = box.querySelector('#dgo');
+  const coin = (n, unit) => `${(n / 1e8).toFixed(8)} ${e(unit)}`;
+  const check = async () => {
     try {
-      const kind = act.recKind;
-      const f = {};
-      if (kind === 'inscribe') {
-        f.content_type = box.querySelector('#drctype').value.trim();
-        if (ck() === 'text') f.body = new TextEncoder().encode(box.querySelector('#drct').value);
-        else { const file = box.querySelector('#drcf').files?.[0]; if (!file) throw new Error('Please choose the file.'); f.body = new Uint8Array(await file.arrayBuffer()); }
-        if (!f.body.length || !f.content_type) throw new Error('The same content type and content as for the inscription, please.');
-      }
-      if (kind === 'etch') { f.rune = box.querySelector('#drcrune').value; etchPlan({ rune: f.rune, premine: '1' }); }
-      const rate = rateOf(box, 'dfee', min());
       X.setBusy(true); btn.disabled = true; res.innerHTML = '';
-      if (!await X.unlock(box, 'To compute your Taproot address and sign, I need your password:')) return;
+      if (!await X.unlock(box, 'To look at your Taproot key, I need your password:')) return;
       const k = keys();
       if (k.segAddr !== addr) throw new Error('This address does not match your words – nothing sent.');
-      const target = recoverTarget(k, kind, f);
-      X.msg(box, 'Asking the box …', 'wait');
-      const o = await api('recover', { address: addr, x: T.hex(T.xonly(k.tap.priv).x), kind, content_type: f.content_type || '', body: f.body ? b64(f.body) : '', rune: f.rune || '', rate });
+      X.msg(box, 'Looking …', 'wait');
+      const o = await api('taproot', { address: addr, x: T.hex(T.xonly(k.tap.priv).x) });
       X.msg(box, '', 'muted');
-      const coin = (n) => `${(n / 1e8).toFixed(8)} ${o.unit}`;
-      if (!o.found) { res.innerHTML = `<p class="msg ok">Nothing on this Taproot address (<span class="mono brk">${e(o.taproot_address)}</span>) – nothing to bring back.</p>`; return; }
-      if (o.too_little) { res.innerHTML = `<p class="msg wait">${coin(o.total)} there – too little to pay the fee for bringing it back.</p>`; return; }
-      const s = checkRecover(o, k, target);
-      const lines = [['From', `${o.taproot_address} (Taproot, background)`], ['Outputs', String(o.found)], ['Back to', `${addr} (Native SegWit)`],
-        ['Amount', coin(o.tx.outputs[0].value)], ['Fee', `${coin(o.tx.fee)} (${s.vsize} vByte)`],
+      drawFound(o, k);
+    } catch (err) { X.msg(box, err.message); X.toast(err.message, 'err'); } finally { X.setBusy(false); btn.disabled = false; }
+  };
+  const drawFound = (o, k) => {
+    const rows = [];
+    const ready = [];
+    if (o.key.outputs) {
+      ready.push('key');
+      rows.push(`<div class="dfound"><p><b>Background Taproot address</b>: ${coin(o.key.total, o.unit)} in ${o.key.outputs} output${o.key.outputs === 1 ? '' : 's'}${o.key.carried ? ` (${o.key.carried} with inscriptions or runes – they come along)` : ''}.</p>
+        <div class="row"><button type="button" class="alt" data-back="key">Bring back to SegWit</button></div></div>`);
+    }
+    for (const c of o.commits) {
+      const what = c.kind === 'etch' ? `Unfinished etching <b>${e(c.form?.rune || '?')}</b>` : `Unfinished inscription: ${e(c.content_type || '?')}, ${Number(c.size || 0).toLocaleString('en-GB')} bytes`;
+      const short = e(String(c.id).slice(0, 12));
+      if (c.state !== 'ready') { rows.push(`<div class="dfound"><p>${what} – commit <span class="mono">${short}…</span> waits for its block. Check again after the next block.</p></div>`); continue; }
+      ready.push(c.id);
+      let note = '', finish = '';
+      if (c.kind === 'etch') {
+        if (c.name_taken) note = ' The name was etched by someone else meanwhile – only bringing back is left.';
+        else if (c.blocks_left > 0) note = ` ${c.confirmations} of 6 blocks – finishing is possible in ${c.blocks_left} more block${c.blocks_left === 1 ? '' : 's'}.`;
+        else finish = `<button type="button" data-etch="${e(c.id)}">Finish etching …</button>`;
+      } else {
+        finish = `<button type="button" data-ins="${e(c.id)}">Finish inscription … (choose the file)</button>`;
+      }
+      rows.push(`<div class="dfound"><p>${what} – ${coin(c.value, o.unit)} in commit <span class="mono">${short}…</span>.${note}</p>
+        <div class="row">${finish}<button type="button" class="alt" data-back="${e(c.id)}">Bring back to SegWit</button></div></div>`);
+    }
+    if (!rows.length) { res.innerHTML = '<p class="msg ok">Nothing on Taproot – all on SegWit.</p>'; return; }
+    if (ready.length > 1) rows.push(`<div class="row"><button type="button" class="alt" data-all="1">Bring all back to SegWit</button></div>`);
+    res.innerHTML = rows.join('') + '<input type="file" id="dinsfile" class="hidden">';
+    res.querySelectorAll('[data-back]').forEach((b) => { b.onclick = () => bringBack([b.dataset.back], o); });
+    res.querySelector('[data-all]')?.addEventListener('click', () => bringBack(ready, o));
+    res.querySelectorAll('[data-etch]').forEach((b) => { b.onclick = () => { const c = o.commits.find((x) => x.id === b.dataset.etch); etchRun(box, addr, c.form, min); }; });
+    res.querySelectorAll('[data-ins]').forEach((b) => {
+      b.onclick = () => {
+        const c = o.commits.find((x) => x.id === b.dataset.ins), fi = res.querySelector('#dinsfile');
+        fi.value = '';
+        fi.onchange = async () => {
+          const file = fi.files?.[0]; if (!file) return;
+          try {
+            const body = new Uint8Array(await file.arrayBuffer());
+            if (T.hex(T.commitFor(k.tap.priv, c.content_type, body).scriptPubKey) !== c.script) throw new Error(`That file is not the content of this commit (it was ${c.content_type}, ${c.size} bytes).`);
+            await inscribe(box, res, addr, c.content_type, body, rateOf(box, 'dfee', min()), o.unit);
+          } catch (err) { X.msg(box, err.message); X.toast(err.message, 'err'); }
+        };
+        fi.click();
+      };
+    });
+  };
+  const bringBack = async (items, found) => {
+    try {
+      const rate = rateOf(box, 'dfee', min());
+      X.setBusy(true); btn.disabled = true;
+      if (!await X.unlock(box, 'To sign, I need your password (it signs the transaction):')) return;
+      const k = keys();
+      X.msg(box, 'Asking the box …', 'wait');
+      const o = await api('recover', { address: addr, x: T.hex(T.xonly(k.tap.priv).x), items, rate });
+      const s = checkRecover(o, k);
+      X.msg(box, '', 'muted');
+      const lines = [['From', `${o.tx.inputs.length} Taproot output${o.tx.inputs.length === 1 ? '' : 's'}`], ['Back to', `${addr} (Native SegWit)`],
+        ['Amount', coin(o.tx.outputs[0].value, found.unit)], ['Fee', `${coin(o.tx.fee, found.unit)} (${s.vsize} vByte)`],
         ...(o.carried ? [['Carried along', `${o.carried} output${o.carried === 1 ? '' : 's'} with inscriptions or runes – they come to your SegWit address too`]] : [])];
       if (!await X.confirmCard(box, 'Bring back to SegWit?', lines, 'Sign and send')) { X.msg(box, 'Cancelled.', 'muted'); return; }
       const r = await api('send', { offer: o.offer, hex: s.hex });
@@ -858,4 +887,6 @@ function drawRecover(box, addr) {
       st.data = null;
     } catch (err) { X.msg(box, err.message); X.toast(err.message, 'err'); } finally { X.setBusy(false); btn.disabled = false; }
   };
+  btn.onclick = check;
+  if (act.recAuto) { act.recAuto = false; check(); }
 }
