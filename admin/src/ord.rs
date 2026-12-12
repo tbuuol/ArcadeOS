@@ -202,6 +202,11 @@ fn push(d: &[u8]) -> Vec<u8> {
 
 /// The reveal script (as ordtx.js envelope): <x> OP_CHECKSIG OP_FALSE OP_IF "ord" 01 <type> 00 <body in 520 pieces> OP_ENDIF
 pub fn envelope(x: &[u8; 32], content_type: &str, body: &[u8]) -> Vec<u8> {
+    envelope_tags(x, content_type, body, &[])
+}
+
+/// The same with more tags after the content type (as ordtx.js envelope; e.g. 13 = rune commitment)
+pub fn envelope_tags(x: &[u8; 32], content_type: &str, body: &[u8], tags: &[(u8, &[u8])]) -> Vec<u8> {
     let mut s = push(x);
     s.push(0xac);
     s.extend_from_slice(&[0x00, 0x63]);
@@ -209,6 +214,12 @@ pub fn envelope(x: &[u8; 32], content_type: &str, body: &[u8]) -> Vec<u8> {
     if !content_type.is_empty() {
         s.extend(push(&[1]));
         s.extend(push(content_type.as_bytes()));
+    }
+    for (t, v) in tags {
+        for c in v.chunks(520) {
+            s.extend(push(&[*t]));
+            s.extend(push(c));
+        }
     }
     if !body.is_empty() {
         s.push(0);
@@ -347,6 +358,25 @@ pub fn inscribe_offer(node: &dyn Node, n: &Net, address: &str, x: &str, content_
     if rw > MAX_STANDARD_TX_WEIGHT {
         return Err(format!("Too large: the reveal would weigh {rw} WU, the limit is {MAX_STANDARD_TX_WEIGHT} WU (about {} bytes too many).", rw - MAX_STANDARD_TX_WEIGHT));
     }
+    // a commit for exactly this content waits already (sent earlier, the reveal did not follow): finish it, no new commit
+    let spk_hex = hex::encode(&spk);
+    let commit_address = crate::swaps::bech32_encode(p.bech32_hrp.ok_or("no SegWit on this chain")?, 1, &spk[2..]);
+    if let Some(c) = taproot_outputs(node, &commit_address, &spk_hex)?.into_iter().next() {
+        let value = c["amount"].as_u64().unwrap_or(0);
+        let fee = value
+            .checked_sub(POSTAGE)
+            .filter(|f| *f >= fee_at(vsize(rw), crate::wallets::min_rate(n.net)))
+            .ok_or("A commit for this content is there, but it holds too little for the reveal – bring its coins back to SegWit (Recover).")?;
+        let reveal = json!({"version": 2, "locktime": 0, "inputs": [c], "outputs": [{"value": POSTAGE, "script": mine}], "fee": fee, "chain": n.net, "kind": "taproot-script"});
+        sent_commits().lock().unwrap().remove(&spk_hex);
+        return Ok(json!({"phase": "reveal", "reveal": reveal, "commit_txid": reveal["inputs"][0]["txid"], "reveal_weight": rw, "reveal_vsize": vsize(rw),
+            "postage": POSTAGE, "address": address, "unit": n.unit, "max_weight": MAX_STANDARD_TX_WEIGHT, "inscription_id": format!("{}i0", txid_of(&reveal)?)}));
+    }
+    if let Some(t) = sent_commits().lock().unwrap().get(&spk_hex).cloned() {
+        if node.call("getrawmempool", json!([]))?.as_array().is_some_and(|l| l.iter().any(|x| x.as_str() == Some(t.as_str()))) {
+            return Err("A commit for this content waits for its block – press Inscribe again after the next block to send the reveal.".into());
+        }
+    }
     let reveal_fee = fee_at(vsize(rw), rate);
     let commit_value = POSTAGE + reveal_fee;
     // commit: P2WPKH inputs (272 WU each with a 72-byte signature), outputs P2TR (43 bytes) + change P2WPKH (31 bytes)
@@ -389,7 +419,7 @@ pub fn inscribe_offer(node: &dyn Node, n: &Net, address: &str, x: &str, content_
     let reveal = json!({"version": 2, "locktime": 0,
         "inputs": [{"txid": ctxid, "vout": 0, "amount": commit_value, "script": hex::encode(&spk), "sequence": SEQ}],
         "outputs": [{"value": POSTAGE, "script": mine}], "fee": reveal_fee, "chain": n.net, "kind": "taproot-script"});
-    Ok(json!({"commit": commit, "reveal": reveal, "commit_txid": ctxid, "reveal_weight": rw, "reveal_vsize": vsize(rw),
+    Ok(json!({"phase": "commit", "commit": commit, "reveal": reveal, "commit_txid": ctxid, "reveal_weight": rw, "reveal_vsize": vsize(rw),
         "postage": POSTAGE, "address": address, "unit": n.unit, "max_weight": MAX_STANDARD_TX_WEIGHT,
         "inscription_id": format!("{}i0", txid_of(&reveal)?)}))
 }
@@ -506,15 +536,622 @@ pub fn check(node: &dyn Node, n: &Net, kind: &str, key: &str) -> Result<Value, S
             }
             free(format!("{}claim", n.maps), json!({"key": h.to_string()}), "Not a valid block height.")
         }
+        "rune" => {
+            let r = node.call("ord_rune", json!([key]))?;
+            if r.is_null() {
+                return Err(format!("There is no rune {key}."));
+            }
+            Ok(json!({"id": r["id"], "mintable": r["mintable"], "entry": r["entry"]}))
+        }
         _ => Err("unknown check".into()),
     }
+}
+
+// ------------------------------------------------------------------ Runes: mint and transfer (one transaction each)
+//
+// The runestone (ord runes: OP_RETURN OP_13, LEB128 integers) is built here and again in the page (ordtx.js runestone);
+// the page signs only if both agree. Rune outputs hold POSTAGE sat each, so the coins of the address stay apart from the
+// runes (clean coins pay fees, rune outputs are never spent for fees).
+
+const TAG_BODY: u128 = 0;
+const TAG_MINT: u128 = 20;
+const TAG_POINTER: u128 = 22;
+
+fn leb128(mut n: u128, out: &mut Vec<u8>) {
+    loop {
+        let b = (n & 0x7f) as u8;
+        n >>= 7;
+        if n == 0 {
+            out.push(b);
+            return;
+        }
+        out.push(b | 0x80);
+    }
+}
+
+/// A rune id "block:tx"
+pub fn rune_id(s: &str) -> Result<(u64, u32), String> {
+    let (b, t) = s.split_once(':').ok_or("rune id: block:tx")?;
+    Ok((b.parse().map_err(|_| "rune id")?, t.parse().map_err(|_| "rune id")?))
+}
+
+/// Runestone script: mint, pointer, edicts [(id, amount, output)]
+pub fn runestone(mint: Option<(u64, u32)>, pointer: Option<u32>, edicts: &[((u64, u32), u128, u32)]) -> Vec<u8> {
+    let mut p = Vec::new();
+    if let Some((b, t)) = mint {
+        for v in [b as u128, t as u128] {
+            leb128(TAG_MINT, &mut p);
+            leb128(v, &mut p);
+        }
+    }
+    if let Some(ptr) = pointer {
+        leb128(TAG_POINTER, &mut p);
+        leb128(ptr as u128, &mut p);
+    }
+    if !edicts.is_empty() {
+        leb128(TAG_BODY, &mut p);
+        let mut ed = edicts.to_vec();
+        ed.sort_by_key(|e| e.0);
+        let (mut pb, mut pt) = (0u64, 0u32);
+        for ((b, t), amount, output) in ed {
+            leb128((b - pb) as u128, &mut p);
+            leb128(if b == pb { (t - pt) as u128 } else { t as u128 }, &mut p);
+            leb128(amount, &mut p);
+            leb128(output as u128, &mut p);
+            (pb, pt) = (b, t);
+        }
+    }
+    let mut s = vec![0x6a, 0x5d];
+    for c in p.chunks(520) {
+        s.extend(push(c));
+    }
+    s
+}
+
+/// "12.5" with `div` places -> the integer amount, or an error
+pub fn rune_amount(s: &str, div: u32) -> Result<u128, String> {
+    let s = s.trim();
+    let (i, f) = s.split_once('.').unwrap_or((s, ""));
+    if i.is_empty() || !i.bytes().all(|b| b.is_ascii_digit()) || !f.bytes().all(|b| b.is_ascii_digit()) || (s.contains('.') && f.is_empty()) {
+        return Err("Amounts are digits with an optional decimal point.".into());
+    }
+    if f.len() > div as usize {
+        return Err(format!("This rune has {div} decimal places."));
+    }
+    let digits = format!("{i}{f:0<width$}", width = div as usize);
+    digits.parse::<u128>().map_err(|_| "Amount too large".into())
+}
+
+fn check_rate(n: &Net, rate: f64) -> Result<(), String> {
+    let min = crate::wallets::min_rate(n.net);
+    if rate.is_finite() && rate >= min && rate <= 10_000.0 {
+        Ok(())
+    } else {
+        Err(format!("The fee must be at least {min} sat/vByte."))
+    }
+}
+
+/// Clean coins of the address, biggest first
+fn sorted_clean(node: &dyn Node, address: &str) -> Result<Vec<Value>, String> {
+    let mut c = clean_coins(node, address)?;
+    c.sort_by_key(|c| std::cmp::Reverse(c["amount"].as_u64().unwrap_or(0)));
+    Ok(c)
+}
+
+/// Add clean coins until the inputs (`fixed` of them already, worth `have`) pay `spend` sat of outputs plus the fee.
+/// weight(inputs, with_change). -> (added coins, fee, change); change under the dust limit goes to the fee.
+fn fund(coins: &[Value], fixed: usize, have: u64, spend: u64, rate: f64, dust: u64, weight: &dyn Fn(usize, bool) -> u64) -> Option<(Vec<Value>, u64, u64)> {
+    let mut used = Vec::new();
+    let mut total = have;
+    let mut i = coins.iter().take(200);
+    loop {
+        let n = fixed + used.len();
+        if n > 0 && total >= spend {
+            let f1 = fee_at(vsize(weight(n, true)), rate);
+            if total >= spend + f1 + dust {
+                return Some((used, f1, total - spend - f1));
+            }
+            let f0 = fee_at(vsize(weight(n, false)), rate);
+            if total >= spend + f0 {
+                return Some((used, total - spend, 0));
+            }
+        }
+        let c = i.next()?;
+        total += c["amount"].as_u64().unwrap_or(0);
+        used.push(c.clone());
+    }
+}
+
+/// Mint once from an open rune: output 0 (own, POSTAGE) gets the minted runes, change back, runestone last
+pub fn mint_offer(node: &dyn Node, n: &Net, address: &str, rune: &str, rate: f64) -> Result<Value, String> {
+    let address = segwit_address(n, address)?;
+    let p = crate::wallets::params(n.net).ok_or("unknown chain")?;
+    let mine = crate::wallets::script_to(p, &address)?;
+    check_rate(n, rate)?;
+    let r = node.call("ord_rune", json!([rune.trim()]))?;
+    if r.is_null() {
+        return Err("No such rune".into());
+    }
+    if r["mintable"] != true {
+        return Err("This rune cannot be minted now (no open terms, cap reached or outside its blocks).".into());
+    }
+    let id_s = r["id"].as_str().ok_or("rune id")?.to_string();
+    let stone = runestone(Some(rune_id(&id_s)?), None, &[]);
+    let (_, dust) = crate::wallets::fee_policy(n.net);
+    let coins = sorted_clean(node, &address)?;
+    let weight = |ins: usize, ch: bool| 42 + IN_WU * ins as u64 + out_wu(22) + out_wu(stone.len()) + if ch { out_wu(22) } else { 0 };
+    let (inputs, fee, change) = fund(&coins, 0, 0, POSTAGE, rate, dust, &weight)
+        .ok_or_else(|| format!("Not enough free {} on {address} (a mint needs {POSTAGE} sat for the rune output plus the fee).", n.unit))?;
+    let mut outputs = vec![json!({"value": POSTAGE, "script": mine})];
+    if change > 0 {
+        outputs.push(json!({"value": change, "script": mine}));
+    }
+    outputs.push(json!({"value": 0, "script": hex::encode(&stone)}));
+    let tx = json!({"version": 2, "locktime": 0, "inputs": inputs, "outputs": outputs, "fee": fee, "chain": n.net, "kind": "native"});
+    Ok(json!({"tx": tx, "rune": r["entry"]["spaced_rune"], "id": id_s, "amount": r["entry"]["terms"]["amount"], "divisibility": r["entry"]["divisibility"],
+        "symbol": r["entry"]["symbol"], "address": address, "unit": n.unit, "postage": POSTAGE}))
+}
+
+/// Send `amount` (text, in the rune's units) of a rune to an address. Inputs: every output of the address that holds this
+/// rune (none may carry an inscription), then clean coins for the fee. Outputs: 0 recipient (POSTAGE), 1 own (POSTAGE,
+/// the rest of the runes: pointer), change, runestone (edict id amount -> 0, pointer 1).
+pub fn rune_send_offer(node: &dyn Node, n: &Net, address: &str, rune: &str, amount: &str, to: &str, rate: f64) -> Result<Value, String> {
+    let address = segwit_address(n, address)?;
+    let p = crate::wallets::params(n.net).ok_or("unknown chain")?;
+    let mine = crate::wallets::script_to(p, &address)?;
+    check_rate(n, rate)?;
+    let to = to.trim();
+    if to.starts_with('@') {
+        return Err("Runes go to addresses only (no @name).".into());
+    }
+    let to_script = crate::wallets::script_to(p, to).map_err(|_| "Invalid recipient address".to_string())?;
+    if to_script == mine {
+        return Err("That is your own address.".into());
+    }
+    let r = node.call("ord_rune", json!([rune.trim()]))?;
+    if r.is_null() {
+        return Err("No such rune".into());
+    }
+    let name = r["entry"]["spaced_rune"].as_str().ok_or("rune")?.to_string();
+    let div = r["entry"]["divisibility"].as_u64().unwrap_or(0) as u32;
+    let id_s = r["id"].as_str().ok_or("rune id")?.to_string();
+    let want = rune_amount(amount, div)?;
+    if want == 0 {
+        return Err("The amount must be above 0.".into());
+    }
+    // exact balance (decimal text) of the address
+    let a = node.call("ord_address", json!([address]))?;
+    let bal = a["runes_balances"].as_array().and_then(|l| l.iter().find(|x| x[0].as_str() == Some(name.as_str())).and_then(|x| x[1].as_str().map(String::from)));
+    let have = bal.as_deref().map(|b| rune_amount(b, div)).transpose()?.unwrap_or(0);
+    if want > have {
+        return Err(format!("You have {} {name}.", bal.unwrap_or_else(|| "0".into())));
+    }
+    // all outputs that hold it
+    let mut ins = Vec::new();
+    let mut others = false;
+    let mut after = Value::Null;
+    for _ in 0..50 {
+        let o = node.call("ord_outputs_address", json!([address, "runic", after]))?;
+        for x in o["outputs"].as_array().cloned().unwrap_or_default() {
+            let runes = x["runes"].as_object().cloned().unwrap_or_default();
+            if !runes.contains_key(&name) || x["spent"] != false {
+                continue;
+            }
+            if x["indexed"] != true || x["confirmations"].as_u64().unwrap_or(0) == 0 {
+                return Err(format!("Some of your {name} waits for its block – send after the next block."));
+            }
+            if x["inscriptions"].as_array().is_some_and(|l| !l.is_empty()) {
+                return Err(format!("Some of your {name} sits together with an inscription – not sent here."));
+            }
+            others |= runes.len() > 1;
+            let (txid, vout) = x["outpoint"].as_str().and_then(|s| s.split_once(':')).ok_or("outpoint")?;
+            ins.push(json!({"txid": txid, "vout": vout.parse::<u64>().map_err(|_| "vout")?, "amount": x["value"], "script": mine, "sequence": SEQ}));
+        }
+        if o["more"] != true {
+            break;
+        }
+        after = o["next"].clone();
+    }
+    if ins.is_empty() {
+        return Err(format!("No output of yours holds {name}."));
+    }
+    let rest = want < have || others;
+    let stone = if rest { runestone(None, Some(1), &[(rune_id(&id_s)?, want, 0)]) } else { runestone(None, None, &[(rune_id(&id_s)?, want, 0)]) };
+    let have_sat: u64 = ins.iter().map(|c| c["amount"].as_u64().unwrap_or(0)).sum();
+    let spend = POSTAGE + if rest { POSTAGE } else { 0 };
+    let (_, dust) = crate::wallets::fee_policy(n.net);
+    let coins = sorted_clean(node, &address)?;
+    let weight = |k: usize, ch: bool| 42 + IN_WU * k as u64 + out_wu(to_script.len() / 2) + if rest { out_wu(22) } else { 0 } + out_wu(stone.len()) + if ch { out_wu(22) } else { 0 };
+    let (more, fee, change) = fund(&coins, ins.len(), have_sat, spend, rate, dust, &weight)
+        .ok_or_else(|| format!("Not enough free {} on {address} for the fee.", n.unit))?;
+    let n_rune_inputs = ins.len();
+    ins.extend(more);
+    let mut outputs = vec![json!({"value": POSTAGE, "script": to_script})];
+    if rest {
+        outputs.push(json!({"value": POSTAGE, "script": mine}));
+    }
+    if change > 0 {
+        outputs.push(json!({"value": change, "script": mine}));
+    }
+    outputs.push(json!({"value": 0, "script": hex::encode(&stone)}));
+    let tx = json!({"version": 2, "locktime": 0, "inputs": ins, "outputs": outputs, "fee": fee, "chain": n.net, "kind": "native"});
+    Ok(json!({"tx": tx, "rune": name, "id": id_s, "divisibility": div, "amount": want.to_string(), "balance": have.to_string(), "rest": rest,
+        "rune_inputs": n_rune_inputs, "to": to, "address": address, "unit": n.unit, "postage": POSTAGE}))
+}
+
+// ------------------------------------------------------------------ Runes: etch (commit, 6 blocks, reveal)
+//
+// ord's rule (chaind rune_updater.rs tx_commits_to_rune): the reveal spends a Taproot output by its script path, the
+// tapscript pushes the rune's commitment, and reveal height - commit height + 1 >= 6. The commit address follows from
+// the account's BIP86 key and the name only (envelope: text/plain with the name, tag 13 = commitment), so the same form
+// with the same name finds its commit again (nothing stored): no commit -> offer one, younger than 6 blocks -> wait,
+// else -> offer the reveal. The reveal pays POSTAGE to the SegWit address (premine and the inscription go there).
+
+/// ord Rune::RESERVED: names from "AAAAAAAAAAAAAAAAAAAAAAAAAAA" on are given out by the protocol, not etched
+pub const RUNE_RESERVED: u128 = 6402364363415443603228541259936211926;
+pub const RUNE_COMMIT_CONFIRMATIONS: u64 = 6;
+const TAG_FLAGS: u128 = 2;
+const TAG_RUNE: u128 = 4;
+const TAG_DIVISIBILITY: u128 = 1;
+const TAG_SPACERS: u128 = 3;
+const TAG_SYMBOL: u128 = 5;
+const TAG_PREMINE: u128 = 6;
+const TAG_AMOUNT: u128 = 10;
+const TAG_CAP: u128 = 8;
+
+/// Letters A–Z -> rune number (A = 0, Z = 25, AA = 26), as ord's Rune::from_str
+pub fn rune_number(name: &str) -> Result<u128, String> {
+    let mut n: u128 = 0;
+    for (i, c) in name.chars().enumerate() {
+        if !c.is_ascii_uppercase() {
+            return Err("Rune names are letters A–Z (spacers • or . between them).".into());
+        }
+        if i > 0 {
+            n = n.checked_add(1).ok_or("name too long")?;
+        }
+        n = n.checked_mul(26).and_then(|v| v.checked_add((c as u8 - b'A') as u128)).ok_or("name too long")?;
+    }
+    if name.is_empty() {
+        return Err("Please give a name.".into());
+    }
+    Ok(n)
+}
+
+/// "A•B" or "A.B" -> (letters, rune number, spacers)
+pub fn spaced_rune(text: &str) -> Result<(String, u128, u32), String> {
+    let mut name = String::new();
+    let mut spacers = 0u32;
+    for c in text.trim().to_uppercase().chars() {
+        if c == '•' || c == '.' {
+            if name.is_empty() || name.len() > 31 || spacers & (1 << (name.len() - 1)) != 0 {
+                return Err("A spacer goes only between two letters, one at a time.".into());
+            }
+            spacers |= 1 << (name.len() - 1);
+        } else {
+            name.push(c);
+        }
+    }
+    if !name.is_empty() && spacers >= 1 << (name.len() - 1) {
+        return Err("A spacer cannot come last.".into());
+    }
+    let n = rune_number(&name)?;
+    Ok((name, n, spacers))
+}
+
+pub fn rune_commitment(n: u128) -> Vec<u8> {
+    let mut b = n.to_le_bytes().to_vec();
+    while b.last() == Some(&0) {
+        b.pop();
+    }
+    b
+}
+
+pub struct Etching {
+    pub rune: u128,
+    pub spacers: u32,
+    pub divisibility: u8,
+    pub symbol: Option<char>,
+    pub premine: u128,
+    /// (amount per mint, cap = number of mints)
+    pub terms: Option<(u128, u128)>,
+}
+
+pub fn etching_runestone(e: &Etching) -> Vec<u8> {
+    let mut p = Vec::new();
+    let mut put = |t: u128, v: u128| {
+        leb128(t, &mut p);
+        leb128(v, &mut p);
+    };
+    put(TAG_FLAGS, 1 | if e.terms.is_some() { 2 } else { 0 });
+    put(TAG_RUNE, e.rune);
+    if e.divisibility > 0 {
+        put(TAG_DIVISIBILITY, e.divisibility as u128);
+    }
+    if e.spacers > 0 {
+        put(TAG_SPACERS, e.spacers as u128);
+    }
+    if let Some(c) = e.symbol {
+        put(TAG_SYMBOL, c as u128);
+    }
+    if e.premine > 0 {
+        put(TAG_PREMINE, e.premine);
+    }
+    if let Some((amount, cap)) = e.terms {
+        put(TAG_AMOUNT, amount);
+        put(TAG_CAP, cap);
+    }
+    let mut s = vec![0x6a, 0x5d];
+    for c in p.chunks(520) {
+        s.extend(push(c));
+    }
+    s
+}
+
+/// Commit transactions the box passed on (Taproot output script -> txid), until their block: a reload must not offer
+/// a second commit while the first one waits in the mempool
+fn sent_commits() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
+    static S: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> = std::sync::OnceLock::new();
+    S.get_or_init(Default::default)
+}
+
+/// The form of the page: name, divisibility, symbol, premine, amount per mint, cap (texts as typed)
+pub fn etch_offer(node: &dyn Node, n: &Net, address: &str, x: &str, f: &Value, rate: f64) -> Result<Value, String> {
+    let address = segwit_address(n, address)?;
+    let p = crate::wallets::params(n.net).ok_or("unknown chain")?;
+    let mine = crate::wallets::script_to(p, &address)?;
+    let xb: [u8; 32] = hex::decode(x).ok().and_then(|v| v.try_into().ok()).ok_or("x-only key: 32 bytes hex")?;
+    check_rate(n, rate)?;
+    let (name, rune, spacers) = spaced_rune(f["rune"].as_str().unwrap_or(""))?;
+    if rune >= RUNE_RESERVED {
+        return Err("Names this long are reserved by the protocol.".into());
+    }
+    let div = f["divisibility"].as_str().filter(|s| !s.trim().is_empty()).map(|s| s.trim().parse::<u8>()).transpose().map_err(|_| "Decimals: 0 to 38")?.unwrap_or(0);
+    if div > 38 {
+        return Err("Decimals: 0 to 38".into());
+    }
+    let sym = f["symbol"].as_str().unwrap_or("").trim();
+    let symbol = match sym.chars().count() {
+        0 => None,
+        1 => sym.chars().next(),
+        _ => return Err("The symbol is one character.".into()),
+    };
+    let num = |k: &str| -> Result<u128, String> {
+        match f[k].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => rune_amount(s, if k == "cap" { 0 } else { div as u32 }),
+            None => Ok(0),
+        }
+    };
+    let (premine, amount, cap) = (num("premine")?, num("amount")?, num("cap")?);
+    let terms = match (amount, cap) {
+        (0, 0) => None,
+        (a, c) if a > 0 && c > 0 => Some((a, c)),
+        _ => return Err("Open minting needs both: an amount per mint and a number of mints (cap).".into()),
+    };
+    if premine == 0 && terms.is_none() {
+        return Err("Without premine and without open minting there would be nothing of this rune.".into());
+    }
+    if terms.map_or(Some(premine), |(a, c)| a.checked_mul(c).and_then(|s| s.checked_add(premine))).is_none() {
+        return Err("Premine plus amount x cap is too large.".into());
+    }
+    let etching = Etching { rune, spacers, divisibility: div, symbol, premine, terms };
+    let stone = etching_runestone(&etching);
+    let spaced: String = {
+        let mut s = String::new();
+        for (i, c) in name.chars().enumerate() {
+            s.push(c);
+            if spacers & (1 << i) != 0 {
+                s.push('•');
+            }
+        }
+        s
+    };
+    let commitment = rune_commitment(rune);
+    let script = envelope_tags(&xb, "text/plain;charset=utf-8", spaced.as_bytes(), &[(13, &commitment)]);
+    let (spk, control) = commit_of(&xb, &script)?;
+    let spk_hex = hex::encode(&spk);
+    let hrp = p.bech32_hrp.ok_or("no SegWit on this chain")?;
+    let commit_address = crate::swaps::bech32_encode(hrp, 1, &spk[2..]);
+    // reveal: 1 input (script path), outputs P2WPKH + OP_RETURN
+    let rw = {
+        let base = 4 + 1 + 41 + 1 + 31 + (8 + varint(stone.len() as u64).len() + stone.len()) + 4;
+        let wit = 1 + 1 + 64 + varint(script.len() as u64).len() + script.len() + 1 + control.len();
+        (base * 4 + 2 + wit) as u64
+    };
+    let status = node.call("ord_status", json!([]))?;
+    let tip = status["height"].as_u64().unwrap_or(0);
+    let common = json!({"rune": spaced, "rune_number": rune.to_string(), "commit_address": commit_address, "commit_script": spk_hex,
+        "runestone": hex::encode(&stone), "address": address, "unit": n.unit, "postage": POSTAGE, "tip": tip});
+    // the commit, if there is one
+    let mut found = None;
+    let o = node.call("ord_outputs_address", json!([commit_address, "any", null]))?;
+    for x in o["outputs"].as_array().cloned().unwrap_or_default() {
+        if x["spent"] == false && x["script_pubkey"].as_str() == Some(spk_hex.as_str()) {
+            found = Some(x);
+            break;
+        }
+    }
+    let mut v = common;
+    if let Some(c) = found {
+        sent_commits().lock().unwrap().remove(&spk_hex);
+        let conf = c["confirmations"].as_u64().unwrap_or(0);
+        let (txid, vout) = c["outpoint"].as_str().and_then(|s| s.split_once(':')).ok_or("outpoint")?;
+        let value = c["value"].as_u64().ok_or("value")?;
+        if conf < RUNE_COMMIT_CONFIRMATIONS {
+            v["phase"] = json!("wait");
+            v["confirmations"] = json!(conf);
+            v["blocks_left"] = json!(RUNE_COMMIT_CONFIRMATIONS - conf);
+            v["commit_txid"] = json!(txid);
+            return Ok(v);
+        }
+        // the name may have been taken meanwhile: then the etching would create nothing
+        let taken = node.call("ord_rune", json!([name]))?;
+        if !taken.is_null() {
+            return Err(format!("{spaced} was etched by someone else in the meantime. The commit coins can be brought back to SegWit."));
+        }
+        let fee = value.checked_sub(POSTAGE).filter(|f| *f >= fee_at(vsize(rw), crate::wallets::min_rate(n.net))).ok_or("The commit holds too little for the reveal fee.")?;
+        let tx = json!({"version": 2, "locktime": 0, "inputs": [{"txid": txid, "vout": vout.parse::<u64>().map_err(|_| "vout")?, "amount": value, "script": spk_hex, "sequence": SEQ}],
+            "outputs": [{"value": POSTAGE, "script": mine}, {"value": 0, "script": hex::encode(&stone)}], "fee": fee, "chain": n.net, "kind": "taproot-script"});
+        v["phase"] = json!("reveal");
+        v["confirmations"] = json!(conf);
+        v["inscription_id"] = json!(format!("{}i0", txid_of(&tx)?));
+        v["tx"] = tx;
+        v["reveal_weight"] = json!(rw);
+        return Ok(v);
+    }
+    if let Some(t) = sent_commits().lock().unwrap().get(&spk_hex).cloned() {
+        let pool = node.call("getrawmempool", json!([]))?;
+        if pool.as_array().is_some_and(|l| l.iter().any(|x| x.as_str() == Some(t.as_str()))) {
+            v["phase"] = json!("wait");
+            v["confirmations"] = json!(0);
+            v["blocks_left"] = json!(RUNE_COMMIT_CONFIRMATIONS);
+            v["commit_txid"] = json!(t);
+            return Ok(v);
+        }
+    }
+    // a new commit: the name must be free and long enough for the next block (it unlocks over time)
+    if !node.call("ord_rune", json!([name]))?.is_null() {
+        return Err(format!("{spaced} exists already."));
+    }
+    let min_name = status["minimum_rune_for_next_block"].as_str().unwrap_or("");
+    if !min_name.is_empty() && rune < rune_number(min_name)? {
+        return Err(format!("{spaced} is not open yet: names must be at least as long as {min_name} now (shorter ones unlock over time)."));
+    }
+    let reveal_fee = fee_at(vsize(rw), rate);
+    let commit_value = POSTAGE + reveal_fee;
+    let (_, dust) = crate::wallets::fee_policy(n.net);
+    let coins = sorted_clean(node, &address)?;
+    let weight = |k: usize, ch: bool| 42 + IN_WU * k as u64 + 172 + if ch { out_wu(22) } else { 0 };
+    let (inputs, fee, change) = fund(&coins, 0, 0, commit_value, rate, dust, &weight)
+        .ok_or_else(|| format!("Not enough free {} on {address} (about {} sat for commit and reveal).", n.unit, commit_value + fee_at(vsize(weight(1, true)), rate)))?;
+    let mut outputs = vec![json!({"value": commit_value, "script": spk_hex})];
+    if change > 0 {
+        outputs.push(json!({"value": change, "script": mine}));
+    }
+    v["phase"] = json!("commit");
+    v["tx"] = json!({"version": 2, "locktime": 0, "inputs": inputs, "outputs": outputs, "fee": fee, "chain": n.net, "kind": "native"});
+    v["reveal_fee"] = json!(reveal_fee);
+    v["reveal_weight"] = json!(rw);
+    Ok(v)
+}
+
+/// After /api/ord/send passed a transaction on: remember its Taproot outputs (commits) until their block
+pub fn remember_commits(tx: &Value, txid: &str) {
+    for o in tx["outputs"].as_array().cloned().unwrap_or_default() {
+        if let Some(s) = o["script"].as_str().filter(|s| s.len() == 68 && s.starts_with("5120")) {
+            let mut m = sent_commits().lock().unwrap();
+            if m.len() > 500 {
+                m.clear();
+            }
+            m.insert(s.to_string(), txid.to_string());
+        }
+    }
+}
+
+// ------------------------------------------------------------------ Recover: coins on Taproot back to SegWit
+//
+// User 2026-12-11: no coins may stay on Taproot. Three places, each computed from the BIP86 key (and the content or the
+// rune name) - nothing stored:
+//   key        the background Taproot address itself (BIP86, no script tree)
+//   inscribe   a commit for this content whose reveal never came (take the coins instead of inscribing)
+//   etch       a commit for this rune name (e.g. the name was etched by someone else)
+// Spent by the key path (BIP341, the key tweaked with the script tree's root), everything to the SegWit address in one
+// output; whatever the outputs carry (inscriptions, runes) goes along to the SegWit address too.
+
+/// Unspent outputs at a Taproot address with this script, as inputs ({txid, vout, amount, script, sequence})
+pub fn taproot_outputs(node: &dyn Node, address: &str, spk_hex: &str) -> Result<Vec<Value>, String> {
+    let mut out = Vec::new();
+    let mut after = Value::Null;
+    for _ in 0..50 {
+        let o = node.call("ord_outputs_address", json!([address, "any", after]))?;
+        for x in o["outputs"].as_array().cloned().unwrap_or_default() {
+            if x["spent"] != false || x["script_pubkey"].as_str() != Some(spk_hex) {
+                continue;
+            }
+            let (txid, vout) = x["outpoint"].as_str().and_then(|s| s.split_once(':')).ok_or("outpoint")?;
+            out.push(json!({"txid": txid, "vout": vout.parse::<u64>().map_err(|_| "vout")?, "amount": x["value"], "script": spk_hex, "sequence": SEQ,
+                "inscriptions": x["inscriptions"], "runes": x["runes"]}));
+        }
+        if o["more"] != true {
+            break;
+        }
+        after = o["next"].clone();
+    }
+    Ok(out)
+}
+
+/// The spaced form of a rune name ("ARCADE•TEST")
+fn spaced_text(name: &str, spacers: u32) -> String {
+    let mut s = String::new();
+    for (i, c) in name.chars().enumerate() {
+        s.push(c);
+        if spacers & (1 << i) != 0 {
+            s.push('•');
+        }
+    }
+    s
+}
+
+/// kind "key" | "inscribe" (content_type, body) | "etch" (rune). -> {found, tx?, ...}
+pub fn recover_offer(node: &dyn Node, n: &Net, address: &str, x: &str, kind: &str, content_type: &str, body: &[u8], rune: &str, rate: f64) -> Result<Value, String> {
+    let address = segwit_address(n, address)?;
+    let p = crate::wallets::params(n.net).ok_or("unknown chain")?;
+    let mine = crate::wallets::script_to(p, &address)?;
+    let xb: [u8; 32] = hex::decode(x).ok().and_then(|v| v.try_into().ok()).ok_or("x-only key: 32 bytes hex")?;
+    check_rate(n, rate)?;
+    let spk: Vec<u8> = match kind {
+        "key" => [&[0x51, 0x20][..], &tweak(&xb, None)?.0].concat(),
+        "inscribe" => {
+            if content_type.is_empty() || body.is_empty() {
+                return Err("The same content type and content as for the inscription, please.".into());
+            }
+            commit_of(&xb, &envelope(&xb, content_type, body))?.0
+        }
+        "etch" => {
+            let (name, number, spacers) = spaced_rune(rune)?;
+            let text = spaced_text(&name, spacers);
+            commit_of(&xb, &envelope_tags(&xb, "text/plain;charset=utf-8", text.as_bytes(), &[(13, &rune_commitment(number))]))?.0
+        }
+        _ => return Err("unknown kind".into()),
+    };
+    let spk_hex = hex::encode(&spk);
+    let taproot_address = crate::swaps::bech32_encode(p.bech32_hrp.ok_or("no SegWit on this chain")?, 1, &spk[2..]);
+    let mut ins = taproot_outputs(node, &taproot_address, &spk_hex)?;
+    ins.truncate(200);
+    let total: u64 = ins.iter().map(|c| c["amount"].as_u64().unwrap_or(0)).sum();
+    let carried = ins.iter().filter(|c| c["inscriptions"].as_array().is_some_and(|l| !l.is_empty()) || c["runes"].as_object().is_some_and(|m| !m.is_empty())).count();
+    let mut v = json!({"kind": kind, "taproot_address": taproot_address, "script": spk_hex, "found": ins.len(), "total": total, "carried": carried,
+        "address": address, "unit": n.unit});
+    if ins.is_empty() {
+        return Ok(v);
+    }
+    // key path input: 41 bytes + witness (count 1, 64-byte signature) = 164 + 66 WU
+    let weight = 42 + 230 * ins.len() as u64 + out_wu(22);
+    let fee = fee_at(vsize(weight), rate);
+    let (_, dust) = crate::wallets::fee_policy(n.net);
+    if total < fee + dust {
+        v["too_little"] = json!(true);
+        return Ok(v);
+    }
+    for i in &mut ins {
+        i.as_object_mut().map(|o| {
+            o.remove("inscriptions");
+            o.remove("runes")
+        });
+    }
+    v["tx"] = json!({"version": 2, "locktime": 0, "inputs": ins, "outputs": [{"value": total - fee, "script": mine}], "fee": fee, "chain": n.net, "kind": "taproot-key"});
+    Ok(v)
 }
 
 /// /api/ord/<op> (signed in, account `pk`). Body "chain": ltctest or btctest.
 pub fn api(app: &crate::App, pk: &str, method: &str, op: &str, body: &Value) -> Result<Value, (u16, String)> {
     if (method, op) == ("POST", "send") {
         // commit or reveal of an offer (same check as /api/chainsend: exactly the offered transaction)
-        return crate::wallets::pay_send(app, pk, body).map_err(|e| (400, e));
+        let tx = body["offer"].as_str().and_then(|id| app.offers.lock().unwrap().get(id).map(|o| o.1.clone()));
+        let r = crate::wallets::pay_send(app, pk, body).map_err(|e| (400, e))?;
+        if let (Some(tx), Some(txid)) = (tx, r["txid"].as_str()) {
+            remember_commits(&tx, txid);
+        }
+        return Ok(r);
     }
     let n = net(body["chain"].as_str().unwrap_or("")).ok_or((400, "no Ordinals on this chain".to_string()))?;
     let node = live(n).map_err(|e| (409, e))?;
@@ -522,6 +1159,36 @@ pub fn api(app: &crate::App, pk: &str, method: &str, op: &str, body: &Value) -> 
         ("POST", "view") => view(&node, n, body["address"].as_str().unwrap_or("")).map_err(|e| (400, e)),
         ("POST", "content") => content(&node, body["id"].as_str().unwrap_or("")).map_err(|e| (400, e)),
         ("POST", "check") => check(&node, n, body["kind"].as_str().unwrap_or(""), body["key"].as_str().unwrap_or("")).map_err(|e| (400, e)),
+        ("POST", "rune_mint") => {
+            let mut v = mint_offer(&node, n, body["address"].as_str().unwrap_or(""), body["rune"].as_str().unwrap_or(""), body["rate"].as_f64().unwrap_or(0.0)).map_err(|e| (400, e))?;
+            v["offer"] = json!(crate::wallets::store_offer(app, n.net, &v["tx"], pk));
+            Ok(v)
+        }
+        ("POST", "rune_send") => {
+            let mut v = rune_send_offer(&node, n, body["address"].as_str().unwrap_or(""), body["rune"].as_str().unwrap_or(""), body["amount"].as_str().unwrap_or(""), body["to"].as_str().unwrap_or(""), body["rate"].as_f64().unwrap_or(0.0)).map_err(|e| (400, e))?;
+            v["offer"] = json!(crate::wallets::store_offer(app, n.net, &v["tx"], pk));
+            Ok(v)
+        }
+        ("POST", "etch") => {
+            let mut v = etch_offer(&node, n, body["address"].as_str().unwrap_or(""), body["x"].as_str().unwrap_or(""), body, body["rate"].as_f64().unwrap_or(0.0)).map_err(|e| (400, e))?;
+            if v["tx"].is_object() {
+                v["offer"] = json!(crate::wallets::store_offer(app, n.net, &v["tx"], pk));
+            }
+            Ok(v)
+        }
+        ("POST", "recover") => {
+            use base64::Engine;
+            let data = match body["body"].as_str() {
+                Some(b) if !b.is_empty() => base64::engine::general_purpose::STANDARD.decode(b).map_err(|_| (400, "content: base64 expected".to_string()))?,
+                _ => Vec::new(),
+            };
+            let mut v = recover_offer(&node, n, body["address"].as_str().unwrap_or(""), body["x"].as_str().unwrap_or(""), body["kind"].as_str().unwrap_or(""),
+                body["content_type"].as_str().unwrap_or(""), &data, body["rune"].as_str().unwrap_or(""), body["rate"].as_f64().unwrap_or(0.0)).map_err(|e| (400, e))?;
+            if v["tx"].is_object() {
+                v["offer"] = json!(crate::wallets::store_offer(app, n.net, &v["tx"], pk));
+            }
+            Ok(v)
+        }
         ("POST", "send_offer") => {
             let mut v = send_offer(&node, n, body["address"].as_str().unwrap_or(""), body["id"].as_str().unwrap_or(""), body["to"].as_str().unwrap_or(""), body["rate"].as_f64().unwrap_or(0.0)).map_err(|e| (400, e))?;
             v["offer"] = json!(crate::wallets::store_offer(app, n.net, &v["tx"], pk));
@@ -532,7 +1199,9 @@ pub fn api(app: &crate::App, pk: &str, method: &str, op: &str, body: &Value) -> 
             let data = base64::engine::general_purpose::STANDARD.decode(body["body"].as_str().unwrap_or("")).map_err(|_| (400, "content: base64 expected".to_string()))?;
             let rate = body["rate"].as_f64().unwrap_or(0.0);
             let mut v = inscribe_offer(&node, n, body["address"].as_str().unwrap_or(""), body["x"].as_str().unwrap_or(""), body["content_type"].as_str().unwrap_or(""), &data, rate).map_err(|e| (400, e))?;
-            v["commit_offer"] = json!(crate::wallets::store_offer(app, n.net, &v["commit"], pk));
+            if v["phase"] == "commit" {
+                v["commit_offer"] = json!(crate::wallets::store_offer(app, n.net, &v["commit"], pk));
+            }
             v["reveal_offer"] = json!(crate::wallets::store_offer(app, n.net, &v["reveal"], pk));
             Ok(v)
         }
@@ -674,6 +1343,61 @@ mod tests {
         let mut s = send_offer(&Fake(m), n, a, &id, "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx", 2.0).unwrap();
         s["test_satpoint"] = json!(format!("{}:0:0", "c4".repeat(32)));
         std::fs::write(format!("{dir}/send.json"), s.to_string()).unwrap();
+        // rune mint and rune send on the test address
+        let mut m = HashMap::new();
+        m.insert("ord_rune".into(), json!({"id": "152360:64", "mintable": true, "entry": {"spaced_rune": "LUNA•RUNE", "divisibility": 0, "terms": {"amount": 1000}}}));
+        m.insert(format!("ord_outputs_address [\"{a}\",\"cardinal\",null]"), json!({"more": false, "outputs": [
+            {"outpoint": format!("{}:2", "5e".repeat(32)), "value": 30_000, "indexed": true, "spent": false, "confirmations": 9, "inscriptions": [], "runes": {}, "script_pubkey": mine}]}));
+        m.insert(format!("ord_outputs_address [\"{a}\",\"runic\",null]"), json!({"more": false, "outputs": [
+            {"outpoint": format!("{}:0", "9b".repeat(32)), "value": 10_000, "indexed": true, "spent": false, "confirmations": 3, "inscriptions": [], "runes": {"LUNA•RUNE": {"amount": 2000}}, "script_pubkey": mine}]}));
+        m.insert("ord_address".into(), json!({"runes_balances": [["LUNA•RUNE", "2000", null]]}));
+        let mint = mint_offer(&Fake(m.clone()), n, a, "LUNA•RUNE", 2.0).unwrap();
+        let rsend = rune_send_offer(&Fake(m), n, a, "LUNA•RUNE", "1500", "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx", 2.0).unwrap();
+        std::fs::write(format!("{dir}/runes.json"), json!({"mint": mint, "send": rsend}).to_string()).unwrap();
+        // etch: commit offer, then (6 confirmations) reveal offer, for the test words' key
+        let xk = "55355ca83c973f1d97ce0e3843c85d78905af16b4dc531bc488e57212d230116";
+        let f = json!({"rune": "ARCADE•PROBE•RUNE", "divisibility": "2", "symbol": "◎", "premine": "100", "amount": "5", "cap": "1000"});
+        let base = || {
+            let mut m: HashMap<String, Value> = HashMap::new();
+            m.insert("ord_status".into(), json!({"height": 1000, "minimum_rune_for_next_block": "NIH"}));
+            m.insert("ord_rune".into(), Value::Null);
+            m.insert("getrawmempool".into(), json!([]));
+            m.insert(format!("ord_outputs_address [\"{a}\",\"cardinal\",null]"), json!({"more": false, "outputs": [
+                {"outpoint": format!("{}:4", "5e".repeat(32)), "value": 60_000, "indexed": true, "spent": false, "confirmations": 9, "inscriptions": [], "runes": {}, "script_pubkey": mine}]}));
+            m
+        };
+        let mut m = base();
+        m.insert("ord_outputs_address".into(), json!({"more": false, "outputs": []}));
+        let c = etch_offer(&Fake(m), n, a, xk, &f, 2.0).unwrap();
+        assert_eq!(c["phase"], "commit");
+        let mut m = base();
+        m.insert("ord_outputs_address".into(), json!({"more": false, "outputs": [{"outpoint": format!("{}:0", "e7".repeat(32)), "value": c["tx"]["outputs"][0]["value"], "spent": false, "confirmations": 6, "script_pubkey": c["commit_script"]}]}));
+        let r = etch_offer(&Fake(m), n, a, xk, &f, 2.0).unwrap();
+        assert_eq!(r["phase"], "reveal");
+        std::fs::write(format!("{dir}/etch.json"), json!({"commit": c, "reveal": r, "form": f}).to_string()).unwrap();
+        // recover: the background key address, an unfinished inscription commit, an etch commit; and inscribe finishing a commit
+        let xk = "55355ca83c973f1d97ce0e3843c85d78905af16b4dc531bc488e57212d230116";
+        let xb: [u8; 32] = hex::decode(xk).unwrap().try_into().unwrap();
+        let mut rec = serde_json::Map::new();
+        let content = "unfinished inscription".as_bytes();
+        let ins_spk = commit_of(&xb, &envelope(&xb, "text/plain;charset=utf-8", content)).unwrap().0;
+        let (nm, num, sp) = spaced_rune("ARCADE•PROBE•RUNE").unwrap();
+        let etch_spk = commit_of(&xb, &envelope_tags(&xb, "text/plain;charset=utf-8", spaced_text(&nm, sp).as_bytes(), &[(13, &rune_commitment(num))])).unwrap().0;
+        let key_spk = [&[0x51, 0x20][..], &tweak(&xb, None).unwrap().0].concat();
+        for (kind, spk) in [("key", &key_spk), ("inscribe", &ins_spk), ("etch", &etch_spk)] {
+            let mut m: HashMap<String, Value> = HashMap::new();
+            let outs: Vec<Value> = (0..2).map(|i| json!({"outpoint": format!("{}:{i}", "d1".repeat(32)), "value": 7_000 + i * 1000, "spent": false, "confirmations": 2, "script_pubkey": hex::encode(spk), "inscriptions": [], "runes": {}})).collect();
+            m.insert("ord_outputs_address".into(), json!({"more": false, "outputs": outs}));
+            let v = recover_offer(&Fake(m), n, a, xk, kind, "text/plain;charset=utf-8", content, "ARCADE•PROBE•RUNE", 2.0).unwrap();
+            assert_eq!(v["found"], 2);
+            rec.insert(kind.into(), v);
+        }
+        let mut m: HashMap<String, Value> = HashMap::new();
+        m.insert("ord_outputs_address".into(), json!({"more": false, "outputs": [{"outpoint": format!("{}:1", "c7".repeat(32)), "value": 12_000, "spent": false, "confirmations": 1, "script_pubkey": hex::encode(&ins_spk)}]}));
+        let fin = inscribe_offer(&Fake(m), n, a, xk, "text/plain;charset=utf-8", content, 2.0).unwrap();
+        assert_eq!(fin["phase"], "reveal");
+        rec.insert("finish".into(), fin);
+        std::fs::write(format!("{dir}/recover.json"), Value::Object(rec).to_string()).unwrap();
     }
 
     #[test]
@@ -704,6 +1428,23 @@ mod tests {
         let so: Value = serde_json::from_str(&std::fs::read_to_string(format!("{dir}/send.json")).unwrap()).unwrap();
         let sent = hex::decode(s["send"].as_str().unwrap()).unwrap();
         check(&sent, so["tx"]["inputs"].as_array().unwrap());
+        let eo: Value = serde_json::from_str(&std::fs::read_to_string(format!("{dir}/etch.json")).unwrap()).unwrap();
+        for k in ["commit", "reveal"] {
+            let raw = hex::decode(s[format!("etch_{k}")].as_str().unwrap()).unwrap();
+            check(&raw, eo[k]["tx"]["inputs"].as_array().unwrap());
+        }
+        let rc: Value = serde_json::from_str(&std::fs::read_to_string(format!("{dir}/recover.json")).unwrap()).unwrap();
+        for k in ["key", "inscribe", "etch"] {
+            let raw = hex::decode(s[format!("rec_{k}")].as_str().unwrap()).unwrap();
+            check(&raw, rc[k]["tx"]["inputs"].as_array().unwrap());
+        }
+        let raw = hex::decode(s["finish"].as_str().unwrap()).unwrap();
+        check(&raw, rc["finish"]["reveal"]["inputs"].as_array().unwrap());
+        let ro: Value = serde_json::from_str(&std::fs::read_to_string(format!("{dir}/runes.json")).unwrap()).unwrap();
+        for k in ["mint", "send"] {
+            let raw = hex::decode(s[format!("rune_{k}")].as_str().unwrap()).unwrap();
+            check(&raw, ro[k]["tx"]["inputs"].as_array().unwrap());
+        }
         // the weight the box computed in advance is the real one
         let base = r.encode_legacy().len() as u64;
         assert_eq!(base * 3 + reveal.len() as u64, o["reveal_weight"].as_u64().unwrap());
@@ -767,6 +1508,153 @@ mod tests {
         let mut m: HashMap<String, Result<Value, String>> = HashMap::new();
         m.insert("ltcnames_claim".into(), Err("invalid .ltc name".into()));
         assert_eq!(check(&Errs(m), n, "name", "bad name").unwrap_err(), "Not a valid name here.");
+    }
+
+    /// The same runestones as the page (ordtx.js, fixture from node; ordtx.js matches a real testnet4 etching)
+    #[test]
+    fn runestones_as_the_browser() {
+        assert_eq!(hex::encode(runestone(Some((152360, 64)), None, &[])), "6a5d0614a8a6091440");
+        assert_eq!(hex::encode(runestone(None, Some(1), &[((152360, 64), 1500, 0)])), "6a5d0a160100a8a60940dc0b00");
+        assert_eq!(hex::encode(runestone(None, None, &[((165961, 4), 123456789012345678901234567, 0)])), "6a5d1300c9900a048797fde482d5bcacf1fbfbb00600");
+        assert_eq!(rune_amount("12.5", 2).unwrap(), 1250);
+        assert_eq!(rune_amount("1000", 0).unwrap(), 1000);
+        assert!(rune_amount("1.5", 0).is_err());
+        assert!(rune_amount("1.", 2).is_err());
+        assert!(rune_amount("-1", 2).is_err());
+        assert_eq!(rune_amount("1000000000", 18).unwrap(), 1_000_000_000_000_000_000_000_000_000);
+    }
+
+    #[test]
+    fn rune_mint_and_send() {
+        let n = net("btctest").unwrap();
+        let a = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx";
+        let mine = "0014751e76e8199196d454941c45d1b3a323f1433bd6";
+        let to = "tb1q6rz28mcfaxtmd6v789l9rrlrusdprr9pqcpvkl";
+        let t = |c: char| c.to_string().repeat(64);
+        let mut m = HashMap::new();
+        m.insert("ord_rune".into(), json!({"id": "152360:64", "mintable": true, "entry": {"spaced_rune": "LUNA•RUNE", "divisibility": 0, "terms": {"amount": 1000}}}));
+        m.insert("ord_outputs_address [\"tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx\",\"cardinal\",null]".into(), json!({"more": false, "outputs": [
+            {"outpoint": format!("{}:1", t('a')), "value": 40_000, "indexed": true, "spent": false, "confirmations": 3, "inscriptions": [], "runes": {}, "script_pubkey": mine}]}));
+        m.insert("ord_outputs_address [\"tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx\",\"runic\",null]".into(), json!({"more": false, "outputs": [
+            {"outpoint": format!("{}:0", t('b')), "value": 10_000, "indexed": true, "spent": false, "confirmations": 3, "inscriptions": [], "runes": {"LUNA•RUNE": {"amount": 2000}}, "script_pubkey": mine},
+            {"outpoint": format!("{}:0", t('c')), "value": 10_000, "indexed": true, "spent": false, "confirmations": 3, "inscriptions": [], "runes": {"OTHER": {"amount": 5}}, "script_pubkey": mine}]}));
+        m.insert("ord_address".into(), json!({"runes_balances": [["LUNA•RUNE", "2000", null], ["OTHER", "5", null]]}));
+        let v = mint_offer(&Fake(m.clone()), n, a, "LUNA•RUNE", 2.0).unwrap();
+        let tx = &v["tx"];
+        assert_eq!(tx["outputs"][0], json!({"value": POSTAGE, "script": mine}));
+        assert_eq!(tx["outputs"].as_array().unwrap().last().unwrap()["script"], "6a5d0614a8a6091440");
+        assert_eq!(tx["inputs"][0]["txid"], t('a'));
+        let sum = |k: &str| tx[k].as_array().unwrap().iter().map(|o| o[if k == "inputs" { "amount" } else { "value" }].as_u64().unwrap()).sum::<u64>();
+        assert_eq!(sum("inputs") - sum("outputs"), tx["fee"].as_u64().unwrap());
+        // send 1500 of 2000: only the LUNA output is spent (not OTHER's), the rest via pointer 1
+        let v = rune_send_offer(&Fake(m.clone()), n, a, "LUNA•RUNE", "1500", to, 2.0).unwrap();
+        let tx = &v["tx"];
+        assert_eq!(tx["inputs"][0]["txid"], t('b'));
+        assert_eq!(tx["inputs"][1]["txid"], t('a'));
+        assert_eq!(tx["inputs"].as_array().unwrap().len(), 2);
+        assert_eq!(tx["outputs"][0]["script"], "0014d0c4a3ef09e997b6e99e397e518fe3e41a118ca1");
+        assert_eq!(tx["outputs"][1], json!({"value": POSTAGE, "script": mine}));
+        assert_eq!(tx["outputs"].as_array().unwrap().last().unwrap()["script"], "6a5d0a160100a8a60940dc0b00");
+        assert!(rune_send_offer(&Fake(m.clone()), n, a, "LUNA•RUNE", "2001", to, 2.0).unwrap_err().contains("You have 2000"));
+        assert!(rune_send_offer(&Fake(m.clone()), n, a, "LUNA•RUNE", "1", "@x", 2.0).unwrap_err().contains("addresses only"));
+        // all of it: no rest output, no pointer
+        let v = rune_send_offer(&Fake(m.clone()), n, a, "LUNA•RUNE", "2000", to, 2.0).unwrap();
+        assert_eq!(v["rest"], false);
+        assert_ne!(v["tx"]["outputs"][1]["value"], json!(POSTAGE));
+        // not mintable
+        let mut nm = m;
+        nm.insert("ord_rune".into(), json!({"id": "1:1", "mintable": false, "entry": {"spaced_rune": "X"}}));
+        assert!(mint_offer(&Fake(nm), n, a, "X", 2.0).unwrap_err().contains("cannot be minted"));
+    }
+
+    #[test]
+    fn rune_names_and_etching_as_ord_and_the_browser() {
+        assert_eq!(rune_number("A").unwrap(), 0);
+        assert_eq!(rune_number("Z").unwrap(), 25);
+        assert_eq!(rune_number("AA").unwrap(), 26);
+        assert_eq!(rune_number("AAAAAAAAAAAAAAAAAAAAAAAAAAA").unwrap(), RUNE_RESERVED);
+        assert!(rune_number("Ab").is_err());
+        assert!(spaced_rune("•AB").is_err());
+        assert!(spaced_rune("AB•").is_err());
+        assert!(spaced_rune("A••B").is_err());
+        // the real testnet4 etching BLOCKRISE•ORBIT•GENESIS (166006:242), byte for byte
+        let (_, rune, spacers) = spaced_rune("BLOCKRISE•ORBIT•GENESIS").unwrap();
+        let e = Etching { rune, spacers, divisibility: 0, symbol: Some('◎'), premine: 21_000_000, terms: None };
+        assert_eq!(hex::encode(etching_runestone(&e)), "6a5d1c020104b08cfc9ba4ef81868f85cb8bff1303804205ce4b06c0de810a");
+        // the same as the page (ordtx.js, fixture etchfix.mjs): number, spacers, commitment, envelope, commit key, runestone
+        let (_, rune, spacers) = spaced_rune("arcade.test.rune").unwrap();
+        assert_eq!((rune, spacers), (4210049218236670228, 544));
+        assert_eq!(hex::encode(rune_commitment(rune)), "1461e84b75196d3a");
+        let x: [u8; 32] = hex::decode("187791b6f712a8ea41c8ecdd0ee77fab3e85263b37e1ec18a3651926b3a6cf27").unwrap().try_into().unwrap();
+        let env = envelope_tags(&x, "text/plain;charset=utf-8", "ARCADE•TEST•RUNE".as_bytes(), &[(13, &rune_commitment(rune))]);
+        assert_eq!(hex::encode(sha(&[&env])), "c556fd1c0af028388b2306d3d4439aba4bb52f12776902720e4c549cbf6cb106");
+        assert_eq!(hex::encode(&commit_of(&x, &env).unwrap().0[2..]), "99627d6ead023c829ca224cdecec64a7c14560070e517800296db9b03f4e00cd");
+        let e = Etching { rune, spacers, divisibility: 2, symbol: Some('A'), premine: 1000, terms: Some((100, 50)) };
+        assert_eq!(hex::encode(etching_runestone(&e)), "6a5d1a02030494c2a1dfd4aec6b63a010203a004054106e8070a640832");
+    }
+
+    #[test]
+    fn etch_commit_wait_reveal() {
+        let n = net("btctest").unwrap();
+        let a = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx";
+        let mine = "0014751e76e8199196d454941c45d1b3a323f1433bd6";
+        let x = "187791b6f712a8ea41c8ecdd0ee77fab3e85263b37e1ec18a3651926b3a6cf27";
+        let spk = "512099627d6ead023c829ca224cdecec64a7c14560070e517800296db9b03f4e00cd";
+        let f = json!({"rune": "ARCADE•TEST•RUNE", "divisibility": "2", "symbol": "A", "premine": "10", "amount": "1", "cap": "50"});
+        let base = || {
+            let mut m: HashMap<String, Value> = HashMap::new();
+            m.insert("ord_status".into(), json!({"height": 1000, "minimum_rune_for_next_block": "NIH"}));
+            m.insert("ord_rune".into(), Value::Null);
+            m.insert("getrawmempool".into(), json!([]));
+            m.insert(format!("ord_outputs_address [\"{a}\",\"cardinal\",null]"), json!({"more": false, "outputs": [
+                {"outpoint": format!("{}:1", "5e".repeat(32)), "value": 60_000, "indexed": true, "spent": false, "confirmations": 9, "inscriptions": [], "runes": {}, "script_pubkey": mine}]}));
+            m
+        };
+        let commit_q = |m: &mut HashMap<String, Value>, outs: Value| {
+            let ca = crate::swaps::bech32_encode("tb", 1, &hex::decode(&spk[4..]).unwrap());
+            m.insert(format!("ord_outputs_address [\"{ca}\",\"any\",null]"), json!({"more": false, "outputs": outs}));
+        };
+        // 1. no commit yet -> commit offer to the right Taproot script
+        let mut m = base();
+        commit_q(&mut m, json!([]));
+        let v = etch_offer(&Fake(m.clone()), n, a, x, &f, 2.0).unwrap();
+        assert_eq!(v["phase"], "commit");
+        assert_eq!(v["tx"]["outputs"][0]["script"], spk);
+        assert_eq!(v["tx"]["outputs"][0]["value"].as_u64().unwrap(), POSTAGE + v["reveal_fee"].as_u64().unwrap());
+        assert_eq!(v["runestone"], "6a5d1a02030494c2a1dfd4aec6b63a010203a004054106e8070a640832");
+        // 2. sent, in the mempool: wait, no second commit
+        remember_commits(&v["tx"], &"77".repeat(32));
+        let mut w = m.clone();
+        w.insert("getrawmempool".into(), json!(["77".repeat(32)]));
+        assert_eq!(etch_offer(&Fake(w), n, a, x, &f, 2.0).unwrap()["phase"], "wait");
+        // 3. in a block, 3 confirmations: wait 3 more
+        let out = |conf: u64| json!([{"outpoint": format!("{}:0", "77".repeat(32)), "value": 12_000, "spent": false, "confirmations": conf, "script_pubkey": spk}]);
+        let mut m3 = base();
+        commit_q(&mut m3, out(3));
+        let v = etch_offer(&Fake(m3), n, a, x, &f, 2.0).unwrap();
+        assert_eq!((v["phase"].as_str().unwrap(), v["blocks_left"].as_u64().unwrap()), ("wait", 3));
+        // 4. 6 confirmations: reveal (commit -> SegWit POSTAGE + runestone)
+        let mut m6 = base();
+        commit_q(&mut m6, out(6));
+        let v = etch_offer(&Fake(m6.clone()), n, a, x, &f, 2.0).unwrap();
+        assert_eq!(v["phase"], "reveal");
+        assert_eq!(v["tx"]["inputs"][0]["txid"], "77".repeat(32));
+        assert_eq!(v["tx"]["outputs"][0], json!({"value": POSTAGE, "script": mine}));
+        assert_eq!(v["tx"]["outputs"][1]["script"], v["runestone"]);
+        // someone etched the name meanwhile
+        m6.insert("ord_rune".into(), json!({"id": "1:1"}));
+        assert!(etch_offer(&Fake(m6), n, a, x, &f, 2.0).unwrap_err().contains("someone else"));
+        // refusals
+        let mut m = base();
+        commit_q(&mut m, json!([]));
+        m.insert("ord_outputs_address".into(), json!({"more": false, "outputs": []}));
+        let g = |k: &str, val: &str| { let mut f2 = f.clone(); f2[k] = json!(val); f2 };
+        assert!(etch_offer(&Fake(m.clone()), n, a, x, &g("rune", "AB"), 2.0).unwrap_err().contains("not open yet"));
+        assert!(etch_offer(&Fake(m.clone()), n, a, x, &g("cap", ""), 2.0).unwrap_err().contains("both"));
+        assert!(etch_offer(&Fake(m.clone()), n, a, x, &g("symbol", "AB"), 2.0).unwrap_err().contains("one character"));
+        assert!(etch_offer(&Fake(m.clone()), n, a, x, &g("divisibility", "39"), 2.0).is_err());
+        m.insert("ord_rune".into(), json!({"id": "1:1"}));
+        assert!(etch_offer(&Fake(m), n, a, x, &f, 2.0).unwrap_err().contains("exists already"));
     }
 
     #[test]

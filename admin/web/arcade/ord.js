@@ -163,7 +163,7 @@ function drawNames(body, d) {
 }
 
 // ------------------------------------------------------------------ Aktionen (rechts)
-const ACTS = [['insc', 'Inscribe'], ['send', 'Send'], ['tok', 'Tokens'], ['name', 'Names'], ['soon', 'More']];
+const ACTS = [['insc', 'Inscribe'], ['send', 'Send'], ['tok', 'Tokens'], ['name', 'Names'], ['rune', 'Runes'], ['rec', 'Recover']];
 const act = { k: 'insc', pending: null, sendId: '', el: null };   // pending: {offer, signed commit/reveal, content} bis der Reveal durch ist
 
 export function actionsPane(el) {
@@ -178,7 +178,8 @@ export function actionsPane(el) {
   else if (act.k === 'send') drawSend(body, a.address);
   else if (act.k === 'tok') drawTokenAct(body, a.address);
   else if (act.k === 'name') drawNameAct(body, a.address);
-  else body.innerHTML = '<p class="muted">Runes follow next.</p>';
+  else if (act.k === 'rec') drawRecover(body, a.address);
+  else drawRuneAct(body, a.address);
 }
 
 function b64(bytes) {
@@ -251,15 +252,21 @@ export function checkAndSign(o, k, ctype, body) {
   const commit = T.commitFor(k.tap.priv, ctype, body);
   const spk = T.hex(commit.scriptPubKey);
   const c = o.commit, r = o.reveal;
-  if (!c.inputs.every((i) => i.script === k.segScript)) throw new Error('The box offered coins that are not on your SegWit address – nothing signed.');
-  if (c.outputs[0]?.script !== spk) throw new Error('The commit address of the box does not match your key and content – nothing signed.');
-  if (c.outputs.slice(1).some((x) => x.script !== k.segScript) || c.outputs.length > 2) throw new Error('The commit pays somewhere else – nothing signed.');
   const asTx = (t) => ({ version: t.version, locktime: t.locktime, inputs: t.inputs.map((i) => ({ txid: i.txid, vout: i.vout, sequence: i.sequence })), outputs: t.outputs.map((x) => ({ value: x.value, script: T.unhex(x.script) })) });
-  const ctx = asTx(c);
-  if (T.txid(ctx) !== o.commit_txid || r.inputs.length !== 1 || r.inputs[0].txid !== o.commit_txid || r.inputs[0].vout !== 0) throw new Error('The reveal does not spend this commit – nothing signed.');
-  if (r.inputs[0].amount !== c.outputs[0].value || r.inputs[0].script !== spk) throw new Error('The reveal input does not match the commit – nothing signed.');
+  let commitSigned = null;
+  if (o.phase === 'reveal') {
+    // a commit for this content waits already (found by the box at our own commit address): only the reveal
+    if (r.inputs.length !== 1 || r.inputs[0].script !== spk) throw new Error('The reveal does not spend your commit for this content – nothing signed.');
+  } else {
+    if (!c.inputs.every((i) => i.script === k.segScript)) throw new Error('The box offered coins that are not on your SegWit address – nothing signed.');
+    if (c.outputs[0]?.script !== spk) throw new Error('The commit address of the box does not match your key and content – nothing signed.');
+    if (c.outputs.slice(1).some((x) => x.script !== k.segScript) || c.outputs.length > 2) throw new Error('The commit pays somewhere else – nothing signed.');
+    const ctx = asTx(c);
+    if (T.txid(ctx) !== o.commit_txid || r.inputs.length !== 1 || r.inputs[0].txid !== o.commit_txid || r.inputs[0].vout !== 0) throw new Error('The reveal does not spend this commit – nothing signed.');
+    if (r.inputs[0].amount !== c.outputs[0].value || r.inputs[0].script !== spk) throw new Error('The reveal input does not match the commit – nothing signed.');
+    commitSigned = W.signMeasured(c, k.seg, 'native');
+  }
   if (r.outputs.length !== 1 || r.outputs[0].script !== k.segScript) throw new Error('The reveal does not go to your SegWit address – nothing signed.');
-  const commitSigned = W.signMeasured(c, k.seg, 'native');
   const rtx = asTx(r);
   const msg = T.sighash(rtx, 0, [{ value: r.inputs[0].amount, script: commit.scriptPubKey }], 0, commit.leaf);
   rtx.inputs[0].witness = [T.signSchnorr(msg, k.tap.priv), commit.script, commit.control];
@@ -281,6 +288,15 @@ async function inscribe(box, res, addr, ctype, body, rate, unit) {
     const s = checkAndSign(o, k, ctype, body);
     X.msg(box, '', 'muted');
     const coin = (v) => `${(v / 1e8).toFixed(8)} ${unit}`;
+    if (o.phase === 'reveal') {
+      const lines = [['What', `${ctype}, ${body.length.toLocaleString('en-GB')} bytes`], ['To', `${addr} (Native SegWit)`],
+        ['Commit', `already there (${String(o.commit_txid).slice(0, 16)}…) – only the reveal is sent`], ['Reveal fee', coin(o.reveal.fee)],
+        ['Inscription output', `${coin(o.postage)} (stays yours)`], ['Inscription', o.inscription_id]];
+      if (!await X.confirmCard(box, 'Finish this inscription?', lines, 'Sign and send')) { X.msg(box, 'Cancelled.', 'muted'); return; }
+      act.pending = { o, s, chain: X.chain(), ctype, size: body.length, commitSent: o.commit_txid };
+      await sendReveal(res);
+      return;
+    }
     const total = o.commit.fee + o.reveal.fee + o.postage;
     const lines = [['What', `${ctype}, ${body.length.toLocaleString('en-GB')} bytes`], ['To', `${addr} (Native SegWit)`],
       ['Reveal size', `${s.reveal.weight.toLocaleString('en-GB')} WU of ${T.MAX_STANDARD_TX_WEIGHT.toLocaleString('en-GB')} (${o.reveal_vsize} vByte)`],
@@ -530,5 +546,295 @@ function drawNameAct(box, addr) {
       box.querySelector('#dpreview').textContent = `Inscription text: ${text} – free right now; the first one in a block wins.`;
       await inscribe(box, box.querySelector('#dres'), addr, TEXT, new TextEncoder().encode(text), rate, st.data?.unit || '');
     } catch (err) { X.msg(box, err.message); }
+  };
+}
+
+// ------------------------------------------------------------------ Runes: mint and send (one transaction each)
+/** "12.5" with `div` places -> BigInt in the rune's smallest unit, or throws */
+export function runeUnits(s, div) {
+  const t = String(s).trim();
+  if (!/^\d+(\.\d+)?$/.test(t)) throw new Error('Amounts are digits with an optional decimal point.');
+  const [i, f = ''] = t.split('.');
+  if (f.length > div) throw new Error(`This rune has ${div} decimal places.`);
+  return BigInt(i + f.padEnd(div, '0'));
+}
+const idOf = (s) => { const [b, t] = String(s).split(':'); if (!/^\d+$/.test(b || '') || !/^\d+$/.test(t || '')) throw new Error('rune id'); return { block: BigInt(b), tx: BigInt(t) }; };
+
+/** Mint: checks the box's offer (own inputs, output 0 = own POSTAGE, runestone = mint of this id) and signs */
+export function checkMint(o, k, id) {
+  const tx = o.tx, outs = tx.outputs;
+  if (!tx.inputs.every((i) => i.script === k.segScript)) throw new Error('The box offered coins that are not on your SegWit address – nothing signed.');
+  const want = T.hex(T.runestone({ mint: idOf(id) }));
+  if (outs[outs.length - 1]?.script !== want || outs[outs.length - 1].value !== 0) throw new Error('The runestone of the box is not a mint of this rune – nothing signed.');
+  if (outs[0]?.script !== k.segScript || !outs.slice(0, -1).every((x) => x.script === k.segScript)) throw new Error('The minted runes or the change do not stay with you – nothing signed.');
+  return W.signMeasured(tx, k.seg, 'native');
+}
+
+/** Send: output 0 = the typed address, runestone = edict(id, amount -> 0) (+ pointer 1 to an own output), rest own */
+export function checkRuneSend(o, k, c, id, units, to) {
+  const tx = o.tx, outs = tx.outputs;
+  if (!tx.inputs.every((i) => i.script === k.segScript)) throw new Error('The box offered coins that are not on your SegWit address – nothing signed.');
+  if (outs[0]?.script !== T.scriptOf(c, to)) throw new Error('Output 0 does not go to the address you typed – nothing signed.');
+  const { block, tx: n } = idOf(id);
+  const want = T.hex(T.runestone({ edicts: [{ block, tx: n, amount: units, output: 0 }], ...(o.rest ? { pointer: 1 } : {}) }));
+  if (outs[outs.length - 1]?.script !== want || outs[outs.length - 1].value !== 0) throw new Error('The runestone of the box does not send exactly this amount – nothing signed.');
+  if (o.rest && outs[1]?.script !== k.segScript) throw new Error('The rest of your runes would not come back to you – nothing signed.');
+  if (!outs.slice(1, -1).every((x) => x.script === k.segScript)) throw new Error('The change does not come back to you – nothing signed.');
+  return W.signMeasured(tx, k.seg, 'native');
+}
+
+function drawRuneAct(box, addr) {
+  if (!act.runeOp) act.runeOp = 'mint';
+  const mine = st.data?.runes || [];
+  const min = textForm(box, 'Runes are fungible tokens in a transaction’s runestone. <b>Mint</b> takes one portion of an open rune; <b>send</b> moves an amount of yours to an address (the rest stays with you). Each rune output holds a small amount of coins of its own.',
+    `<label class="ocheck"><input type="radio" name="drop" value="mint"${act.runeOp === 'mint' ? ' checked' : ''}> Mint</label>
+    <label class="ocheck"><input type="radio" name="drop" value="send"${act.runeOp === 'send' ? ' checked' : ''}> Send</label>
+    <label class="ocheck"><input type="radio" name="drop" value="etch"${act.runeOp === 'etch' ? ' checked' : ''}> Etch (create a rune)</label>
+    <label for="drname">Rune (name or id)</label><input id="drname" autocapitalize="characters" spellcheck="false" list="drlist"><datalist id="drlist">${mine.map((r) => `<option value="${e(r[0])}">`).join('')}</datalist>
+    <div id="drsend"><label for="dramt">Amount</label><input id="dramt" inputmode="decimal"><label for="drto">To (address)</label><input id="drto" autocapitalize="none" spellcheck="false"></div>
+    <div id="dretch"><p class="muted small">Name: letters A–Z, • or . between words. Etching takes two steps: a commit now, the reveal after 6 blocks (this form finds the commit again by the name – nothing is stored).</p>
+    <label for="drdiv">Decimals (0–38)</label><input id="drdiv" inputmode="numeric" value="0"><label for="drsym">Symbol (one character, optional)</label><input id="drsym" maxlength="2">
+    <label for="drpre">Premine (to you)</label><input id="drpre" inputmode="decimal"><label for="drper">Open minting: amount per mint</label><input id="drper" inputmode="decimal"><label for="drcap">Open minting: number of mints (cap)</label><input id="drcap" inputmode="numeric"></div>`,
+  'Check …');
+  const sync = () => {
+    act.runeOp = box.querySelector('input[name="drop"]:checked').value;
+    box.querySelector('#drsend').classList.toggle('hidden', act.runeOp !== 'send');
+    box.querySelector('#dretch').classList.toggle('hidden', act.runeOp !== 'etch');
+    box.querySelector('#dgo').textContent = act.runeOp === 'etch' ? 'Check / continue …' : 'Check …';
+  };
+  box.querySelectorAll('input[name="drop"]').forEach((r) => { r.onchange = sync; }); sync();
+  box.querySelector('#dgo').onclick = () => (act.runeOp === 'etch' ? etchGo(box, addr, min) : runeGo(box, addr, min));
+}
+
+async function runeGo(box, addr, min) {
+  const res = box.querySelector('#dres'), btn = box.querySelector('#dgo');
+  try {
+    const name = box.querySelector('#drname').value.trim();
+    if (!name) throw new Error('Please give the rune.');
+    const rate = rateOf(box, 'dfee', min());
+    const op = act.runeOp;
+    let to = '', amountText = '';
+    if (op === 'send') {
+      to = box.querySelector('#drto').value.trim();
+      amountText = box.querySelector('#dramt').value.trim();
+      if (!to) throw new Error('Please give the recipient\'s address.');
+      if (to.startsWith('@')) throw new Error('Runes go to addresses only (no @name).');
+      T.scriptOf(X.cp(), to);
+    }
+    X.setBusy(true); btn.disabled = true; res.innerHTML = '';
+    X.msg(box, 'Asking the index …', 'wait');
+    const info = await api('check', { kind: 'rune', key: name });
+    const ent = info.entry || {}, div = Number(ent.divisibility || 0), sym = ent.symbol && ent.symbol !== '\u0000' ? ent.symbol : '';
+    if (op === 'mint' && info.mintable !== true) throw new Error(`${ent.spaced_rune || name} cannot be minted now.`);
+    const units = op === 'send' ? runeUnits(amountText, div) : 0n;
+    if (op === 'send' && units === 0n) throw new Error('The amount must be above 0.');
+    if (!await X.unlock(box, 'To sign, I need your password (it signs the transaction):')) return;
+    const k = keys();
+    if (k.segAddr !== addr) throw new Error('This address does not match your words – nothing sent.');
+    X.msg(box, 'The box builds the transaction …', 'wait');
+    const coin = (v) => `${(v / 1e8).toFixed(8)} ${st.data?.unit || ''}`;
+    let o, signed, lines, title;
+    if (op === 'mint') {
+      o = await api('rune_mint', { address: addr, rune: info.id, rate });
+      if (o.id !== info.id) throw new Error('The box offered another rune – nothing signed.');
+      signed = checkMint(o, k, info.id);
+      const per = fmtRune(ent.terms?.amount, div);
+      title = 'Mint rune?';
+      lines = [['Rune', `${ent.spaced_rune} ${sym} (${info.id})`], ['You get', `${per} ${ent.spaced_rune}`], ['To', `${addr} (Native SegWit)`],
+        ['Rune output', `${coin(o.postage)} (stays yours, carries the runes)`], ['Fee', `${coin(o.tx.fee)} (${signed.vsize} vByte)`]];
+    } else {
+      o = await api('rune_send', { address: addr, rune: info.id, amount: amountText, to, rate });
+      if (o.id !== info.id || o.amount !== units.toString()) throw new Error('The box offered another rune or amount – nothing signed.');
+      signed = checkRuneSend(o, k, X.cp(), info.id, units, to);
+      title = 'Send runes?';
+      lines = [['Rune', `${ent.spaced_rune} ${sym} (${info.id})`], ['Amount', `${amountText} ${ent.spaced_rune}`], ['To', to],
+        ['Coins along', `${coin(o.postage)} to the recipient${o.rest ? `, ${coin(o.postage)} with your rest` : ''}`], ['Fee', `${coin(o.tx.fee)} (${signed.vsize} vByte)`]];
+    }
+    X.msg(box, '', 'muted');
+    if (!await X.confirmCard(box, title, lines, 'Sign and send')) { X.msg(box, 'Cancelled.', 'muted'); return; }
+    const r = await api('send', { offer: o.offer, hex: signed.hex });
+    const link = X.txLink(X.chain(), r.txid);
+    res.innerHTML = `<p class="msg ok">Sent – waiting for the next block. ${link ? `<a href="${e(link)}" target="_blank" rel="noopener noreferrer" class="mono">${e(String(r.txid).slice(0, 16))}…</a>` : `<span class="mono">${e(r.txid)}</span>`}</p>`;
+    X.toast(`${op === 'mint' ? 'Mint' : 'Runes'} sent – waiting for the next block.`);
+    st.data = null;
+  } catch (err) { X.msg(box, err.message); X.toast(err.message, 'err'); } finally { X.setBusy(false); btn.disabled = false; }
+}
+
+/** Smallest units -> text with `div` places (display only; a JSON number above 2^53 is shown as the index sent it) */
+export function fmtRune(v, div) {
+  if (v == null) return '?';
+  const s = String(v);
+  if (!/^\d+$/.test(s)) return s;
+  if (!div) return s;
+  const p = s.padStart(div + 1, '0');
+  const f = p.slice(-div).replace(/0+$/, '');
+  return f ? `${p.slice(0, -div)}.${f}` : p.slice(0, -div);
+}
+
+// ------------------------------------------------------------------ Runes: etch (commit, 6 blocks, reveal)
+/** The form as the box reads it, plus what the page computes itself (spaced name, commitment, runestone) */
+export function etchPlan(f) {
+  const text = String(f.rune || '').trim().toUpperCase();
+  if (!text) throw new Error('Please give a name.');
+  const s = T.spacedRune(text);
+  if (!/^[A-Z]+$/.test(s.name)) throw new Error('Rune names are letters A–Z (spacers • or . between them).');
+  let spaced = '';
+  [...s.name].forEach((c, i) => { spaced += c; if (s.spacers & (1 << i)) spaced += '•'; });
+  const div = f.divisibility === '' || f.divisibility == null ? 0 : Number(f.divisibility);
+  if (!(Number.isInteger(div) && div >= 0 && div <= 38)) throw new Error('Decimals: 0 to 38');
+  const sym = String(f.symbol || '').trim();
+  if ([...sym].length > 1) throw new Error('The symbol is one character.');
+  const u = (v, d) => (String(v || '').trim() ? runeUnits(v, d) : 0n);
+  const premine = u(f.premine, div), amount = u(f.amount, div), cap = u(f.cap, 0);
+  if ((amount > 0n) !== (cap > 0n)) throw new Error('Open minting needs both: an amount per mint and a number of mints (cap).');
+  if (premine === 0n && amount === 0n) throw new Error('Without premine and without open minting there would be nothing of this rune.');
+  const etching = { rune: s.rune, spacers: s.spacers, divisibility: div, symbol: sym || undefined, premine, ...(amount > 0n ? { terms: { amount, cap } } : {}) };
+  return { spaced, rune: s.rune, body: new TextEncoder().encode(spaced), commitment: T.runeCommitment(s.rune), stone: T.hex(T.runestone({ etching })) };
+}
+
+/** Commit: own inputs, output 0 = our own commit script for this name, rest own. Reveal: that commit -> own POSTAGE + our runestone */
+export function checkEtch(o, k, plan) {
+  const commit = T.commitFor(k.tap.priv, 'text/plain;charset=utf-8', plan.body, [[13, plan.commitment]]);
+  const spk = T.hex(commit.scriptPubKey);
+  if (o.commit_script !== spk || o.runestone !== plan.stone || o.rune !== plan.spaced) throw new Error('The box computed another commit or runestone – nothing signed.');
+  const tx = o.tx;
+  if (o.phase === 'commit') {
+    if (!tx.inputs.every((i) => i.script === k.segScript)) throw new Error('The box offered coins that are not on your SegWit address – nothing signed.');
+    if (tx.outputs[0]?.script !== spk || tx.outputs.length > 2 || tx.outputs.slice(1).some((x) => x.script !== k.segScript)) throw new Error('The commit pays somewhere else – nothing signed.');
+    return W.signMeasured(tx, k.seg, 'native');
+  }
+  if (tx.inputs.length !== 1 || tx.inputs[0].script !== spk) throw new Error('The reveal does not spend this commit – nothing signed.');
+  if (tx.outputs.length !== 2 || tx.outputs[0].script !== k.segScript || tx.outputs[1].script !== plan.stone || tx.outputs[1].value !== 0) throw new Error('The reveal does not pay to you with this runestone – nothing signed.');
+  const rtx = { version: tx.version, locktime: tx.locktime, inputs: [{ txid: tx.inputs[0].txid, vout: tx.inputs[0].vout, sequence: tx.inputs[0].sequence }], outputs: tx.outputs.map((x) => ({ value: x.value, script: T.unhex(x.script) })) };
+  const msg = T.sighash(rtx, 0, [{ value: tx.inputs[0].amount, script: commit.scriptPubKey }], 0, commit.leaf);
+  rtx.inputs[0].witness = [T.signSchnorr(msg, k.tap.priv), commit.script, commit.control];
+  const w = T.weight(rtx);
+  if (w > T.MAX_STANDARD_TX_WEIGHT) throw new Error('The reveal is too large – nothing signed.');
+  return { hex: T.hex(T.serialize(rtx)), vsize: Math.ceil(w / 4), txid: T.txid(rtx) };
+}
+
+async function etchGo(box, addr, min) {
+  const res = box.querySelector('#dres'), btn = box.querySelector('#dgo');
+  try {
+    const v = (id) => box.querySelector(id).value;
+    const form = { rune: v('#drname'), divisibility: v('#drdiv').trim(), symbol: v('#drsym'), premine: v('#drpre'), amount: v('#drper'), cap: v('#drcap') };
+    const plan = etchPlan(form);
+    const rate = rateOf(box, 'dfee', min());
+    X.setBusy(true); btn.disabled = true; res.innerHTML = '';
+    if (!await X.unlock(box, 'To sign, I need your password (it signs the transaction):')) return;
+    const k = keys();
+    if (k.segAddr !== addr) throw new Error('This address does not match your words – nothing sent.');
+    X.msg(box, 'Asking the box …', 'wait');
+    const o = await api('etch', { address: addr, x: T.hex(T.xonly(k.tap.priv).x), ...form, rate });
+    const coin = (n) => `${(n / 1e8).toFixed(8)} ${o.unit}`;
+    if (o.phase === 'wait') {
+      X.msg(box, '', 'muted');
+      res.innerHTML = `<p class="msg wait">The commit for ${e(o.rune)} is sent (<span class="mono">${e(String(o.commit_txid).slice(0, 16))}…</span>): ${o.confirmations} of 6 blocks – about ${o.blocks_left} more. Then press “Check / continue” again (also after a reload: same name).</p>`;
+      return;
+    }
+    const signed = checkEtch(o, k, plan);
+    X.msg(box, '', 'muted');
+    const terms = form.amount.trim() ? `${form.amount.trim()} per mint, ${form.cap.trim()} mints` : 'none (fixed supply)';
+    const lines = [['Rune', `${o.rune}${form.symbol.trim() ? ` ${form.symbol.trim()}` : ''}`], ['Decimals', String(form.divisibility || 0)], ['Premine to you', form.premine.trim() || '0'], ['Open minting', terms]];
+    let title;
+    if (o.phase === 'commit') {
+      title = 'Etch – step 1 of 2: commit?';
+      lines.push(['Commit', `${coin(o.tx.outputs[0].value)} (pays the reveal later; stays recoverable)`], ['Commit fee', `${coin(o.tx.fee)} (${signed.vsize} vByte)`], ['Then', 'wait 6 blocks, then step 2 (reveal) with this form']);
+    } else {
+      title = 'Etch – step 2 of 2: reveal?';
+      lines.push(['Commit', `${o.confirmations} blocks old`], ['Reveal fee', coin(o.tx.fee)], ['Rune output', `${coin(o.postage)} to ${addr} (premine + the name inscription)`]);
+    }
+    if (!await X.confirmCard(box, title, lines, 'Sign and send')) { X.msg(box, 'Cancelled.', 'muted'); return; }
+    const r = await api('send', { offer: o.offer, hex: signed.hex });
+    const link = X.txLink(X.chain(), r.txid);
+    const txl = link ? `<a href="${e(link)}" target="_blank" rel="noopener noreferrer" class="mono">${e(String(r.txid).slice(0, 16))}…</a>` : `<span class="mono">${e(r.txid)}</span>`;
+    res.innerHTML = o.phase === 'commit'
+      ? `<p class="msg wait">Commit sent ${txl}. In 6 blocks press “Check / continue” again with the same name for step 2.</p>`
+      : `<p class="msg ok">Etching sent ${txl} – ${e(o.rune)} exists after the next block.</p>`;
+    X.toast(o.phase === 'commit' ? 'Commit sent – step 2 after 6 blocks.' : 'Etching sent – waiting for the next block.');
+    st.data = null;
+  } catch (err) { X.msg(box, err.message); X.toast(err.message, 'err'); } finally { X.setBusy(false); btn.disabled = false; }
+}
+
+// ------------------------------------------------------------------ Recover: coins on Taproot back to SegWit
+/** The Taproot script of what is recovered, computed here from the words: {spk, root} (root: null = BIP86 key path) */
+export function recoverTarget(k, kind, f) {
+  if (kind === 'key') return { spk: `5120${T.hex(T.tweak(T.xonly(k.tap.priv).x).x)}`, root: null };
+  let commit;
+  if (kind === 'inscribe') commit = T.commitFor(k.tap.priv, f.content_type, f.body);
+  else if (kind === 'etch') { const p = etchPlan({ rune: f.rune, premine: '1' }); commit = T.commitFor(k.tap.priv, 'text/plain;charset=utf-8', p.body, [[13, p.commitment]]); }
+  else throw new Error('unknown kind');
+  return { spk: T.hex(commit.scriptPubKey), root: commit.leaf };
+}
+
+/** Checks the box's offer (every input = our Taproot script, one output = our SegWit address) and signs by the key path */
+export function checkRecover(o, k, target) {
+  const tx = o.tx;
+  if (o.script !== target.spk || !tx.inputs.length || !tx.inputs.every((i) => i.script === target.spk)) throw new Error('The box offered other coins than those of your Taproot address – nothing signed.');
+  if (tx.outputs.length !== 1 || tx.outputs[0].script !== k.segScript) throw new Error('The coins would not come back to your SegWit address – nothing signed.');
+  const rtx = { version: tx.version, locktime: tx.locktime, inputs: tx.inputs.map((i) => ({ txid: i.txid, vout: i.vout, sequence: i.sequence })), outputs: tx.outputs.map((x) => ({ value: x.value, script: T.unhex(x.script) })) };
+  const prev = tx.inputs.map((i) => ({ value: i.amount, script: T.unhex(i.script) }));
+  const priv = T.tweakPriv(k.tap.priv, target.root);
+  rtx.inputs.forEach((inp, i) => { inp.witness = [T.signSchnorr(T.sighash(rtx, i, prev, 0, null), priv)]; });
+  const w = T.weight(rtx);
+  return { hex: T.hex(T.serialize(rtx)), vsize: Math.ceil(w / 4), txid: T.txid(rtx) };
+}
+
+function drawRecover(box, addr) {
+  if (!act.recKind) act.recKind = 'key';
+  const min = textForm(box, 'Brings coins that sit on Taproot back to your SegWit address. Taproot is only used in the background: <b>Background address</b> = coins sent to your hidden Taproot address; <b>Unfinished inscription</b> = a commit whose reveal never came (give the same content: “Inscribe” with it finishes it instead); <b>Rune commit</b> = an etching commit whose name was taken.',
+    `<label class="ocheck"><input type="radio" name="drk" value="key"${act.recKind === 'key' ? ' checked' : ''}> Background Taproot address</label>
+    <label class="ocheck"><input type="radio" name="drk" value="inscribe"${act.recKind === 'inscribe' ? ' checked' : ''}> Unfinished inscription</label>
+    <label class="ocheck"><input type="radio" name="drk" value="etch"${act.recKind === 'etch' ? ' checked' : ''}> Rune commit</label>
+    <div id="drcins"><label class="ocheck"><input type="radio" name="drck" value="text" checked> Text</label><label class="ocheck"><input type="radio" name="drck" value="file"> File</label>
+    <div id="drctext"><label for="drct">Text (exactly as inscribed)</label><textarea id="drct" rows="3" spellcheck="false"></textarea></div>
+    <div id="drcfile" class="hidden"><label for="drcf">File</label><input type="file" id="drcf"></div>
+    <label for="drctype">Content type</label><input id="drctype" autocapitalize="none" spellcheck="false" value="text/plain;charset=utf-8"></div>
+    <div id="drcetch"><label for="drcrune">Rune name (as for the etching)</label><input id="drcrune" autocapitalize="characters" spellcheck="false"></div>`, 'Look and bring back …');
+  const ck = () => box.querySelector('input[name="drck"]:checked').value;
+  const sync = () => {
+    act.recKind = box.querySelector('input[name="drk"]:checked').value;
+    box.querySelector('#drcins').classList.toggle('hidden', act.recKind !== 'inscribe');
+    box.querySelector('#drcetch').classList.toggle('hidden', act.recKind !== 'etch');
+    box.querySelector('#drctext').classList.toggle('hidden', ck() !== 'text');
+    box.querySelector('#drcfile').classList.toggle('hidden', ck() !== 'file');
+  };
+  box.querySelectorAll('input[name="drk"], input[name="drck"]').forEach((r) => { r.onchange = sync; }); sync();
+  box.querySelector('#drcf').onchange = (ev) => { const f = ev.target.files?.[0]; if (f?.type) box.querySelector('#drctype').value = f.type; };
+  box.querySelector('#dgo').onclick = async () => {
+    const res = box.querySelector('#dres'), btn = box.querySelector('#dgo');
+    try {
+      const kind = act.recKind;
+      const f = {};
+      if (kind === 'inscribe') {
+        f.content_type = box.querySelector('#drctype').value.trim();
+        if (ck() === 'text') f.body = new TextEncoder().encode(box.querySelector('#drct').value);
+        else { const file = box.querySelector('#drcf').files?.[0]; if (!file) throw new Error('Please choose the file.'); f.body = new Uint8Array(await file.arrayBuffer()); }
+        if (!f.body.length || !f.content_type) throw new Error('The same content type and content as for the inscription, please.');
+      }
+      if (kind === 'etch') { f.rune = box.querySelector('#drcrune').value; etchPlan({ rune: f.rune, premine: '1' }); }
+      const rate = rateOf(box, 'dfee', min());
+      X.setBusy(true); btn.disabled = true; res.innerHTML = '';
+      if (!await X.unlock(box, 'To compute your Taproot address and sign, I need your password:')) return;
+      const k = keys();
+      if (k.segAddr !== addr) throw new Error('This address does not match your words – nothing sent.');
+      const target = recoverTarget(k, kind, f);
+      X.msg(box, 'Asking the box …', 'wait');
+      const o = await api('recover', { address: addr, x: T.hex(T.xonly(k.tap.priv).x), kind, content_type: f.content_type || '', body: f.body ? b64(f.body) : '', rune: f.rune || '', rate });
+      X.msg(box, '', 'muted');
+      const coin = (n) => `${(n / 1e8).toFixed(8)} ${o.unit}`;
+      if (!o.found) { res.innerHTML = `<p class="msg ok">Nothing on this Taproot address (<span class="mono brk">${e(o.taproot_address)}</span>) – nothing to bring back.</p>`; return; }
+      if (o.too_little) { res.innerHTML = `<p class="msg wait">${coin(o.total)} there – too little to pay the fee for bringing it back.</p>`; return; }
+      const s = checkRecover(o, k, target);
+      const lines = [['From', `${o.taproot_address} (Taproot, background)`], ['Outputs', String(o.found)], ['Back to', `${addr} (Native SegWit)`],
+        ['Amount', coin(o.tx.outputs[0].value)], ['Fee', `${coin(o.tx.fee)} (${s.vsize} vByte)`],
+        ...(o.carried ? [['Carried along', `${o.carried} output${o.carried === 1 ? '' : 's'} with inscriptions or runes – they come to your SegWit address too`]] : [])];
+      if (!await X.confirmCard(box, 'Bring back to SegWit?', lines, 'Sign and send')) { X.msg(box, 'Cancelled.', 'muted'); return; }
+      const r = await api('send', { offer: o.offer, hex: s.hex });
+      const link = X.txLink(X.chain(), r.txid);
+      res.innerHTML = `<p class="msg ok">Sent back to SegWit – waiting for the next block. ${link ? `<a href="${e(link)}" target="_blank" rel="noopener noreferrer" class="mono">${e(String(r.txid).slice(0, 16))}…</a>` : `<span class="mono">${e(r.txid)}</span>`}</p>`;
+      X.toast('Coins sent back to SegWit – waiting for the next block.');
+      st.data = null;
+    } catch (err) { X.msg(box, err.message); X.toast(err.message, 'err'); } finally { X.setBusy(false); btn.disabled = false; }
   };
 }
