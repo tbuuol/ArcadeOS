@@ -1,0 +1,33 @@
+#!/bin/sh
+#
+# Merge-Miner-Waechter (Admin, Reiter "Miner"): startet beim Boot NUR den Waechter switch.sh, nie den Miner selbst.
+# Der Waechter startet den Miner erst, wenn der Admin ihn fuer DIESEN Systemstart einschaltet
+# (/state/arcade/miner.on = boot_id; nach jedem Reboot also aus - Miner default off, Nutzer 2026-12-12).
+# Waechter und Miner sind geraetespezifisch: /state/build/alpine/work/mergemine (switch.sh, run.sh, stop.sh).
+# Fehlt switch.sh, tut dieses Skript nichts. Beim Beenden: Waechter aus, ein laufender Miner wird sauber beendet.
+#
+
+NAME=mergemine
+D=/state/build/alpine/work/mergemine
+PID=/run/$NAME-switch.pid
+
+start() {
+	printf "Starting $NAME watcher: "
+	[ -f $D/switch.sh ] || { echo "nicht eingerichtet ($D/switch.sh)"; return 0; }
+	start-stop-daemon -S -b -m -p $PID -d $D -x /bin/sh -- $D/switch.sh && echo "OK" || echo "FAIL"
+}
+
+stop() {
+	printf "Stopping $NAME watcher: "
+	start-stop-daemon -K -q -p $PID
+	rm -f $PID
+	# ein laufender Miner (nur genau seine Prozesse, stop.sh) - vor chaind beenden
+	[ -f $D/stop.sh ] && pgrep -f "mine.py Q" >/dev/null && (cd $D && /bin/sh ./stop.sh >/dev/null)
+	echo "OK"
+}
+
+case "$1" in
+	start|stop) "$1";;
+	restart|reload) stop; start;;
+	*) echo "Usage: $0 {start|stop|restart|reload}"; exit 1;;
+esac
