@@ -5,7 +5,8 @@
 
 Syfy-UI (https://github.com/tbuuol/Syfy-UI) ist seit 2026-12-12 selbst die Monitor-Seite (Englisch, Layout 1920,
 3D-Stadt); es liest status.json wie auf dem Geraet. Nur die Repo-Fassung hat den Demo-Teil (demoTick), der eine feste
-status.json mit "demo": true weiterlaufen laesst: der wird hier entfernt. Dazu kommt lib/ (three.js-Bundle + Lizenz).
+status.json mit "demo": true weiterlaufen laesst: der wird hier entfernt. Dazu kommen lib/ (three.js-Bundle + Lizenz)
+und fonts/ (Schriften + OFL-Texte): die Seite laedt nichts von aussen.
 Ergebnis = die Seite, die auf dem Geraet laeuft (/state/web/monitor), Byte fuer Byte.
 """
 import os
@@ -42,8 +43,12 @@ for left in ("demoTick", "demoBase"):
     if left in s:
         sys.exit(f"Demo-Rest gefunden: {left}")
 
-os.makedirs(os.path.join(dst, "lib"), exist_ok=True)
+for ext in ("googleapis", "gstatic", "https://"):
+    if ext in s:
+        sys.exit(f"Seite laedt etwas von aussen ({ext}): alles muss lokal liegen")
 open(os.path.join(dst, "index.html"), "w", encoding="utf-8").write(s)
-for f in ("three-lite.min.js", "three-LICENSE.txt"):
-    shutil.copyfile(os.path.join(src, "lib", f), os.path.join(dst, "lib", f))
+# Ordner lib/ und fonts/ genau wie in Syfy-UI (alte Dateien darin weg)
+for d in ("lib", "fonts"):
+    shutil.rmtree(os.path.join(dst, d), ignore_errors=True)
+    shutil.copytree(os.path.join(src, d), os.path.join(dst, d))
 print("ok", len(s.encode()))
