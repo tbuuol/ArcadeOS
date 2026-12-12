@@ -380,6 +380,7 @@ h1 em { font-style:normal; color:var(--pri); }
 .sector.ix::after { content:""; position:absolute; left:0; bottom:0; height:2px; width:var(--ix, 0%); background:var(--acc); box-shadow:0 0 6px var(--acc); pointer-events:none; }
 .sector.ix.ixb::after { animation:ixp 1.8s ease-in-out infinite; }
 /* eigene Indizes (txindex, Omni, Ord; 2026-12-11): je aufholendem Index ein duenner Strich ueber dem Index-Strich */
+.sector:has(.ixs) { padding-bottom:calc(.42em + 8px); }
 .sector .ixs { position:absolute; left:0; right:0; bottom:3px; display:flex; flex-direction:column-reverse; gap:1px; pointer-events:none; }
 .sector .ixs i { display:block; height:1px; width:var(--p, 0%); background:var(--acc); opacity:.75; }
 @keyframes ixp { 50% { opacity:.4; } }
@@ -522,18 +523,21 @@ h1 em { font-style:normal; color:var(--pri); }
 .frame-under .fill { fill:rgba(var(--pri-rgb), .035); }
 .frame-over .ed { fill:none; stroke:rgba(var(--pri-rgb), .30); stroke-width:1; }
 .frame-over .dg { fill:none; stroke:rgba(var(--pri-rgb), .48); stroke-width:1.2; filter:drop-shadow(0 0 2px rgba(var(--pri-rgb), .35)); }  /* Schraegen nur etwas heller als die Kanten */
+/* Massstab k (2026-12-12): 1 ab 1800x900, darunter kleiner (min(Breite/1800, Hoehe/900), nicht unter .6); setzt draw() */
+:root { --k:1; }
+html.e1 { font-size:calc(16px * var(--k)); }
 .e1 .app { gap:4px; padding:6px; }
 .e1 .panel { box-shadow:inset 0 0 42px rgba(var(--pri-rgb), .06); }
 .e1 .panel::before, .e1 .panel::after { display:none; }
-.e1 .top { padding:6px 20px 24px; margin-bottom:-16px; }  /* 16px laenger nach unten (Raster unveraendert): Platz fuer die Zacken in den Schraegen der Seiten */
-.e1 .emblem { width:38px; height:38px; }
-.e1 .title-wrap { display:flex; align-items:center; gap:20px; }
+.e1 .top { padding:calc(6px * var(--k)) calc(20px * var(--k)) calc(24px * var(--k)); margin-bottom:calc(-16px * var(--k)); }  /* 16px laenger nach unten (Raster unveraendert): Platz fuer die Zacken in den Schraegen der Seiten */
+.e1 .emblem { width:calc(38px * var(--k)); height:calc(38px * var(--k)); }
+.e1 .title-wrap { display:flex; align-items:center; gap:calc(20px * var(--k)); }
 .e1 h1 { font-size:1.6rem; }
-.e1 .glyphline { margin-top:3px; }
-.e1 .modes { margin-bottom:10px; }
+.e1 .glyphline { margin-top:calc(3px * var(--k)); }
+.e1 .modes { margin-bottom:calc(10px * var(--k)); }
 .e1 .core { gap:4px; }
-.e1 .addr { margin-top:-12px; padding:7px 26px; }
-.e1 .side-scroll { padding:10px 14px; gap:10px; }
+.e1 .addr { margin-top:calc(-12px * var(--k)); padding:calc(7px * var(--k)) calc(26px * var(--k)); }
+.e1 .side-scroll { padding:calc(10px * var(--k)) calc(14px * var(--k)); gap:calc(10px * var(--k)); }
 .e1 .side-scroll > .mini { display:none; }
 .e1 .ring-wrap .stats { display:contents; }
 .e1 .ring-wrap .stat {
@@ -543,31 +547,111 @@ h1 em { font-style:normal; color:var(--pri); }
 .e1 .ring-wrap .stat:nth-child(1) { top:12px; } .e1 .ring-wrap .stat:nth-child(2) { top:80px; }
 .e1 .ring-wrap .stat:nth-child(3) { bottom:80px; } .e1 .ring-wrap .stat:nth-child(4) { bottom:12px; }
 .e1 .ring-wrap .tag { z-index:3; }
-.e1 .tag.tl { left:auto; right:16px; top:12px; border-left:0; border-right:2px solid var(--acc); text-align:right; background:linear-gradient(270deg, rgba(var(--acc-rgb), .1), transparent); }
-.e1 .tag.br { right:16px; bottom:12px; }
-.e1 .foot { height:50px; padding-top:16px; margin-top:-16px; }  /* 16px hoeher nach oben (Raster unveraendert): Platz fuer die Zacken in den unteren Schraegen der Seiten */
-.e1 .live { padding-left:2em; margin-top:-16px; padding-top:16px; }  /* reicht in die Zacke des Fusses; Form per clip-path aus draw() */
+.e1 .tag.tl { left:auto; right:calc(16px * var(--k)); top:calc(12px * var(--k)); border-left:0; border-right:2px solid var(--acc); text-align:right; background:linear-gradient(270deg, rgba(var(--acc-rgb), .1), transparent); }
+.e1 .tag.br { right:calc(16px * var(--k)); bottom:calc(12px * var(--k)); }
+.e1 .foot { height:calc(50px * var(--k)); padding-top:calc(16px * var(--k)); margin-top:calc(-16px * var(--k)); }  /* 16px hoeher nach oben (Raster unveraendert): Platz fuer die Zacken in den unteren Schraegen der Seiten */
+.e1 .live { padding-left:2em; margin-top:calc(-16px * var(--k)); padding-top:calc(16px * var(--k)); }  /* reicht in die Zacke des Fusses; Form per clip-path aus draw() */
 .e1 .fcode { padding-right:2.2em; }
-.e1 .glyphline { max-width:430px; }
+.e1 .glyphline { max-width:calc(430px * var(--k)); }
 .e1 .modes span, .e1 .clock small { white-space:nowrap; }
 .e1 .ring-wrap .stat { width:190px; }
 /* Entwurf 1b: unten je eine Kachel (Laufzeit / Mesh), in die Schraegen der Torkammer eingepasst */
 .e1 .stat:has(#sTime) { display:none; }
 .e1 .btile { position:absolute; z-index:4; box-sizing:border-box; display:flex; flex-direction:column; justify-content:center;
-  padding:0 18px 0 40px; border:0; background:linear-gradient(90deg, rgba(var(--pri-rgb), .14), rgba(var(--pri-rgb), .03)); }
-.e1 .btile.r { padding:0 40px 0 18px; text-align:right; background:linear-gradient(270deg, rgba(var(--pri-rgb), .14), rgba(var(--pri-rgb), .03)); }
+  padding:0 calc(18px * var(--k)) 0 calc(40px * var(--k)); border:0; background:linear-gradient(90deg, rgba(var(--pri-rgb), .14), rgba(var(--pri-rgb), .03)); }
+.e1 .btile.r { padding:0 calc(40px * var(--k)) 0 calc(18px * var(--k)); text-align:right; background:linear-gradient(270deg, rgba(var(--pri-rgb), .14), rgba(var(--pri-rgb), .03)); }
 .e1 .btile .k { display:flex; justify-content:space-between; gap:1em; }
 .e1 .btile.r .k { flex-direction:row-reverse; }
 .e1 .btile .k b { color:var(--text); font-weight:400; }
 .e1 .btile .v b { font-weight:inherit; }
-.e1 .btile .spark { margin-top:6px; }
+.e1 .btile .spark { margin-top:calc(6px * var(--k)); }
 .e1 .btile.r .spark i { inset:0 0 0 auto; }
 .e1 .btile .k b { text-transform:none; letter-spacing:.06em; }
 .core > .stats { grid-template-columns:repeat(4, 1fr); }
 .st-mesh .k { display:flex; justify-content:space-between; gap:1em; }
 /* Entwurf 1c: oben Netz / System als gleiche Kacheln, IPv4 raus (steht in der Adresszeile des Browsers) */
 .e1 .stat:has(#sIp) { display:none; }
-.e1 .btile.up { padding:0 18px; }
+.e1 .btile.up { padding:0 calc(18px * var(--k)); }
+/* Stufe C (2026-12-12): Tablet quer / kleine Fenster (701+ breit, quer, unter 1280x620): links das Tor, rechts ein Panel mit Reitern */
+.t-c, .t-log { display:none; }
+.e1c .t-c { display:inline; } .e1c .t-old { display:none; }
+.e1c .app {
+  grid-template-columns:minmax(0, 1fr) minmax(0, 34%);
+  grid-template-rows:auto auto minmax(0, 1fr) auto;
+  grid-template-areas:"top top" "core tabs" "core main" "foot foot";
+}
+.e1c .left, .e1c .right { grid-area:main; display:none; }
+.e1c .core { grid-area:core; }
+.e1c .app[data-tab="left"] .left, .e1c .app[data-tab="core"] .left,
+.e1c .app[data-tab="right"] .right, .e1c .app[data-tab="log"] .right { display:flex; }
+.e1c .app[data-tab="right"] .right .log-box { display:none; }
+.e1c .app[data-tab="log"] .right .side-scroll > :not(.log-box) { display:none; }
+.e1c .tabs { grid-area:tabs; display:grid; grid-template-columns:repeat(3, 1fr); gap:4px; padding:calc(4px * var(--k)) calc(6px * var(--k)) 4px; }
+.e1c .tabs::before, .e1c .tabs::after { display:none; }
+.e1c .tabs button[data-tab="core"] { display:none; }
+.e1c .tabs .t-log { display:block; }
+.e1c .tabs button {
+  border:0; background:transparent; cursor:pointer; padding:.6em .3em;
+  font-family:var(--head); font-weight:var(--head-weight); letter-spacing:.14em; text-transform:uppercase; font-size:.74rem; color:var(--muted);
+}
+.e1c .tabs button[aria-selected="true"] { color:var(--bg0); background:var(--pri); box-shadow:0 0 14px var(--pri); }
+.e1c .glyphline, .e1c .modes { display:none; }
+.e1c .right .map-wrap.m3d { height:34vh; }
+.e1c .app[data-tab="right"] .right .map-wrap.m3d { flex:1 1 auto; min-height:34vh; }  /* Reiter Processes: Stadt fuellt den Rest */
+/* Stufe D (2026-12-12): Handy und Tablet hoch: eine Spalte, Reiter System / Mesh / Processes / Log, Rahmen mit Schraegen wie e1 */
+.e1d .t-c { display:inline; } .e1d .t-old { display:none; }
+.e1d .app {
+  grid-template-columns:minmax(0, 1fr);
+  grid-template-rows:auto auto minmax(0, 1fr) auto;
+  grid-template-areas:"top" "tabs" "main" "foot";
+}
+.e1d .left, .e1d .core, .e1d .right { grid-area:main; display:none; }
+.e1d .app[data-tab="left"] .left, .e1d .app[data-tab="right"] .right, .e1d .app[data-tab="log"] .right { display:flex; }
+.e1d .app[data-tab="core"] .core { display:flex; }
+.e1d .app[data-tab="right"] .right .log-box { display:none; }
+.e1d .app[data-tab="log"] .right .side-scroll > :not(.log-box) { display:none; }
+.e1d .app[data-tab="right"] .right .map-wrap.m3d { flex:1 1 auto; height:auto; min-height:30vh; }
+.e1d .tabs { grid-area:tabs; display:grid; grid-template-columns:repeat(4, 1fr); gap:4px;
+  margin-top:calc(-16px * var(--k)); padding:calc(16px * var(--k) + 4px) calc(6px * var(--k)) 4px; }  /* reicht in die Schraegen des Kopfes */
+.e1d .tabs::before, .e1d .tabs::after { display:none; }
+.e1d .tabs .t-log { display:block; }
+.e1d .tabs button {
+  border:0; background:transparent; cursor:pointer; padding:.7em .2em;
+  font-family:var(--head); font-weight:var(--head-weight); letter-spacing:.1em; text-transform:uppercase; font-size:.72rem; color:var(--muted);
+}
+.e1d .tabs button[aria-selected="true"] { color:var(--bg0); background:var(--pri); box-shadow:0 0 14px var(--pri); }
+.e1d .glyphline, .e1d .modes, .e1d .clock small, .e1d .ring-wrap .tag { display:none; }
+.e1d .top { gap:calc(10px * var(--k)); flex-wrap:wrap; }
+.e1d .brand { flex:1 1 auto; }
+.e1d .hdr-right { margin-left:auto; }
+.e1d h1 { font-size:1.15rem; }
+.e1d .clock b { font-size:1.05rem; }
+.e1d .switch button { padding:.5em .6em; font-size:.62rem; letter-spacing:.08em; }
+.e1d .core { gap:4px; }
+.e1d .ring-wrap { flex:1 1 auto; min-height:0; }
+.e1d .core > .stats { grid-template-columns:repeat(2, minmax(0, 1fr)); padding-bottom:calc(14px * var(--k)); }
+.e1d .core > .stats .stat { border-right:0; }
+.e1d .addr { flex-wrap:wrap; gap:6px 10px; padding:calc(8px * var(--k)) calc(14px * var(--k)); margin-top:0; }
+.e1d .addr .lab { width:100%; }
+.e1d .addr .status { display:flex; margin-left:0; width:100%; justify-content:space-between; align-items:baseline; text-align:left; }
+.e1d .addr .status b { display:inline; }
+.e1d .slots { width:100%; display:grid; grid-template-columns:repeat(9, minmax(0, 1fr)); gap:4px; }
+html.e1d .slot { width:auto; max-width:none; }  /* schlaegt die Breitenregel aus Stufe B */
+html.e1d .hdr-right .clock { display:block; }  /* alte Regel blendet die Uhr unter 420 aus */
+.e1d .side-scroll > .mini { display:none; }
+/* Stufe B (2026-12-12): passt eine Seitenspalte nicht mehr ganz, wird sie in Stufen dichter (fit1, fit2; setzt fit() in draw) */
+.e1 .slots { gap:min(calc(8px * var(--k)), .45vw); }
+.e1 .slot { width:min(calc(42px * var(--k)), 2.3vw); }  /* ab 1800 wie bisher (2,3vw), darunter nach Massstab statt Breite */
+.e1 .zpm svg { max-width:calc(64px * var(--k)); }  /* Messringe wachsen nicht mit breiten Seitenspalten */
+.fit1 .left .bars { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:.45em 1.1em; }
+.fit1 .left .bar { min-width:0; }
+.fit1 .left .bar .row { font-size:.68rem; letter-spacing:.04em; }
+.fit1 .left .bar .row span:first-child { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; margin-right:.5em; }
+.fit1 .left .bar .row b { white-space:nowrap; }
+.fit1 .stk-hist { height:calc(24px * var(--k)); }
+.fit2 .zpm .st { display:none; }
+.fit2 .right .map-wrap.m3d { height:22vh; }
+.fit2 .sector.ctile .sub { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; overflow-wrap:normal; }
 .st-sys .k { display:flex; justify-content:space-between; gap:1em; }
 .st-sys .k b { text-transform:none; color:var(--text); font-weight:400; letter-spacing:.06em; }
 html:not(.e1) .st-sys, html:not(.e1) .st-mesh { display:none; }
@@ -642,7 +726,8 @@ for (const x of (new URLSearchParams(location.search).get('x') || '').split(',')
   <nav class="tabs panel" role="tablist" aria-label="Sections">
     <button type="button" role="tab" data-tab="left" aria-selected="false">System</button>
     <button type="button" role="tab" data-tab="core" aria-selected="true">Mesh</button>
-    <button type="button" role="tab" data-tab="right" aria-selected="false">Log</button>
+    <button type="button" role="tab" data-tab="right" aria-selected="false"><span class="t-c">Processes</span><span class="t-old">Log</span></button>
+    <button type="button" role="tab" data-tab="log" aria-selected="false" class="t-log">Log</button>
   </nav>
 
   <!-- left: systems -->
@@ -1957,7 +2042,8 @@ addEventListener('resize', () => requestAnimationFrame(paint));
 // ENTWURF 1: ein Rahmen fuer alles. Formen aus den echten Positionen der Tafeln; dieselben Vielecke schneiden die Tafeln zu
 // (clip-path) und werden als Linien darueber gezeichnet (Schraegen hell). Nur ab 1800x900 (Klasse e1 an <html>).
 (() => {
-  const mq = matchMedia('(min-width:1800px) and (min-height:900px)');
+  const mq = matchMedia('(min-width:1280px) and (min-height:480px)');  // Stufe A (ab 1800x900, k = 1) und B (darunter, k < 1); auch flache breite Fenster: drei Spalten statt Luecke neben dem Tor
+  const mqC = matchMedia('(min-width:701px) and (orientation:landscape)');  // Stufe C: darunter, aber noch quer und breiter als ein Handy
   const app = document.getElementById('app'), NS = 'http://www.w3.org/2000/svg';
   const under = document.createElementNS(NS, 'svg'), over = document.createElementNS(NS, 'svg');
   under.setAttribute('class', 'frame-under'); over.setAttribute('class', 'frame-over');
@@ -1991,7 +2077,16 @@ addEventListener('resize', () => requestAnimationFrame(paint));
     .observe(mc, { childList: true, characterData: true, subtree: true });
   // Lage ohne Transform (Einblend-Animation), relativ zu .app
   function box(e) { let x = 0, y = 0, n = e; while (n && n !== app) { x += n.offsetLeft; y += n.offsetTop; n = n.offsetParent; } return { x0: x, y0: y, x1: x + e.offsetWidth, y1: y + e.offsetHeight }; }
-  const G = 4, s = 12, c = 14, W = 30, S = 78;
+  // Fugen (G, Kachelabstand TI) bleiben fest; alle anderen Masse wachsen mit dem Massstab k (1 ab 1800x900)
+  const G = 4, kq = parseFloat(new URLSearchParams(location.search).get('k'));  // ?k=0.8 zum Ausprobieren
+  let k = 1, s = 12, c = 14, W = 30, S = 78;
+  function scale() {
+    // D: nach der Breite (Handy 390 -> .75, lesbar), sonst nach 1800x900
+    if (one) k = kq > 0 ? Math.min(kq, 1) : Math.max(.75, Math.min(1, innerWidth / 520));
+    else k = kq > 0 ? Math.min(kq, 1) : Math.max(.6, Math.min(1, innerWidth / 1800, innerHeight / 900));
+    document.documentElement.style.setProperty('--k', String(k));
+    s = 12 * k; c = 14 * k; W = 30 * k; S = 78 * k;
+  }
   // Gerade durch a,b um d parallel verschoben (Normale n zeigt zur Seite von 'side'); Schnitt mit x=X bzw. y=Y
   function offLine(a, b, d, side) {
     let nx = b[1] - a[1], ny = a[0] - b[0]; const l = Math.hypot(nx, ny); nx /= l; ny /= l;
@@ -1999,15 +2094,54 @@ addEventListener('resize', () => requestAnimationFrame(paint));
     const k = nx * a[0] + ny * a[1] + d;
     return { atX: X => [X, (k - nx * X) / ny], atY: Y => [(k - ny * Y) / nx, Y] };
   }
+  // Spaltenbreiten (nur k < 1): das Tor ist rund und richtet sich nach der Hoehe; die Torkammer bekommt dasselbe
+  // Seitenverhaeltnis wie bei 1920x999 (Breite = 1,22 x Hoehe), der Rest geht an die Seitenspalten statt leer neben dem Tor zu liegen
+  function widths(on) {
+    if (!on || k >= 1) { app.style.gridTemplateColumns = ''; return; }
+    if (two) {
+      const cs = getComputedStyle(app), w = app.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight) - parseFloat(cs.columnGap);
+      const side = Math.min(w * .5, Math.max(w * .3, w - 1.22 * q('.ring-wrap').offsetHeight));
+      app.style.gridTemplateColumns = `minmax(0, 1fr) ${side.toFixed(1)}px`;
+      return;
+    }
+    const cs = getComputedStyle(app), w = app.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight) - 2 * parseFloat(cs.columnGap);
+    const core = Math.min(w * .54, 1.22 * q('.ring-wrap').offsetHeight), side = Math.min(w * .34, (w - core) / 2);
+    app.style.gridTemplateColumns = `${side.toFixed(1)}px minmax(0, 1fr) ${side.toFixed(1)}px`;
+  }
+  // Dichte-Stufen: von 0 an so lange die naechste, bis beide Seitenspalten ohne Scrollen passen (ohne Zwischenbild, kein Flackern)
+  const FIT = ['fit1', 'fit2'], cols = [q('.left .side-scroll'), q('.right .side-scroll')];
+  function fit(on) {
+    const h = document.documentElement, set = m => FIT.forEach((c, i) => h.classList.toggle(c, i < m));
+    set(0);
+    if (!on) return;
+    for (let m = 1; m <= FIT.length && cols.some(e => e.scrollHeight > e.clientHeight + 1); m++) set(m);
+  }
+  setInterval(() => { if (mq.matches && k < 1) fit(true); }, 2000);  // neue Daten koennen die Spalten laenger machen
   const clip = (e, pts) => { const B = box(e); e.style.clipPath = 'polygon(' + pts.map(([x, y]) => `${(x - B.x0).toFixed(1)}px ${(y - B.y0).toFixed(1)}px`).join(',') + ')'; };
   const pathD = pts => 'M' + pts.map(p => p[0].toFixed(1) + ',' + p[1].toFixed(1)).join('L') + 'Z';
+  let two = false, one = false;
   function draw() {
-    const on = mq.matches;
+    two = !mq.matches && mqC.matches;
+    one = !mq.matches && !mqC.matches;  // Stufe D: Handy (bis 700 breit) und Tablet hoch
+    const on = true;
     document.documentElement.classList.toggle('e1', on);
+    document.documentElement.classList.toggle('e1c', two);
+    document.documentElement.classList.toggle('e1d', one);
+    shortTitle();
+    if (two && app.dataset.tab === 'core') {  // Tor ist in Stufe C immer zu sehen: Reiter "System" waehlen
+      app.dataset.tab = 'left';
+      app.querySelectorAll('.tabs button').forEach(x => x.setAttribute('aria-selected', String(x.dataset.tab === 'left')));
+    }
     const E = { top: q('.top'), left: q('.left'), right: q('.right'), addr: q('.addr'), foot: q('.foot') };
-    placeTiles(on);
+    scale();
+    widths(on && !one);
+    placeTiles(on && !one);  // D: Kacheln als 2x2-Raster unter dem Tor
+    fit(on && k < 1 && !one);  // Stufe A (k = 1) bleibt wie sie ist; D scrollt im Panel
+    for (const e of [q('.right'), q('.tabs')]) e.style.clipPath = '';
+    if (one) return drawOne(E);
     if (!on) { for (const k in E) E[k].style.clipPath = ''; q('.foot .live').style.clipPath = ''; under.innerHTML = over.innerHTML = ''; return; }
-    const T = box(E.top), HX = 16, L = box(E.left), R = box(E.right), A = box(E.addr), F = box(E.foot), K = box(q('.core'));
+    if (two) return drawTwo(E);
+    const T = box(E.top), HX = 16 * k, L = box(E.left), R = box(E.right), A = box(E.addr), F = box(E.foot), K = box(q('.core'));
     const cx0 = K.x0, cx1 = K.x1;
     const P = {};
     // Kopf: oben gerade Ecken; ueber der Mitte um s angehoben (Schultern in den Fugen);
@@ -2030,15 +2164,20 @@ addEventListener('resize', () => requestAnimationFrame(paint));
     P.ch = [[cx0, yt], [cx1, yt], rl.atX(cx1), rl.atY(yb), ll.atY(yb), ll.atX(cx0)];
     // Fuss: Leiste mit spitzen Enden
     // Fuss: unten gerade Ecken; aussen oben je eine Zacke, die die untere Schraege der Seitenpanels fuellt (Fuge G)
-    const ft = F.y0 + 16;
+    const ft = F.y0 + 16 * k;
     const lf = offLine([L.x0 + c, L.y1], [L.x0, L.y1 - c], G, [L.x0 - 50, L.y1 + 50]);
     const rf = offLine([R.x1 - c, R.y1], [R.x1, R.y1 - c], G, [R.x1 + 50, R.y1 + 50]);
     P.foot = [[F.x0, F.y1], lf.atX(L.x0), lf.atY(ft), rf.atY(ft), rf.atX(R.x1), [F.x1, F.y1]];
 
-    // Kacheln unten (Laufzeit links, Mesh rechts): Aussenkante parallel zur Schraege der Torkammer, Abstand wie die Fugen
-    // Kacheln oben (Netz links, System rechts): gleich gross, buendig in den rechten Winkeln der Kammer, innen unten gekappt
-    const TH = 70, TW = 250, TI = 3, TC = 16;
-    const lt = offLine(P.ch[5], P.ch[4], TI, [cx0 + 80, yb - 20]), rt = offLine(P.ch[2], P.ch[3], TI, [cx1 - 80, yb - 20]);
+    tilesIn(P, cx0, cx1, yt, yb, offLine(P.ch[5], P.ch[4], TI0, [cx0 + 80, yb - 20]));
+    finish(E, P, lf);
+  }
+  const TI0 = 3;
+  // Kacheln unten (Laufzeit links, Mesh rechts): Aussenkante parallel zur Schraege der Torkammer, Abstand wie die Fugen
+  // Kacheln oben (Netz links, System rechts): gleich gross, buendig in den rechten Winkeln der Kammer, innen unten gekappt
+  function tilesIn(P, cx0, cx1, yt, yb, lt) {
+    const TH = 70 * k, TW = 250 * k, TI = TI0, TC = 16 * k;
+    const rt = offLine(P.ch[2], P.ch[3], TI, [cx1 - 80, yb - 20]);
     const tb = yb - TI, tt = tb - TH;
     const LB = lt.atY(tb), LT = lt.atY(tt), RB = rt.atY(tb), RT = rt.atY(tt);
     P.bl = [LT, [LB[0] + TW - TC, tt], [LB[0] + TW, tt + TC], [LB[0] + TW, tb], LB];
@@ -2052,13 +2191,83 @@ addEventListener('resize', () => requestAnimationFrame(paint));
       Object.assign(e.style, { left: x0 + "px", top: y0 + "px", width: (x1 - x0) + "px", height: (y1 - y0) + "px" });
       e.style.clipPath = "polygon(" + p.map(([x, y]) => `${(x - x0).toFixed(1)}px ${(y - y0).toFixed(1)}px`).join(",") + ")";
     }
+  }
+  // Stufe C: Kopf links gerade, rechts Zacke in die Kappe der Reiter; Torkammer links unten rechtwinklig;
+  // rechte Spalte = Reiterleiste oben (Kappe aussen) + sichtbares Panel darunter (Schraege innen unten wie in A/B)
+  // Stufe D: alles volle Breite. Kopf unten mit Schraegen, die Reiterleiste fuellt sie (Fuge G);
+  // darunter das gewaehlte Panel (unten Schraegen, der Fuss fuellt sie wie in A/B). Reiter Mesh: Adressleiste,
+  // Torkammer und die Kacheln als 2x2-Raster
+  function drawOne(E) {
+    const st = q('.core > .stats'), tabs = q('.tabs');
+    for (const e of [E.left, E.addr, st]) if (e) e.style.clipPath = '';
+    const T = box(E.top), HX = 16 * k, Tb = box(tabs), F = box(E.foot), x0 = T.x0, x1 = T.x1, P = {};
+    const hb = T.y1 - HX;
+    P.top = [[x0, T.y0], [x1, T.y0], [x1, hb - c], [x1 - c, hb], [x0 + c, hb], [x0, hb - c]];
+    const le = offLine([x0, hb - c], [x0 + c, hb], G, [x0 + 50, hb + 50]), re = offLine([x1, hb - c], [x1 - c, hb], G, [x1 - 50, hb + 50]);
+    P.tabs = [le.atX(x0), le.atY(hb + G), re.atY(hb + G), re.atX(x1), [x1, Tb.y1], [x0, Tb.y1]];
+    const E2 = { top: E.top, tabs, foot: E.foot };
+    const tab = app.dataset.tab;
+    let yb;
+    const chamfered = (B) => [[x0, B.y0], [x1, B.y0], [x1, B.y1 - c], [x1 - c, B.y1], [x0 + c, B.y1], [x0, B.y1 - c]];
+    if (tab === 'core') {
+      const A = box(E.addr), Rw = box(q('.ring-wrap')), S0 = box(st);
+      P.addr = [[x0, A.y0], [x1, A.y0], [x1, A.y1], [x0, A.y1]];
+      P.ch = [[x0, Rw.y0], [x1, Rw.y0], [x1, Rw.y1], [x0, Rw.y1]];
+      P.st = chamfered(S0); E2.addr = E.addr; E2.st = st; yb = S0.y1;
+    } else {
+      const pan = tab === 'left' ? E.left : E.right, S0 = box(pan);
+      P.pan = chamfered(S0); E2.pan = pan; yb = S0.y1;
+    }
+    const ft = F.y0 + 16 * k;
+    const lf = offLine([x0 + c, yb], [x0, yb - c], G, [x0 - 50, yb + 50]);
+    const rf = offLine([x1 - c, yb], [x1, yb - c], G, [x1 + 50, yb + 50]);
+    P.foot = [[F.x0, F.y1], lf.atX(x0), lf.atY(ft), rf.atY(ft), rf.atX(x1), [F.x1, F.y1]];
+    finish(E2, P, lf);
+  }
+  // D: Titel kurz ("ArcadeOS"), sonst wie das Theme ihn setzt; setTheme schreibt ihn neu -> Beobachter kuerzt wieder
+  const title = document.getElementById('title');
+  function shortTitle() {
+    const want = one ? 'ArcadeOS' : null;
+    if (want && title.textContent !== want) { title.textContent = want; title.dataset.text = want; }
+    else if (!want && title.textContent === 'ArcadeOS') {
+      title.innerHTML = document.documentElement.dataset.theme === 'oasis' ? title.dataset.oas : title.dataset.atl;
+      title.dataset.text = title.textContent;
+    }
+  }
+  new MutationObserver(() => { if (one && title.textContent !== 'ArcadeOS') shortTitle(); }).observe(title, { childList: true });
+  function drawTwo(E) {
+    const side = app.dataset.tab === 'log' || app.dataset.tab === 'right' ? q('.right') : q('.left');
+    const T = box(E.top), HX = 16 * k, A = box(E.addr), F = box(E.foot), K = box(q('.core')), Tb = box(q('.tabs')), Sd = box(side);
+    const R = { x0: Tb.x0, y0: Tb.y0, x1: Tb.x1, y1: Sd.y1 }, cx0 = K.x0, cx1 = K.x1, P = {};
+    const hb = T.y1 - HX;
+    const re = offLine([R.x1, R.y0 + c], [R.x1 - c, R.y0], G, [R.x1 + 50, R.y0 - 50]);
+    P.top = [[T.x0, T.y0], [T.x1, T.y0], re.atX(R.x1), re.atY(hb), [cx1 + G, hb], [cx1 + G - s, hb - s], [T.x0, hb - s]];
+    const sl = offLine([cx1 + G, hb], [cx1 + G - s, hb - s], G, [cx1 - 50, hb + 50]);
+    const aTR = sl.atY(A.y0), aR = sl.atX(cx1);
+    P.addr = [[cx0, A.y0], aTR, aR, [cx1, A.y1], [cx0, A.y1]];
+    P.tabs = [[R.x1, R.y0 + c], [R.x1 - c, R.y0], [R.x0, R.y0], [R.x0, Tb.y1], [R.x1, Tb.y1]];
+    P.side = [[R.x1, Sd.y0], [R.x0, Sd.y0], [R.x0, R.y1 - S], [R.x0 + W, R.y1], [R.x1 - c, R.y1], [R.x1, R.y1 - c]];
+    const yt = A.y1 + G, yb = R.y1;
+    const rl = offLine([R.x0, R.y1 - S], [R.x0 + W, R.y1], G, [cx1 - 50, yb]);
+    P.ch = [[cx0, yt], [cx1, yt], rl.atX(cx1), rl.atY(yb), [cx0, yb]];
+    const ft = F.y0 + 16 * k;
+    const rf = offLine([R.x1 - c, R.y1], [R.x1, R.y1 - c], G, [R.x1 + 50, R.y1 + 50]);
+    P.foot = [[F.x0, F.y1], [F.x0, ft], rf.atY(ft), rf.atX(R.x1), [F.x1, F.y1]];
+    // linke Kante der Torkammer ist senkrecht: Kacheln links buendig wie oben
+    tilesIn(P, cx0, cx1, yt, yb, { atY: Y => [cx0 + TI0, Y], atX: X => [X, yb] });
+    const E2 = { top: E.top, addr: E.addr, foot: E.foot, tabs: q('.tabs'), side };
+    finish(E2, P, { atX: () => [F.x0, ft], atY: () => [F.x0, ft] });
+  }
+  // Kacheln, Zuschnitt und Linien (Stufe A/B und C gemeinsam)
+  function finish(E, P, lf) {
+    const F = box(E.foot), L = E.left ? box(E.left) : { x0: F.x0 }, ft = F.y0 + 16 * k;
     for (const k in E) clip(E[k], P[k]);
     // LIVE-Kachel im Fuss: folgt links der Zacke (gleiche Schraege wie der Fuss), rechts gerade
     { const lv = q('.foot .live'), V = box(lv);
       clip(lv, [[F.x0, F.y1], lf.atX(L.x0), lf.atY(ft), [V.x1, ft], [V.x1, F.y1]]); }
     const w = app.offsetWidth, h = app.offsetHeight;
     for (const sv of [under, over]) sv.setAttribute('viewBox', `0 0 ${w} ${h}`);
-    under.innerHTML = `<path class="fill" d="${pathD(P.ch)}"/>`;
+    under.innerHTML = P.ch ? `<path class="fill" d="${pathD(P.ch)}"/>` : '';
     let o = '';
     for (const k in P) {
       const p = P[k];
@@ -2071,9 +2280,10 @@ addEventListener('resize', () => requestAnimationFrame(paint));
     over.innerHTML = o;
   }
   const ro = new ResizeObserver(() => requestAnimationFrame(draw));
-  for (const s of ['.top', '.addr', '.left', '.foot']) ro.observe(q(s));
+  for (const s of ['.top', '.addr', '.left', '.right', '.core', '.tabs', '.foot']) ro.observe(q(s));
   ro.observe(app);
   mq.addEventListener('change', draw);
+  mqC.addEventListener('change', draw);
   draw();
 })();
 </script>
